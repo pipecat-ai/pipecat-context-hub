@@ -2,7 +2,7 @@
 
 The invariant under test: the event loop never takes the handle lock or reads
 the index, a handle is released only when the thread reading it has ended, and
-every read of one search comes from one opened index.
+every read of one search comes from one index that no refresh has begun to change.
 """
 
 from __future__ import annotations
@@ -27,6 +27,11 @@ from pipecat_context_hub.services.index.reopening import (
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.shared.config import StorageConfig
+from pipecat_context_hub.shared.index_lock import (
+    REFRESH_IN_PROGRESS_MESSAGE,
+    REFRESH_LOCK,
+    IndexLock,
+)
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.types import (
     GetCodeSnippetInput,
@@ -118,7 +123,8 @@ async def test_open_search_and_release_share_one_worker_thread(tmp_path: Path, n
         return inner
 
     store = ReopeningIndexStore(data_dir, opener)
-    assert await asyncio.wait_for(_search(store, name), WAIT) == []
+    with pytest.raises(IndexUnavailableError):
+        await asyncio.wait_for(_search(store, name), WAIT)
     assert threads["open"] == threads["search"] == threads["close"] != threading.get_ident()
 
 
@@ -360,29 +366,43 @@ def test_a_failed_count_is_not_remembered(tmp_path: Path) -> None:
         ("get_code_snippet", GetCodeSnippetInput(symbol="Alpha"), 6),
     ],
 )
+@pytest.mark.parametrize("when", ["during", "after"])
 async def test_a_refresh_at_any_point_never_mixes_two_indexes(
-    tmp_path: Path, tool: str, args: Any, reads: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    args: Any,
+    reads: int,
+    when: str,
 ) -> None:
-    """One refresh finishes just after read number N, for every N."""
+    """One refresh runs during, or just after, read number N, for every N."""
     # One thread runs the reads in turn, so N names the same point every time.
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
     outcomes = []
-    for refresh_after in range(1, reads + 1):
-        data_dir = tmp_path / str(refresh_after)
+    for refresh_at in range(1, reads + 1):
+        data_dir = tmp_path / str(refresh_at)
         read_from: list[int] = []
 
-        def opener(
+        def maybe_refresh(
             data_dir: Path = data_dir,
             read_from: list[int] = read_from,
-            refresh_after: int = refresh_after,
+            refresh_at: int = refresh_at,
+            pending: Any = iter([True]),
+        ) -> None:
+            if read_from == [0] * refresh_at and next(pending, False):
+                _simulate_refresh(data_dir)
+
+        def opener(
+            read_from: list[int] = read_from,
+            maybe_refresh: Callable[[], None] = maybe_refresh,
             number: Any = itertools.count(),
         ) -> Any:
             index = next(number)
 
             def read(_query: IndexQuery) -> list[Any]:
                 read_from.append(index)
-                if index == 0 and len(read_from) == refresh_after:
-                    _simulate_refresh(data_dir)
+                if when == "during":
+                    maybe_refresh()
                 return []
 
             opened = MagicMock()
@@ -391,6 +411,16 @@ async def test_a_refresh_at_any_point_never_mixes_two_indexes(
             return opened
 
         store = ReopeningIndexStore(data_dir, opener)
+        if when == "after":
+            release = store._release
+
+            def release_then_refresh(
+                handle: Any, release: Any = release, maybe_refresh: Any = maybe_refresh
+            ) -> None:
+                release(handle)
+                maybe_refresh()
+
+            monkeypatch.setattr(store, "_release", release_then_refresh)
         search = getattr(HybridRetriever(store), tool)
         try:
             await asyncio.wait_for(search(args), WAIT)
@@ -405,4 +435,53 @@ async def test_a_refresh_at_any_point_never_mixes_two_indexes(
         assert len(read_from) == reads, "the retry reads the new index throughout"
         assert set(read_from) == {1}
         store.close()
-    assert outcomes == ["retry"] * (reads - 1) + ["answered"]
+    last = "answered" if when == "after" else "retry"
+    assert outcomes == ["retry"] * (reads - 1) + [last]
+
+
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("first", SEARCHES)
+async def test_a_read_that_finds_a_refreshs_own_writes_is_refused(
+    tmp_path: Path, first: str, running: bool
+) -> None:
+    """Both reads of a search had the index before the refresh began, so only a
+    check after the read can tell that the second one saw its records."""
+    (second,) = set(SEARCHES) - {first}
+    config = StorageConfig(data_dir=tmp_path / "hub")
+    refresh = IndexLock(config.data_dir, REFRESH_LOCK, exclusive=True)
+    writer = IndexStore(config, create=True)
+    gate = Gate()
+    try:
+        await writer.upsert([_make_record("a", embedding=[1.0, 0.0], content="x old")])
+        index = IndexStore(config)
+        read = getattr(index, f"{second}_sync")
+
+        def delayed(query: IndexQuery) -> Any:
+            gate.block()
+            return read(query)
+
+        setattr(index, f"{second}_sync", delayed)
+        store = ReopeningIndexStore(config.data_dir, lambda: index)
+        snapshot = store.snapshot()
+        late = asyncio.ensure_future(getattr(snapshot, second)(_query()))
+        await until(gate.entered.is_set)
+        early = await asyncio.wait_for(getattr(snapshot, first)(_query()), WAIT)
+        assert [hit.chunk.content for hit in early] == ["x old"]
+
+        refresh.acquire()
+        await writer.upsert([_make_record("a", embedding=[1.0, 0.0], content="x new")])
+        assert [hit.chunk.content for hit in read(_query())] == ["x new"]
+        if not running:
+            refresh.release()
+        gate.release.set()
+
+        with pytest.raises(IndexUnavailableError) as refused:
+            await asyncio.wait_for(late, WAIT)
+        assert str(refused.value) == (
+            REFRESH_IN_PROGRESS_MESSAGE if running else REOPEN_PENDING_MESSAGE
+        )
+        assert store.close(WAIT)
+    finally:
+        gate.release.set()
+        refresh.release()
+        writer.close()

@@ -471,6 +471,9 @@ class TestRerankCap:
 
     async def test_limits_hold_with_five_concept_searches(self) -> None:
         class Reader:
+            def snapshot(self) -> Any:
+                return self
+
             async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
                 return [_make_result(f"{query.query_text}-v", content=query.query_text)]
 
@@ -531,6 +534,9 @@ class _FailingReader:
         self.release = asyncio.Event()
         self._fails = fails
 
+    def snapshot(self) -> Any:
+        return self
+
     async def _read(self, kind: str, query: IndexQuery) -> list[IndexResult]:
         if self._fails(kind, query):
             raise RuntimeError("child failed")
@@ -575,6 +581,9 @@ class TestEveryChildFinishes:
                 return [0.0]
 
         class Reader:
+            def snapshot(self) -> Any:
+                return self
+
             async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
                 assert query.query_text == "beta", "this concept's embedding failed"
                 return []

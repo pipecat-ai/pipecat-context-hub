@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -114,6 +114,7 @@ def _mock_index_reader(
     mock = AsyncMock()
     mock.vector_search = AsyncMock(return_value=vector_results or [])
     mock.keyword_search = AsyncMock(return_value=keyword_results or [])
+    mock.snapshot = MagicMock(return_value=mock)
     return mock
 
 
@@ -1649,6 +1650,9 @@ class TestCandidatePool:
             ]
 
         class Reader:
+            def snapshot(self) -> Any:
+                return self
+
             async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
                 queries.append(query)
                 return results(vector_order, "vector", query.limit)

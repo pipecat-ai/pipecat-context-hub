@@ -239,6 +239,14 @@ class IndexStore:
             )
         return vector_count
 
+    def snapshot(self) -> IndexStore:
+        """This store, which never replaces its index.
+
+        It does not notice a ``refresh`` that writes to that index meanwhile;
+        ``ReopeningIndexStore``, which ``serve`` uses, does.
+        """
+        return self
+
     def vector_search_sync(self, query: IndexQuery) -> list[IndexResult]:
         """:meth:`vector_search` on the calling thread."""
         return self._vector.search(query)

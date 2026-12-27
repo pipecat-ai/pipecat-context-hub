@@ -60,6 +60,13 @@ class IndexReader(Protocol):
         """Return results ranked by FTS5 keyword relevance."""
         ...
 
+    def snapshot(self) -> IndexReader:
+        """A reader for the reads of one search, which must not span two indexes.
+
+        A reader that never replaces its index returns itself.
+        """
+        ...
+
 
 class ServingIndex(IndexReader, Protocol):
     """The read surface ``serve`` exposes to tool handlers.

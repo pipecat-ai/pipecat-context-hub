@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from pipecat_context_hub.shared.index_lock import (
     REFRESH_IN_PROGRESS_MESSAGE,
+    RefreshInProgressError,
     refresh_excluded,
     refresh_generation,
     refresh_in_progress,
@@ -127,16 +128,24 @@ class _Handle:
 
 
 class IndexSnapshot:
-    """Reads that all come from one opened index, or fail with the retry message.
+    """Reads that all come from one state of the index, or fail with a retry message.
 
-    It holds no handle between reads, so a slow search never delays a reopen or
-    a close: a read that finds the index replaced since the first one is refused.
+    A read is refused if the index was reopened since the first one, or if a
+    ``refresh`` has started since the index was opened. It holds no use of the
+    index between reads, so a slow search never delays a reopen or a close; it
+    keeps the first handle only to notice a reopen.
+
+    A ``refresh`` that cannot use its lock file (it warns about that) is not
+    noticed, so a search during one can still mix old and new records.
     """
 
     def __init__(self, index: ReopeningIndexStore) -> None:
         self._index = index
         self._handle: _Handle | None = None
         self._lock = threading.Lock()
+
+    def snapshot(self) -> IndexSnapshot:
+        return self
 
     async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
         return await asyncio.to_thread(self._read, lambda store: store.vector_search_sync(query))
@@ -155,7 +164,11 @@ class IndexSnapshot:
                     self._handle = handle
             if self._handle is not handle:
                 raise IndexUnavailableError(REOPEN_PENDING_MESSAGE)
-            return search(handle.store)
+            results = search(handle.store)
+            # Checked after the read: `refresh` changes the generation before it
+            # writes anything, so an unchanged one means only old records.
+            self._index._require_unchanged(handle)
+            return results
         finally:
             self._index._release(handle)
 
@@ -227,7 +240,7 @@ class ReopeningIndexStore:
     # -- ServingIndex ------------------------------------------------------
 
     def snapshot(self) -> IndexSnapshot:
-        """A reader for one search, whose reads all come from one opened index."""
+        """A reader for one search: see :class:`IndexSnapshot`."""
         return IndexSnapshot(self)
 
     async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
@@ -345,6 +358,14 @@ class ReopeningIndexStore:
                 self._handle = handle
             handle.users += 1
             return handle
+
+    def _require_unchanged(self, handle: _Handle) -> None:
+        """Raise ``IndexUnavailableError`` if a refresh began since *handle* was opened."""
+        if refresh_generation(self._data_dir) == handle.generation:
+            return
+        if refresh_in_progress(self._data_dir):
+            raise RefreshInProgressError()
+        raise IndexUnavailableError(REOPEN_PENDING_MESSAGE)
 
     def _release(self, handle: _Handle) -> None:
         with self._lock:

@@ -398,6 +398,7 @@ class TestReopeningIndexStore:
         import threading
 
         from pipecat_context_hub.services.index.reopening import REOPEN_PENDING_MESSAGE
+        from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 
         data_dir = tmp_path / "hub"
         first, second = MagicMock(), MagicMock()
@@ -424,7 +425,8 @@ class TestReopeningIndexStore:
                 first.close.assert_not_called()
             finally:
                 finish.set()
-            await asyncio.wait_for(call, 5)
+            with pytest.raises(IndexUnavailableError, match="Retry in a few seconds"):
+                await asyncio.wait_for(call, 5)
             assert closed_during_search == [False]
             first.close.assert_called_once()
             assert store.unavailable_reason() is None  # now reopens

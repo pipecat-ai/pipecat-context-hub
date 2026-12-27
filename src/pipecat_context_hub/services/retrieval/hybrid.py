@@ -139,14 +139,6 @@ class HybridRetriever:
             "enabled" if cross_encoder and cross_encoder.enabled else "disabled",
         )
 
-    def _snapshot(self) -> IndexReader:
-        """The reader for one search: a refresh must not give it two indexes to merge.
-
-        A reader without ``snapshot`` never replaces its index.
-        """
-        snapshot = getattr(type(self._index), "snapshot", None)
-        return self._index if snapshot is None else cast(IndexReader, snapshot(self._index))
-
     async def _hybrid_search(
         self,
         query_text: str,
@@ -161,12 +153,11 @@ class HybridRetriever:
         or `` & ``), runs per-concept searches and interleaves results
         for balanced coverage.
 
-        *index* is the :meth:`_snapshot` of a search that calls this more than
-        once.
+        *index* is the snapshot of a search that calls this more than once.
 
         Returns (results, version_compatibility_map).
         """
-        index = index or self._snapshot()
+        index = index or self._index.snapshot()
         concepts = decompose_query(query_text)
         if concepts is not None:
             return await self._multi_concept_search(
@@ -600,7 +591,7 @@ class HybridRetriever:
             cascade_steps.append({"method_name": input.symbol})
             cascade_steps.append({})
 
-            index = self._snapshot()
+            index = self._index.snapshot()
             cascade_filters: dict[str, Any] = base_filters
             for extra_filter in cascade_steps:
                 cascade_filters = {**base_filters, **extra_filter}
