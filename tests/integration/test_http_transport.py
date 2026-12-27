@@ -406,6 +406,23 @@ def test_get_is_refused_for_the_new_protocol(shared_hub: Hub) -> None:
     assert shared_hub.send("GET", None, headers).status == 405
 
 
+def test_idle_connection_outlives_a_clients_own_idle_limit(shared_hub: Hub) -> None:
+    """The load benchmark lost a request on a connection closed after 5 s idle."""
+    connection = http.client.HTTPConnection("127.0.0.1", shared_hub.port, timeout=10)
+    connection.connect()
+    connection.auto_open = 0  # a closed connection fails instead of reopening
+    try:
+        for pause in (6.5, 0):
+            body = json.dumps(_message(MODERN, "tools/list"))
+            connection.request("POST", "/mcp", body, _headers(MODERN, "tools/list"))
+            response = connection.getresponse()
+            assert response.status == 200
+            response.read()
+            time.sleep(pause)
+    finally:
+        connection.close()
+
+
 def test_get_opens_an_event_stream_for_the_old_protocol(shared_hub: Hub) -> None:
     connection = http.client.HTTPConnection("127.0.0.1", shared_hub.port, timeout=10)
     try:

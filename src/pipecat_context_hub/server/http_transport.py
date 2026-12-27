@@ -53,6 +53,11 @@ _ATEXIT_TIMEOUT_SECS = 1.0
 # also sent to the whole process group (up to 0.2 s apart when measured).
 _REPEAT_SIGNAL_SECS = 1.0
 
+# Longer than clients (often 5 s) and proxies (often 60 s) keep an idle
+# connection. With uvicorn's 5 s, a client can send a request on a connection
+# just as the server closes it.
+_KEEP_ALIVE_SECS = 75
+
 # The port a client leaves out of Host and Origin, by scheme.
 _DEFAULT_PORT_SCHEMES = {"80": "http", "443": "https"}
 
@@ -365,6 +370,7 @@ async def _serve(
             access_log=False,
             ws="none",
             lifespan="on",
+            timeout_keep_alive=_KEEP_ALIVE_SECS,
             # Typed as int; a fraction works.
             timeout_graceful_shutdown=shutdown_wait_secs,  # type: ignore[arg-type]
         )
