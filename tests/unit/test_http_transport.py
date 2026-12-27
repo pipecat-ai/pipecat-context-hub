@@ -14,8 +14,10 @@ from collections.abc import Iterator
 from typing import Any
 from unittest.mock import MagicMock
 
+import h11
 import pytest
 import uvicorn
+from h11._state import MIGHT_SWITCH_PROTOCOL
 from mcp.server import streamable_http_manager
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -28,6 +30,7 @@ from uvicorn.server import ServerState
 
 from pipecat_context_hub.server import http_transport
 from pipecat_context_hub.server.http_transport import (
+    BindError,
     ShutdownSignals,
     _disconnect_cancels,
     bind_error,
@@ -106,7 +109,7 @@ def test_parse_allowed_host_rejects(value: str) -> None:
 @pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "127.5.6.7", "::1"])
 def test_loopback_binds_need_no_allowed_host(host: str) -> None:
     assert is_loopback(host)
-    assert bind_error(host, []) is None
+    assert bind_error(host, [], []) is None
 
 
 @pytest.mark.parametrize(
@@ -114,18 +117,22 @@ def test_loopback_binds_need_no_allowed_host(host: str) -> None:
 )
 def test_other_binds_need_an_allowed_host(host: str) -> None:
     assert not is_loopback(host)
-    message = bind_error(host, [])
+    message = bind_error(host, [], [])
     assert message is not None
     assert "--allowed-host" in message
-    assert bind_error(host, ["hub.example.com"]) is None
+    assert bind_error(host, ["hub.example.com"], []) is None
 
 
 class _Bound:
     def __init__(self, address: str) -> None:
         self._address = address
+        self.closed = False
 
     def getsockname(self) -> tuple[str, int]:
         return self._address, 8000
+
+    def close(self) -> None:
+        self.closed = True
 
 
 @pytest.mark.parametrize(
@@ -224,15 +231,28 @@ async def test_the_loopback_bind_address_is_allowed_too() -> None:
     ],
 )
 async def test_one_rule_decides_the_bind_and_the_loopback_headers(
-    bind: str, addresses: list[str], loopback: bool, allowed: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    bind: str,
+    addresses: list[str],
+    loopback: bool,
+    allowed: list[str],
 ) -> None:
     """A `localhost` that resolved to a LAN address needed `--allowed-host`, but
     then accepted `Host: localhost` from the network all the same."""
-    exposed = non_loopback_addresses([_Bound(address) for address in addresses])  # type: ignore[misc]
+    bound: list[Any] = [_Bound(address) for address in addresses]
+    monkeypatch.setattr(http_transport, "bind_sockets", lambda _host, _port: bound)
 
-    assert (bind_error(bind, allowed, exposed) is None) == (loopback or bool(allowed))
+    if not loopback and not allowed:
+        with pytest.raises(BindError, match="--allowed-host"):
+            http_transport.bind(bind, 8000, allowed)
+        assert all(sock.closed for sock in bound)
+        return
+    binding = http_transport.bind(bind, 8000, allowed)
 
-    settings = build_transport_security(bind, allowed, exposed)
+    assert binding.sockets == tuple(bound) and not any(sock.closed for sock in bound)
+    network = [address for address in addresses if address not in ("127.0.0.1", "::1")]
+    assert list(binding.exposed) == network
+    settings = binding.security
     for host in ("localhost:8000", "127.0.0.1", "[::1]:8000"):
         assert await _status(settings, host) == (200 if loopback else 421), host
     if allowed:
@@ -321,12 +341,18 @@ async def _checked_status(settings: TransportSecuritySettings, host: bytes, orig
     """:func:`_status` for header bytes that pass through ``check_host_headers`` first."""
     statuses: list[int] = []
 
+    async def send(message: Any) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+        else:
+            assert message["body"] in (b"Invalid Host header", b"Invalid Origin header")
+
     async def app(scope: Any, _receive: Any, _send: Any) -> None:
         response = await TransportSecurityMiddleware(settings).validate_request(Request(scope))
         statuses.append(200 if response is None else response.status_code)
 
     headers = [(b"host", host)] + ([(b"origin", origin)] if origin else [])
-    await check_host_headers(app)({"type": "http", "headers": headers}, None, None)  # type: ignore[arg-type]
+    await check_host_headers(app)({"type": "http", "headers": headers}, None, send)  # type: ignore[arg-type]
     (status,) = statuses
     return status
 
@@ -371,6 +397,69 @@ async def test_headers_that_are_no_origin_or_host_are_refused() -> None:
     settings = build_transport_security("127.0.0.1", [], [])
     for origin in (b"null", b"://", b"http://", b"://localhost", b"http://a://localhost", b"\xff"):
         assert await _checked_status(settings, b"localhost", origin) == 403, origin
+
+
+_SUFFIXES = {
+    "": True,
+    ":8000": True,
+    ":08000": True,
+    ":65535": True,
+    ":": False,
+    ":0": False,
+    ":65536": False,
+    ":123456": False,
+    ":abc": False,
+    ":80x": False,
+    ":-1": False,
+    ":8000:9000": False,
+    ":8000/": False,
+    ":8000/path": False,
+    ":8000@evil.example.com": False,
+    ":@evil.example.com": False,
+    ":8000 evil.example.com": False,
+    ":x://localhost": False,
+    ":*": False,
+    ":\xb2": False,
+}
+
+
+@pytest.mark.parametrize("name", ["localhost", "127.0.0.1", "[::1]", "hub.example.com"])
+@pytest.mark.parametrize(("suffix", "valid"), _SUFFIXES.items())
+async def test_an_any_port_entry_takes_only_a_port(
+    caplog: pytest.LogCaptureFixture, name: str, suffix: str, valid: bool
+) -> None:
+    """The SDK compares `localhost:*` by prefix, so `localhost:abc` passed."""
+    settings = build_transport_security("127.0.0.1", ["hub.example.com"], [])
+    value = f"{name}{suffix}".encode("latin-1")
+
+    assert await _checked_status(settings, value, b"") == (200 if valid else 421)
+    assert await _checked_status(settings, b"localhost", b"http://" + value) == (
+        200 if valid else 403
+    )
+
+    logged = [record.getMessage() for record in caplog.records]
+    text = value.decode("latin-1")
+    assert logged == (
+        [] if valid else [f"Invalid Host header: {text}", f"Invalid Origin header: http://{text}"]
+    )
+
+
+async def test_an_absent_or_empty_origin_is_accepted_and_an_empty_host_is_not() -> None:
+    settings = build_transport_security("127.0.0.1", [], [])
+    assert await _checked_status(settings, b"localhost", b"") == 200
+    assert await _checked_status(settings, b"", b"") == 421
+    # Both wrong: the Host answer, as from the SDK.
+    assert await _checked_status(settings, b"localhost:x", b"null") == 421
+
+    passed: list[Any] = []
+
+    async def app(scope: Any, _receive: Any, _send: Any) -> None:
+        passed.append(scope["headers"])
+
+    headers = [(b"host", b"localhost"), (b"origin", b"")]
+    await check_host_headers(app)({"type": "http", "headers": headers}, None, None)  # type: ignore[arg-type]
+    assert passed == [headers]
+    assert await _status(settings, "localhost", "") == 200
 
 
 @pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/other"])
@@ -740,6 +829,50 @@ def test_shutdown_signals_record_the_first_signal(
     assert signal.getsignal(sig) is before
 
 
+@pytest.mark.parametrize(
+    ("wait_secs", "for_calls"),
+    [(0.0, 0.0), (0.05, 0.025), (0.2, 0.1), (0.25, 0.125), (0.5, 0.25), (5.0, 4.75)],
+)
+def test_calls_get_a_share_of_every_wait(
+    monkeypatch: pytest.MonkeyPatch, wait_secs: float, for_calls: float
+) -> None:
+    """A fixed 0.25 s for the index close left calls nothing of a shorter wait."""
+    clock = MagicMock()
+    monkeypatch.setattr(http_transport, "time", clock)
+    signals = ShutdownSignals(wait_secs)
+    assert signals.remaining_for_calls() == pytest.approx(for_calls)
+
+    signals._deadline = 100.0 + wait_secs
+    clock.monotonic.return_value = 100.0
+    assert signals.remaining_for_calls() == pytest.approx(for_calls)
+    clock.monotonic.return_value = 100.0 + for_calls
+    assert signals.remaining_for_calls() == pytest.approx(0.0)
+    assert signals.remaining() == pytest.approx(wait_secs - for_calls)
+
+
+def test_a_short_shutdown_wait_reaches_the_calls() -> None:
+    code, log, _ = _run_child(
+        """
+import types
+t.time = types.SimpleNamespace(monotonic=lambda: 0.0)
+serve_config, drain = t.uvicorn.Config, limit.drain
+def config(*args, **kwargs):
+    print("CALLS", kwargs["timeout_graceful_shutdown"], file=sys.stderr, flush=True)
+    return serve_config(*args, **kwargs)
+async def recorded(wait_secs):
+    print("CALLS", wait_secs, file=sys.stderr, flush=True)
+    return await drain(wait_secs)
+t.uvicorn.Config, limit.drain = config, recorded
+install(0.2)
+stop_when_listening()
+run()
+"""
+    )
+
+    assert code == 0, log
+    assert log.count("CALLS 0.1\n") == 2, log
+
+
 @pytest.mark.parametrize("searches", [1, 8, 20])
 def test_default_pool_holds_every_thread_of_the_widest_searches(searches: int) -> None:
     assert default_pool_size(searches) == searches * MAX_CONCEPTS * 2 + 8
@@ -793,8 +926,7 @@ def native_call():
 def run():
     t.serve_http(
         Server("test", on_list_tools=list_tools),
-        sockets=t.bind_sockets("127.0.0.1", port),
-        security=t.build_transport_security("127.0.0.1", [], []),
+        binding=t.bind("127.0.0.1", port, []),
         search_limit=limit, index_store=store, signals=signals,
     )
 """
@@ -964,7 +1096,7 @@ native_call()
 
 
 def test_a_uvicorn_shutdown_that_hangs_still_leaves_time_to_close_the_index() -> None:
-    """uvicorn's last step waits for closing connections without a timeout."""
+    """uvicorn's own timeout does not cover all of its shutdown."""
     code, log, took = _run_child(
         """
 import asyncio
@@ -1098,50 +1230,116 @@ run()
 _LIMIT = http_transport._MAX_HEADER_BYTES
 
 
+_OVER = _LIMIT + 1
+_CLOSE = "Connection: close\r\n"
+_UPGRADE = "Connection: Upgrade\r\nUpgrade: h2c\r\n"
+
+
 @pytest.mark.parametrize(
-    ("sent", "outcome"),
+    ("version", "header", "sent", "state", "outcome"),
     [
-        ([b"{}"], "reading"),
-        ([b"{}\r\n"], "reading"),
-        ([b"{}", b"x" * _LIMIT], "reading"),
-        ([b"{}", b"x" * _LIMIT, b"x"], "closed"),
-        ([b"{}" + b"x" * (_LIMIT + 1)], "closed"),
+        ("1.1", "", [b"{}"], h11.DONE, "reading"),
+        ("1.1", "", [b"{}\r\n"], h11.DONE, "reading"),
+        ("1.1", "", [b"{}" + b"x" * _LIMIT], h11.DONE, "reading"),
+        ("1.1", "", [b"{}" + b"x" * _OVER], h11.DONE, "closed"),
+        ("1.1", "", [b"{}", b"x" * _LIMIT], h11.DONE, "reading"),
+        ("1.1", "", [b"{}", b"x" * _LIMIT, b"x"], h11.DONE, "closed"),
+        # h11 parses nothing after this request, so uvicorn does not stop reading,
+        # and answers 400 if anything arrives in a later read.
+        ("1.1", _CLOSE, [b"{}"], h11.MUST_CLOSE, "reading"),
+        ("1.1", _CLOSE, [b"{}" + b"x" * _LIMIT], h11.MUST_CLOSE, "reading"),
+        ("1.1", _CLOSE, [b"{}" + b"x" * _OVER], h11.MUST_CLOSE, "closed"),
+        ("1.1", _CLOSE, [b"{}", b"x"], h11.ERROR, "closed with 400"),
+        ("1.0", "", [b"{}" + b"x" * _LIMIT], h11.MUST_CLOSE, "reading"),
+        ("1.0", "", [b"{}" + b"x" * _OVER], h11.MUST_CLOSE, "closed"),
+        ("1.0", "", [b"{}", b"x"], h11.ERROR, "closed with 400"),
+        ("1.1", _UPGRADE, [b"{}"], MIGHT_SWITCH_PROTOCOL, "reading"),
+        ("1.1", _UPGRADE, [b"{}" + b"x" * _LIMIT], MIGHT_SWITCH_PROTOCOL, "reading"),
+        ("1.1", _UPGRADE, [b"{}" + b"x" * _OVER], MIGHT_SWITCH_PROTOCOL, "closed"),
+        ("1.1", _UPGRADE, [b"{}", b"x" * _LIMIT, b"x"], MIGHT_SWITCH_PROTOCOL, "closed"),
         # The body itself: uvicorn stops at 64 KiB that the app has not read.
-        ([b"x" * (_LIMIT + 1)], "paused"),
+        ("1.1", "", [b"x" * _LIMIT], h11.SEND_BODY, "reading"),
+        ("1.1", "", [b"x" * _OVER], h11.SEND_BODY, "paused"),
+        ("1.1", _CLOSE, [b"x" * _OVER], h11.SEND_BODY, "paused"),
+        ("1.1", _UPGRADE, [b"x" * _OVER], h11.SEND_BODY, "paused"),
     ],
-    ids=["request", "a little more", "the limit", "over it", "over it at once", "body"],
 )
 async def test_what_a_connection_holds_while_a_request_is_answered(
-    sent: list[bytes], outcome: str
+    version: str, header: str, sent: list[bytes], state: Any, outcome: str
 ) -> None:
-    async def app(_scope: Any, _receive: Any, _send: Any) -> None:
-        await asyncio.sleep(60)
+    protocol, transport, server_state = _connection(_never_answers)
+    length = 2 if sent[0].startswith(b"{}") else 2**20
+    protocol.data_received(
+        f"POST / HTTP/{version}\r\nHost: a\r\n{header}Content-Length: {length}\r\n\r\n".encode()
+    )
+    for data in sent:
+        protocol.data_received(data)
 
+    try:
+        assert protocol.conn.their_state is state
+        assert transport.close.called == outcome.startswith("closed")
+        written = b"".join(call.args[0] for call in transport.write.call_args_list)
+        assert written.startswith(b"HTTP/1.1 400") == (outcome == "closed with 400")
+        if not transport.close.called:
+            assert protocol.flow.read_paused == (outcome == "paused")
+    finally:
+        await _cancel_all(server_state)
+
+
+@pytest.mark.parametrize(("extra", "outcome"), [(0, "reading"), (_OVER, "closed")])
+async def test_a_pipelined_request_is_read_and_limited_like_the_first(
+    extra: int, outcome: str
+) -> None:
+    """Its events are handled when the answer before it ends, not when data arrives."""
+    answers = [asyncio.Event(), asyncio.Event()]
+    waiting = iter(answers)
+
+    async def app(_scope: Any, _receive: Any, send: Any) -> None:
+        await next(waiting).wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    protocol, transport, server_state = _connection(app)
+    request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n{}"
+    try:
+        protocol.data_received(request)
+        first = protocol.cycle
+        # Held back until the first answer: under the limit so far, or `extra` over.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(http_transport, "_MAX_HEADER_BYTES", 2**20)
+            protocol.data_received(request + b"\r\n" + b"x" * extra)
+        assert not transport.close.called
+        answers[0].set()
+        while protocol.cycle is first:
+            await asyncio.sleep(0)
+
+        assert transport.close.called == (outcome == "closed")
+        if outcome == "reading":
+            assert not protocol.flow.read_paused
+    finally:
+        await _cancel_all(server_state)
+
+
+async def _never_answers(_scope: Any, _receive: Any, _send: Any) -> None:
+    await asyncio.sleep(60)
+
+
+def _connection(app: Any) -> tuple[Any, MagicMock, ServerState]:
     config = uvicorn.Config(app, log_config=None, lifespan="off", ws="none")
     config.load()
     state = ServerState()
     protocol = http_transport._HubProtocol(config=config, server_state=state, app_state={})
     transport = MagicMock()
     transport.get_extra_info.return_value = None
+    transport.is_closing.side_effect = lambda: transport.close.called
     protocol.connection_made(transport)
-    length = 2 if sent[0].startswith(b"{}") else 2**20
+    return protocol, transport, state
 
-    protocol.data_received(
-        f"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n".encode()
-    )
-    for data in sent:
-        protocol.data_received(data)
 
-    try:
-        if outcome == "closed":
-            transport.close.assert_called_once_with()
-        else:
-            transport.close.assert_not_called()
-            assert protocol.flow.read_paused == (outcome == "paused")
-    finally:
-        for task in state.tasks:
-            task.cancel()
-        await asyncio.gather(*state.tasks, return_exceptions=True)
+async def _cancel_all(state: ServerState) -> None:
+    for task in state.tasks:
+        task.cancel()
+    await asyncio.gather(*state.tasks, return_exceptions=True)
 
 
 # Every client of `leave` goes while its call still runs.

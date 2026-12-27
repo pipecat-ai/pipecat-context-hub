@@ -75,7 +75,8 @@ header.
   In the option and in the request's headers, upper and lower case are the same,
   `:08000` means `:8000`, and an IPv6 address can be written in any form.
 - An IPv6 address needs brackets. A scheme, a path, `*` or an empty value exits 1.
-- An unlisted `Host` gets 421 and an unlisted `Origin` gets 403. A request with
+- An unlisted `Host` gets 421 and an unlisted `Origin` gets 403. So does one that
+  is not a valid host or origin, such as `localhost:abc`. A request with
   no `Origin` is accepted. One that repeats `Host` or `Origin` gets 400.
 
 The server keeps no sessions and serves both MCP 2026-07-28 and older,
@@ -85,7 +86,8 @@ body over 4 MiB gets 413. A connection gets 400 and is closed once it has sent
 more than 64 KiB of headers that have not ended; somewhat longer headers can still
 pass when their end arrives in the read that crosses that limit. A connection that
 sends more than 64 KiB after a request, while the request is being answered, is
-closed without the answer.
+closed without the answer. After a request with `Connection: close`, anything that
+arrives later gets 400 and closes the connection.
 
 If a 2026-07-28 client disconnects before its answer, the call is cancelled, as
 that protocol asks: a search still waiting for a slot never starts, and a running

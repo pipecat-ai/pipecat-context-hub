@@ -630,6 +630,8 @@ the indexed pipecat version; re-verify against the current registry if they drif
     s=(-s -o /dev/null -w '%{http_code}\n')
     curl "${s[@]}" "$url" "${h[@]}" -H 'Host: evil.example.com' -d '{}'       # 421
     curl "${s[@]}" "$url" "${h[@]}" -H 'Origin: http://evil.example.com' -d '{}'  # 403
+    curl "${s[@]}" "$url" "${h[@]}" -H 'Host: localhost:abc' -d '{}'          # 421
+    curl "${s[@]}" "$url" "${h[@]}" -H 'Origin: http://localhost:abc' -d '{}'  # 403
     curl "${s[@]}" "$url" -H 'MCP-Protocol-Version: 2026-07-28'               # 405
     head -c 5000000 /dev/zero | curl "${s[@]}" "$url" "${h[@]}" --data-binary @-  # 413
     curl "${s[@]}" "$url" "${h[@]}" -H 'Origin: http://localhost' -H 'Origin: http://evil.example.com' -d '{}'  # 400

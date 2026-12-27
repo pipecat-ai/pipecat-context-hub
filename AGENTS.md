@@ -188,7 +188,7 @@ src/pipecat_context_hub/
 │   ├── exit_codes.py         # EXIT_INVALID_INPUT (1) / EXIT_INDEX_UNREADY (2) / EXIT_REFRESH_IN_PROGRESS (75), shared by serve, refresh and the CLI queries
 │   ├── staleness.py          # staleness_info (reads the index age, never raises) / annotate_response — index-age footer on tool responses
 │   ├── corpus_hint.py        # indexed_repos / groups_not_indexed (the one "not indexed" predicate, shared with get_hub_status) + corpus_hint / attach_corpus_hint
-│   ├── response_finish.py    # read_index_notes (corpus hint, staleness footer; called before the tool reads the index, so results from an old index never look fresh) + finish_response (adds them) — the two steps both front doors call; inputs from SourceConfig.repo_sets()
+│   ├── response_finish.py    # read_index_notes (corpus hint, staleness footer; called before the tool reads the index, so results from an old index never look fresh, and given the parsed input, `server/dispatch.py`'s `parse_arguments`, so nothing searches text of unchecked length) + finish_response (adds them) — the two steps both front doors call; inputs from SourceConfig.repo_sets()
 │   ├── support_links.py      # RETRIEVAL_QUALITY_ISSUE_URL / BUG_REPORT_ISSUE_URL — single source for MCP + CLI report-hint URLs
 │   ├── markdown.py           # fence-aware heading utils (fenced_ranges, inside_fence, iter_headings, extract_section, heading_titles) — shared by docs ingest + retrieval
 │   └── versioning.py         # LATEST_SENTINEL / HEAD_SENTINEL / DEFAULT_FRAMEWORK_PIN / is_latest_sentinel / is_head_sentinel / canonicalize_framework_pin / parse_release_version / exact_release_version — shared tag/version helpers for `--framework-version` (pin, the `latest`/`head` sentinels, the default pin, and provenance stamping)
@@ -202,7 +202,7 @@ src/pipecat_context_hub/
 └── server/
     ├── main.py               # MCP server setup (_SERVER_VERSION here; INSTRUCTIONS_CLIENT_WINDOW / INSTRUCTIONS_TRUST_PHRASES guard the 4096-char instructions window)
     ├── transport.py          # stdio transport + parent-death / grandparent-death watchdogs (idle = fallback)
-    ├── http_transport.py     # stateless HTTP transport: bind and Host/Origin rules (one canonical host form for `--allowed-host` and both headers), _HubProtocol (header and trailing-byte limit; keeps reading so that a disconnect is noticed), cancel on disconnect, ShutdownSignals (the one shutdown deadline), log redaction
+    ├── http_transport.py     # stateless HTTP transport: `bind` (sockets plus the bind and Host/Origin rules that follow from their addresses, as one `HttpBinding`; one canonical host form for `--allowed-host` and both headers, and a header that does not parse is refused), _HubProtocol (header and trailing-byte limit; keeps reading so that a disconnect is noticed), cancel on disconnect, ShutdownSignals (the one shutdown deadline), log redaction
     ├── search_limit.py       # SearchLimit: cap on concurrent searches (HTTP only)
     └── tools/                # Per-tool handler modules
 

@@ -7421,7 +7421,9 @@ class TestServeTransportOptions:
         stubbed_serve["serve_stdio"].assert_not_called()
         stubbed_serve["bind_sockets"].assert_called_once_with("127.0.0.1", 8000)
         served = stubbed_serve["serve_http"].call_args
-        assert served.kwargs["sockets"] == stubbed_serve["bind_sockets"].return_value
+        binding = served.kwargs["binding"]
+        assert list(binding.sockets) == stubbed_serve["bind_sockets"].return_value
+        assert "localhost:*" in binding.security.allowed_hosts and not binding.exposed
         assert served.kwargs["search_limit"] is limit
         assert served.kwargs["signals"].wait_secs == 8.0
         for sock in stubbed_serve["bind_sockets"].return_value:

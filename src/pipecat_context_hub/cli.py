@@ -15,7 +15,6 @@ import logging
 import math
 import os
 import shutil
-import socket
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -933,7 +932,7 @@ def _resolve_http_settings(
         allowed = tuple(map(parse_allowed_host, allowed_hosts or server.allowed_hosts))
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
-    problem = bind_error(host, allowed)
+    problem = bind_error(host, allowed, exposed=())
     if problem:
         raise click.ClickException(problem)
     return server.model_copy(
@@ -978,37 +977,28 @@ def serve(
 
     # HTTP: claim the port and take over the signals before the slow startup.
     signals: ShutdownSignals | None = None
-    sockets: list[socket.socket] = []
-    exposed: list[str] = []
+    binding: HttpBinding | None = None
     if config.server.transport == "http":
         from pipecat_context_hub.server.http_transport import (
+            BindError,
+            HttpBinding,
             ShutdownSignals,
-            bind_error,
-            bind_sockets,
-            non_loopback_addresses,
+            bind,
         )
 
-        host, port = config.server.host, config.server.port
         try:
-            sockets = bind_sockets(host, port)
-        except OSError as exc:
-            raise click.ClickException(
-                f"Cannot listen on {host!r} port {port}: "
-                f"{exc.strerror or exc}. Stop whatever uses the port, or pass another "
-                "--host or --port."
-            ) from exc
-        for sock in sockets:
-            ctx.call_on_close(sock.close)
-        exposed = non_loopback_addresses(sockets)
-        problem = bind_error(host, config.server.allowed_hosts, exposed)
-        if problem:
-            raise click.ClickException(problem)
-        if exposed:
+            binding = bind(config.server.host, config.server.port, config.server.allowed_hosts)
+        except BindError as exc:
+            raise click.ClickException(str(exc)) from exc
+        ctx.call_on_close(binding.close)
+        if binding.exposed:
             logger.warning(
                 "Listening on a non-loopback address. The endpoint has no authentication: "
                 "anyone who can reach it can use this server."
             )
-        # Until here the default signal handling applies: nothing is open yet.
+        # Until here the default signal handling applies: the sockets are bound, but
+        # no model or index is open. HTTP ends in os._exit, which skips click's
+        # cleanup and `finally`: what must also run then needs `atexit`.
         signals = ShutdownSignals(config.server.effective_shutdown_wait_secs)
         signals.install()
         ctx.call_on_close(signals.uninstall)
@@ -1054,7 +1044,7 @@ def serve(
         serve_lock.acquire(attempts=5)
         ctx.call_on_close(serve_lock.release)
         if signals is not None:
-            atexit.register(serve_lock.release)  # the HTTP exit skips click's cleanup
+            atexit.register(serve_lock.release)
     except (IndexLockedError, OSError):
         logger.debug("Could not take the serve lock; refresh won't see this server", exc_info=True)
 
@@ -1228,19 +1218,13 @@ def serve(
             search_limit=search_limit,
         )
 
-        if signals is not None and search_limit is not None:
-            from pipecat_context_hub.server.http_transport import (
-                build_transport_security,
-                serve_http,
-            )
+        if signals is not None and search_limit is not None and binding is not None:
+            from pipecat_context_hub.server.http_transport import serve_http
 
             # Does not return: it closes the index and ends the process.
             serve_http(
                 server,
-                sockets=sockets,
-                security=build_transport_security(
-                    config.server.host, config.server.allowed_hosts, exposed
-                ),
+                binding=binding,
                 search_limit=search_limit,
                 index_store=index_store,
                 signals=signals,

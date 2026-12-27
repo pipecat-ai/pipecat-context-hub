@@ -393,7 +393,7 @@ sequenceDiagram
   - One request in about 1,200 was lost: uvicorn closes an idle connection after 5 seconds, just as a client may reuse it. The server now waits 75 seconds.
   - `get_hub_status` and `tools/list` reached a p95 of 0.4 to 0.8 seconds with 100 clients, because the benchmark's clients started, timed out, and retried in the same instant. They now start over 5 seconds and vary the pause. A real burst of 100 requests at once would still see that delay.
   - The benchmark also left out searches that finished after their step, which hid the longest waits. It now counts them.
-- 2026-12-27, Phase 4: `get_hub_status` counted the whole index twice per call (0.4 s). The counts are now kept until the next refresh.
+- 2026-12-27, Phase 4: `get_hub_status` counted the whole index twice per call (0.4 s). The counts are now kept until another process writes the keyword index or the index is reopened.
 - 2026-12-27, review round 1, decisions. 17 findings were fixed, none were turned down:
   - Shutdown has one deadline, counted from the first signal, and it now holds in every state once the port is bound, model loading and a stuck index close included. A thread of its own waits for the signals and ends the process, because the main thread runs signal handlers only between Python instructions. After the deadline, only the exit hooks get up to 1 second more. With a wait of 0 the process exits at once and may leave the index open.
   - A disconnect cancels a request of MCP 2026-07-28 or later, which that protocol asks for and the SDK does only for streamed responses. A search still in the queue never starts; a running one keeps its slot until its threads end. Older protocols say a disconnect is not a cancellation, so nothing changes for them. For new clients this replaces the trade-off above, "Accept that an abandoned search still runs".
@@ -433,6 +433,17 @@ sequenceDiagram
   - The shutdown deadline does not cover the lookup of a `--host` name, before the port is bound. Nothing is open then: SIGTERM ends the process at once, and Ctrl-C when the lookup returns. The code stays as it is.
   - `check_deprecation` reads have a pool of one thread, like the capped reranks, instead of a lock and a callback. `snapshot()` is part of the `IndexReader` protocol. A test sends each protocol header through the SDK's session manager, so that an SDK change to the routing rule fails here.
   - The 64 KiB header limit applies to headers that have not ended after a read. 100 KB of headers that arrived at once were accepted, so the smoke test now sends 400 KB.
+- 2026-12-27: PR #173 has merged (9c2c907) and is in this branch, so its two mentions above the marker ("Before starting", "Dependencies") no longer block anything.
+- 2026-12-27, review round 3, decisions. 16 findings (two pairs were duplicates): 15 accepted, 1 refuted.
+  - Both front doors parse a tool's arguments with its input model before anything else reads them (`parse_arguments`), and the step that reads the index notes takes the parsed input. The hint had searched the raw text before its limit was checked: a 4 MB query took 2.2 s, and 8 at once took 18 s with stalls of 2.4 s. Now they take 4 ms and 28 ms. The other design, reading the indexed repos on every search and matching the hint afterwards, would add 82 ms to each one-shot search of about 1.2 s. An invalid search also no longer waits for a slot.
+  - Every index read, for `get_hub_status` and metadata too, goes through one function that compares the `refresh` generation after the read, whether it returned or failed. A read that failed because a `refresh` had deleted its collection used to return the raw Chroma error.
+  - The hub refuses a `Host` (421) or `Origin` (403) that does not parse, on every path. This replaces "goes to the SDK as before" in round 2: the SDK compares `localhost:*` by prefix, so `localhost:abc` passed. An empty port (`localhost:`) is refused too.
+  - The 64 KiB limit on bytes after a request now holds in every h11 state except the request body, which uvicorn limits. After `Connection: close`, one read could leave up to 256 KiB. That was bounded, and a disconnect was noticed, but the limit was not the documented one. The check also runs when a pipelined request starts, not only when data arrives.
+  - `bind` in `http_transport.py` binds, applies the bind rule to the bound addresses, and returns the sockets with their header rules as one object.
+  - The time kept back for closing the index is at most half of the shutdown wait, so a wait of 0.25 s or less still gives calls some time.
+  - stdio no longer closes the index under a read that outlasts its 5 seconds. Python waits for that thread before it exits in either case; the forced close only made the read fail, and an index that was only read needs no close.
+  - Refuted: that the SDK never parses forms. Its authentication routes do (`mcp/server/auth`), so the `python-multipart` entry in AGENTS.md stands.
+  - Search latency did not change (real index, p50: one concept 121 ms against 120 ms before, five concepts 443 ms against 441 ms).
 
 ## Promoted Decisions
 

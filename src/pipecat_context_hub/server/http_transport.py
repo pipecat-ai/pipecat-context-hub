@@ -21,6 +21,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from types import FrameType, TracebackType
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -52,7 +53,8 @@ _LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
 _BRACKETED_HOST = re.compile(r"\[(?P<address>[0-9a-f:.]+)\](?::(?P<port>[0-9]{1,5}))?")
 _NAMED_HOST = re.compile(r"(?P<name>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?)(?::(?P<port>[0-9]{1,5}))?")
 
-# Kept back from running calls, so that the index can still be closed after them.
+# Kept back from running calls, so that the index can still be closed after them:
+# this, or half of a shorter shutdown wait.
 _CLOSE_SECS = 0.25
 _ATEXIT_TIMEOUT_SECS = 1.0
 _INDEX_LEFT_OPEN = "Shutdown: index left open, the shutdown wait ran out."
@@ -151,10 +153,11 @@ def _only_loopback(host: str, exposed: Sequence[str]) -> bool:
     return is_loopback(host) and not exposed
 
 
-def bind_error(host: str, allowed_hosts: Sequence[str], exposed: Sequence[str] = ()) -> str | None:
+def bind_error(host: str, allowed_hosts: Sequence[str], exposed: Sequence[str]) -> str | None:
     """Why ``serve`` must not listen on *host*, or ``None`` if it may.
 
-    Asked again once *host* is bound, with its :func:`non_loopback_addresses`.
+    *exposed*: its :func:`non_loopback_addresses`, or nothing if it is not bound
+    yet. :func:`bind` asks again once it is.
     """
     if allowed_hosts or _only_loopback(host, exposed):
         return None
@@ -200,40 +203,59 @@ def build_transport_security(
     )
 
 
-def _canonical_header(value: bytes) -> bytes:
-    """A ``Host`` or ``Origin`` value with its host in canonical form.
+def _canonical_origin(value: str) -> str:
+    """*value* (``SCHEME://HOST[:PORT]``) in canonical form, or ``ValueError``."""
+    scheme, separator, host = value.partition("://")
+    if not separator:
+        raise ValueError(f"not an origin: {value!r}")
+    return f"{scheme.lower()}://{_canonical_host(host)}"
 
-    One that holds no valid host is only lower-cased, for the SDK to judge.
-    """
-    text = value.lower().decode("latin-1")
-    scheme, separator, host = text.rpartition("://")
-    with contextlib.suppress(ValueError):
-        text = f"{scheme}{separator}{_canonical_host(host)}"
-    return text.encode("latin-1")
+
+# How each header is parsed, and the SDK's status for one that it refuses.
+_CHECKED_HEADERS: dict[bytes, tuple[str, Callable[[str], str], int]] = {
+    b"host": ("Host", _canonical_host, 421),
+    b"origin": ("Origin", _canonical_origin, 403),
+}
 
 
 def check_host_headers(app: ASGIApp) -> ASGIApp:
     """*app*, given one ``Host`` and at most one ``Origin``, in canonical form.
 
-    The SDK reads only the first of repeated headers, so a second could carry a
-    value it would refuse. It also compares them as text with the canonical
-    lists of :func:`build_transport_security`, but some clients (curl among
-    them) send the host as the user typed it.
+    A value that does not parse is refused here, as the SDK refuses one that is
+    not listed: the SDK compares text, and ``localhost:*`` in its list matches
+    anything that starts with ``localhost:``. It also reads only the first of
+    repeated headers, so a second could carry a value it would refuse.
     """
 
     async def checked(scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http":
-            names = [name for name, _ in scope["headers"]]
-            if names.count(b"host") > 1 or names.count(b"origin") > 1:
-                refusal = PlainTextResponse("Repeated Host or Origin header", status_code=400)
-                await refusal(scope, receive, send)
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+
+        async def refuse(text: str, status: int) -> None:
+            await PlainTextResponse(text, status_code=status)(scope, receive, send)
+
+        names = [name for name, _ in scope["headers"]]
+        if any(names.count(name) > 1 for name in _CHECKED_HEADERS):
+            await refuse("Repeated Host or Origin header", 400)
+            return
+        headers = dict(scope["headers"])
+        canonical: dict[bytes, bytes] = {}
+        for name, (label, parse, status) in _CHECKED_HEADERS.items():
+            value = headers.get(name, b"").decode("latin-1")
+            if not value:
+                continue  # the SDK treats an empty header like an absent one
+            try:
+                canonical[name] = parse(value).encode("latin-1")
+            except ValueError:
+                logger.warning("Invalid %s header: %s", label, value)
+                await refuse(f"Invalid {label} header", status)
                 return
-            headers = [
-                (name, _canonical_header(value) if name in (b"host", b"origin") else value)
-                for name, value in scope["headers"]
-            ]
-            scope = {**scope, "headers": headers}
-        await app(scope, receive, send)
+        await app(
+            {**scope, "headers": [(n, canonical.get(n, v)) for n, v in scope["headers"]]},
+            receive,
+            send,
+        )
 
     return checked
 
@@ -354,6 +376,50 @@ def bind_sockets(host: str, port: int) -> list[socket.socket]:
     return sockets
 
 
+class BindError(Exception):
+    """``serve`` cannot, or must not, listen. The message is for the operator."""
+
+
+@dataclass(frozen=True)
+class HttpBinding:
+    """Bound sockets, with the header rules that follow from their addresses."""
+
+    sockets: tuple[socket.socket, ...]
+    security: TransportSecuritySettings
+    # The addresses that other machines may reach.
+    exposed: tuple[str, ...]
+
+    def close(self) -> None:
+        for sock in self.sockets:
+            sock.close()
+
+
+def bind(host: str, port: int, allowed_hosts: Sequence[str]) -> HttpBinding:
+    """Bind *host* and settle, from the addresses it got, whom to answer.
+
+    Raises :class:`BindError`, with nothing left open.
+    """
+    try:
+        sockets = bind_sockets(host, port)
+    except OSError as exc:
+        raise BindError(
+            f"Cannot listen on {host!r} port {port}: "
+            f"{exc.strerror or exc}. Stop whatever uses the port, or pass another "
+            "--host or --port."
+        ) from exc
+    try:
+        exposed = non_loopback_addresses(sockets)
+        problem = bind_error(host, allowed_hosts, exposed)
+        if problem:
+            raise BindError(problem)
+        security = build_transport_security(host, allowed_hosts, exposed)
+    except BaseException:
+        for sock in sockets:
+            sock.close()
+        raise
+    return HttpBinding(tuple(sockets), security, tuple(exposed))
+
+
 def default_pool_size(max_searches: int) -> int:
     """Threads for the loop's default executor.
 
@@ -438,6 +504,10 @@ class ShutdownSignals:
             return self.wait_secs
         return max(self._deadline - time.monotonic(), 0.0)
 
+    def remaining_for_calls(self) -> float:
+        """:meth:`remaining`, less the time kept back for closing the index."""
+        return max(self.remaining() - min(_CLOSE_SECS, self.wait_secs / 2), 0.0)
+
     def attach(self, on_stop: Callable[[], object]) -> None:
         """Call *on_stop* from the thread when shutdown begins, or now if it has.
 
@@ -497,14 +567,14 @@ class _HubProtocol(H11Protocol):
     sent, and a socket that is not read does not report that its client left.
     """
 
-    def data_received(self, data: bytes) -> None:
-        super().data_received(data)
-        # During the body, the pause is uvicorn's limit on unread body bytes.
-        if self.flow.read_paused and self.conn.their_state is not h11.SEND_BODY:
-            if len(self.conn.trailing_data[0]) > _MAX_HEADER_BYTES:
-                self.transport.close()
-            else:
-                self.flow.resume_reading()
+    def handle_events(self) -> None:
+        super().handle_events()
+        if self.conn.their_state is h11.SEND_BODY:
+            return  # uvicorn limits the body bytes that the app has not read
+        if len(self.conn.trailing_data[0]) > _MAX_HEADER_BYTES:
+            self.transport.close()
+        else:
+            self.flow.resume_reading()
 
 
 class _HubServer(uvicorn.Server):
@@ -549,8 +619,7 @@ def _log_loop_error(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -
 async def _serve(
     server: Server,
     *,
-    sockets: list[socket.socket],
-    security: TransportSecuritySettings,
+    binding: HttpBinding,
     search_limit: SearchLimit,
     index_store: ReopeningIndexStore,
     signals: ShutdownSignals,
@@ -561,16 +630,13 @@ async def _serve(
         ThreadPoolExecutor(max_workers=default_pool_size(search_limit.max_running))
     )
 
-    def calls_remaining() -> float:
-        return max(signals.remaining() - _CLOSE_SECS, 0.0)
-
     failed = False
     if not signals.requested:
         app = server.streamable_http_app(
             streamable_http_path=MCP_PATH,
             stateless_http=True,
             json_response=True,
-            transport_security=security,
+            transport_security=binding.security,
         )
         config = uvicorn.Config(
             check_host_headers(cancel_on_disconnect(app)),
@@ -585,7 +651,7 @@ async def _serve(
             timeout_keep_alive=_KEEP_ALIVE_SECS,
             # uvicorn types this as int, but only passes it to asyncio.wait_for,
             # which takes a float.
-            timeout_graceful_shutdown=calls_remaining(),  # type: ignore[arg-type]
+            timeout_graceful_shutdown=signals.remaining_for_calls(),  # type: ignore[arg-type]
         )
         http = _HubServer(config)
         stop = asyncio.Event()
@@ -597,13 +663,16 @@ async def _serve(
             stop.set()
 
         signals.attach(lambda: loop.call_soon_threadsafe(stop_serving))
-        serving = asyncio.create_task(http.serve(sockets=sockets), name="hub-http-serve")
+        serving = asyncio.create_task(
+            http.serve(sockets=list(binding.sockets)), name="hub-http-serve"
+        )
         stopping = asyncio.create_task(stop.wait(), name="hub-http-stop")
-        listening = asyncio.create_task(_log_when_listening(http, sockets))
+        listening = asyncio.create_task(_log_when_listening(http, binding.sockets))
         await asyncio.wait({serving, stopping}, return_when=asyncio.FIRST_COMPLETED)
         listening.cancel()
-        # uvicorn also waits for closing connections, without a timeout.
-        await asyncio.wait({serving}, timeout=calls_remaining())
+        # uvicorn's own timeout starts later than the deadline, and does not cover
+        # the last steps of its shutdown.
+        await asyncio.wait({serving}, timeout=signals.remaining_for_calls())
         error = serving.exception() if serving.done() else None
         if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
             logger.error("Another server took the port while this one was starting.")
@@ -618,7 +687,7 @@ async def _serve(
     closed = False
     # A search between two index reads holds no index handle, so close only
     # once every search has ended.
-    if await search_limit.drain(calls_remaining()):
+    if await search_limit.drain(signals.remaining_for_calls()):
         # Blocks the loop, which has nothing left to do.
         try:
             closed = index_store.close(signals.remaining())
@@ -629,7 +698,7 @@ async def _serve(
     _exit_now(1 if failed else 0, None if closed else _INDEX_LEFT_OPEN)
 
 
-async def _log_when_listening(http: uvicorn.Server, sockets: list[socket.socket]) -> None:
+async def _log_when_listening(http: uvicorn.Server, sockets: Sequence[socket.socket]) -> None:
     while not http.started:
         await asyncio.sleep(0.05)
     for sock in sockets:
@@ -642,8 +711,7 @@ async def _log_when_listening(http: uvicorn.Server, sockets: list[socket.socket]
 def serve_http(
     server: Server,
     *,
-    sockets: list[socket.socket],
-    security: TransportSecuritySettings,
+    binding: HttpBinding,
     search_limit: SearchLimit,
     index_store: ReopeningIndexStore,
     signals: ShutdownSignals,
@@ -663,8 +731,7 @@ def serve_http(
     asyncio.run(
         _serve(
             server,
-            sockets=sockets,
-            security=security,
+            binding=binding,
             search_limit=search_limit,
             index_store=index_store,
             signals=signals,

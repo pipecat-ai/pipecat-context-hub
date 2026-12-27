@@ -215,9 +215,10 @@ Current controls:
 - binds `127.0.0.1` by default; a non-loopback address needs `--allowed-host`
   and logs a warning. The addresses actually bound decide, not the name
 - `Host` and `Origin` are checked on every request to `/mcp` (421 and 403), which
-  covers DNS rebinding. A request with no `Origin` is accepted. A request to any
-  path that repeats either header is refused with 400. Other paths answer 404, or
-  307 for `/mcp/`, without that check, because they reach no tool and no data
+  covers DNS rebinding. A request with no `Origin` is accepted. On every path, a
+  value that is not a valid host or origin gets the same refusal, and a request
+  that repeats either header gets 400. Other paths answer 404, or 307 for `/mcp/`,
+  without looking the values up, because they reach no tool and no data
 - the transport, address and port are command options only, so a config file
   cannot turn a stdio server into an HTTP one
 - a connection that holds more than 64 KiB of unfinished headers, or of bytes
@@ -225,6 +226,8 @@ Current controls:
   each read of up to 256 KiB, so that much more can be held, and headers that end
   in that read are accepted. Request bodies over 4 MiB are refused with 413 (the
   SDK's limit)
+- the length of a tool's arguments is checked before anything else reads them and
+  before a search takes a slot
 - searches and reranks running at once are capped; a search that gets no slot
   in time is turned away
 - a search keeps its slot until its threads end, so a disconnect cannot start

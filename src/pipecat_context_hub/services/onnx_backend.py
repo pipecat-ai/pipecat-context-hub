@@ -321,7 +321,8 @@ class _OnnxSession:
         # (median, batch of 32): 1 thread 13.8ms, 2 threads 16.4ms, 4 threads
         # 9.5ms, all cores 10.2ms — while single-query latency is flat at
         # ~0.85ms across all settings. Four is the knee. Those figures say
-        # nothing about the cross-encoder, which passes its own thread count.
+        # nothing about the cross-encoder, whose own count
+        # (``_CROSS_ENCODER_THREADS``) is unset, so it gets the same default.
         options = ort.SessionOptions()
         options.intra_op_num_threads = self.intra_op_threads
         self._session = ort.InferenceSession(

@@ -170,9 +170,10 @@ The options and limits are in [the command-line guide](cli.md#serving-over-http)
   network address that this machine's name lookup gives.
 - **A client gets 400** — the request repeats its `Host` or `Origin` header, its
   headers are too long (over 64 KiB), or it is not valid HTTP or MCP.
-- **A client gets 421** — its `Host` header is not listed. Pass the host name the
+- **A client gets 421** — its `Host` header is not listed, or not valid. Pass the host name the
   client uses (behind a proxy, the public one) with `--allowed-host`.
-- **A client gets 403** — the request has an `Origin` header that is not listed,
+- **A client gets 403** — the request has an `Origin` header that is not listed or
+  not valid,
   as when a web page on another host calls the hub.
 - **A tool returns `The Pipecat context hub is busy`** — every search slot stayed
   taken for the whole search wait. Retry; if it happens often, see the search
