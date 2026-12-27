@@ -213,6 +213,9 @@ just benchmark-stability
 just benchmark-rerank
 just benchmark-http-load
 
+# Reranker settings: change the seconds per setting (default 3; shorter runs are unreliable)
+PIPECAT_HUB_RERANK_BENCHMARK_SECS=10 just benchmark-rerank
+
 # HTTP load: change the seconds per step and the client counts
 PIPECAT_HUB_HTTP_LOAD_SECS=60 PIPECAT_HUB_HTTP_LOAD_CLIENTS=1,16 just benchmark-http-load
 

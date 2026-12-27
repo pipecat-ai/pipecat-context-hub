@@ -25,12 +25,14 @@ from types import FrameType, TracebackType
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio
+import h11
 import uvicorn
 from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
 from starlette.responses import PlainTextResponse
+from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from pipecat_context_hub.server.transport import _run_atexit_bounded
 from pipecat_context_hub.services.retrieval.decompose import MAX_CONCEPTS
@@ -64,8 +66,9 @@ _REPEAT_SIGNAL_SECS = 1.0
 # just as the server closes it.
 _KEEP_ALIVE_SECS = 75
 
-# A request's headers, and what else the parser may hold before it has a whole
-# event. The Host, Origin and body checks all run only after the headers end.
+# What a connection may hold of headers that have not ended (the Host, Origin and
+# body checks all run only after they do), and of bytes that follow a request
+# while it is answered. Checked after each read, which can add 256 KiB.
 _MAX_HEADER_BYTES = 64 * 1024
 
 # The port a client leaves out of Host and Origin, by scheme.
@@ -78,32 +81,37 @@ _REQUEST_LOGGERS = ("mcp", "uvicorn")
 # -- bind and header rules -----------------------------------------------------
 
 
-def parse_allowed_host(value: str) -> str:
-    """Return *value* (``HOST[:PORT]``) as clients send it, or raise ``ValueError``.
+def _canonical_host(value: str) -> str:
+    """*value* (``HOST[:PORT]``) in the one spelling all equal ones share.
 
-    That is in lower case, with the port in plain decimal and an IPv6 address in
-    its short form. An IPv6 address needs brackets. A scheme, a path, ``*`` and
-    an empty value are invalid.
+    That is in lower case, with the port in plain decimal and an IPv6 address
+    (which needs brackets) in its short form. Raises ``ValueError`` for anything
+    else, such as a scheme, a path, ``*`` or an empty value.
     """
     text = value.lower()
+    if match := _BRACKETED_HOST.fullmatch(text):
+        name = f"[{_short_ipv6(match['address'])}]"
+    elif match := _NAMED_HOST.fullmatch(text):
+        name = match["name"]
+    else:
+        raise ValueError(f"not a host: {value!r}")
+    if match["port"] is None:
+        return name
+    port = int(match["port"])
+    if not 0 < port <= 65535:
+        raise ValueError(f"not a port: {port}")
+    return f"{name}:{port}"
+
+
+def parse_allowed_host(value: str) -> str:
+    """The canonical form of an ``--allowed-host`` value, or ``ValueError`` with advice."""
     try:
-        if match := _BRACKETED_HOST.fullmatch(text):
-            name = f"[{_short_ipv6(match['address'])}]"
-        elif match := _NAMED_HOST.fullmatch(text):
-            name = match["name"]
-        else:
-            raise ValueError
-        if match["port"] is None:
-            return name
-        port = int(match["port"])
-        if not 0 < port <= 65535:
-            raise ValueError
+        return _canonical_host(value)
     except ValueError:
         raise ValueError(
             f"Invalid --allowed-host {value!r}: use HOST or HOST:PORT, with brackets "
             "around an IPv6 address, and no scheme, path or '*'."
         ) from None
-    return f"{name}:{port}"
 
 
 def _short_ipv6(text: str) -> str:
@@ -134,13 +142,21 @@ def non_loopback_addresses(sockets: Sequence[socket.socket]) -> list[str]:
     return [address for address in addresses if not is_loopback(address)]
 
 
+def _only_loopback(host: str, exposed: Sequence[str]) -> bool:
+    """Whether *host* means loopback, and bound no other address.
+
+    *exposed* is its :func:`non_loopback_addresses`: even ``localhost`` is
+    whatever the machine's name lookup says.
+    """
+    return is_loopback(host) and not exposed
+
+
 def bind_error(host: str, allowed_hosts: Sequence[str], exposed: Sequence[str] = ()) -> str | None:
     """Why ``serve`` must not listen on *host*, or ``None`` if it may.
 
-    Asked again once *host* is bound, with its :func:`non_loopback_addresses`:
-    even ``localhost`` is whatever the machine's name lookup says.
+    Asked again once *host* is bound, with its :func:`non_loopback_addresses`.
     """
-    if allowed_hosts or (is_loopback(host) and not exposed):
+    if allowed_hosts or _only_loopback(host, exposed):
         return None
     where = f"{host!r} ({', '.join(exposed)})" if exposed else repr(host)
     return (
@@ -149,8 +165,14 @@ def bind_error(host: str, allowed_hosts: Sequence[str], exposed: Sequence[str] =
     )
 
 
-def build_transport_security(host: str, allowed_hosts: Sequence[str]) -> TransportSecuritySettings:
-    """The Host and Origin lists for a server bound to *host*."""
+def build_transport_security(
+    host: str, allowed_hosts: Sequence[str], exposed: Sequence[str]
+) -> TransportSecuritySettings:
+    """The Host and Origin lists for a server bound to *host*.
+
+    *exposed*: its :func:`non_loopback_addresses`. With any, only
+    *allowed_hosts* are listed.
+    """
     hosts: list[str] = []
     origins: list[str] = []
 
@@ -159,10 +181,8 @@ def build_transport_security(host: str, allowed_hosts: Sequence[str]) -> Transpo
             hosts.append(name)
             origins.extend(f"{scheme}://{name}" for scheme in schemes)
 
-    if is_loopback(host):
-        bound = host.lower()
-        if ":" in bound:
-            bound = f"[{bound}]"
+    if _only_loopback(host, exposed):
+        bound = _canonical_host(f"[{host}]" if ":" in host else host)
         for name in dict.fromkeys((*_LOOPBACK_NAMES, bound)):
             allow(name, ("http",), any_port=True)
     for value in allowed_hosts:
@@ -180,13 +200,25 @@ def build_transport_security(host: str, allowed_hosts: Sequence[str]) -> Transpo
     )
 
 
+def _canonical_header(value: bytes) -> bytes:
+    """A ``Host`` or ``Origin`` value with its host in canonical form.
+
+    One that holds no valid host is only lower-cased, for the SDK to judge.
+    """
+    text = value.lower().decode("latin-1")
+    scheme, separator, host = text.rpartition("://")
+    with contextlib.suppress(ValueError):
+        text = f"{scheme}{separator}{_canonical_host(host)}"
+    return text.encode("latin-1")
+
+
 def check_host_headers(app: ASGIApp) -> ASGIApp:
-    """*app*, given one ``Host`` and at most one ``Origin``, in lower case.
+    """*app*, given one ``Host`` and at most one ``Origin``, in canonical form.
 
     The SDK reads only the first of repeated headers, so a second could carry a
-    value it would refuse. It also compares them exactly with the lower-case
-    lists of :func:`build_transport_security`, but host names ignore case, and
-    some clients (curl among them) send the name as the user typed it.
+    value it would refuse. It also compares them as text with the canonical
+    lists of :func:`build_transport_security`, but some clients (curl among
+    them) send the host as the user typed it.
     """
 
     async def checked(scope: Scope, receive: Receive, send: Send) -> None:
@@ -197,7 +229,7 @@ def check_host_headers(app: ASGIApp) -> ASGIApp:
                 await refusal(scope, receive, send)
                 return
             headers = [
-                (name, value.lower() if name in (b"host", b"origin") else value)
+                (name, _canonical_header(value) if name in (b"host", b"origin") else value)
                 for name, value in scope["headers"]
             ]
             scope = {**scope, "headers": headers}
@@ -209,7 +241,7 @@ def check_host_headers(app: ASGIApp) -> ASGIApp:
 def _disconnect_cancels(scope: Scope) -> bool:
     """Whether the SDK serves *scope* with MCP 2026-07-28 or later.
 
-    The rule by which its session manager picks the protocol.
+    A copy of the rule in ``StreamableHTTPSessionManager._handle_request``.
     """
     if scope["type"] != "http":
         return False
@@ -458,6 +490,23 @@ class ShutdownSignals:
         _exit_now(self._exit_code, warning)
 
 
+class _HubProtocol(H11Protocol):
+    """Keeps reading while a request is answered, so that a disconnect is noticed.
+
+    uvicorn stops reading when more bytes follow a request, until its answer is
+    sent, and a socket that is not read does not report that its client left.
+    """
+
+    def data_received(self, data: bytes) -> None:
+        super().data_received(data)
+        # During the body, the pause is uvicorn's limit on unread body bytes.
+        if self.flow.read_paused and self.conn.their_state is not h11.SEND_BODY:
+            if len(self.conn.trailing_data[0]) > _MAX_HEADER_BYTES:
+                self.transport.close()
+            else:
+                self.flow.resume_reading()
+
+
 class _HubServer(uvicorn.Server):
     @contextlib.contextmanager
     def capture_signals(self) -> Iterator[None]:
@@ -526,7 +575,7 @@ async def _serve(
         config = uvicorn.Config(
             check_host_headers(cancel_on_disconnect(app)),
             # httptools, uvicorn's first choice, puts no limit on headers.
-            http="h11",
+            http=_HubProtocol,
             h11_max_incomplete_event_size=_MAX_HEADER_BYTES,
             # No log config: keep the hub's terminal-safe handlers.
             log_config=None,

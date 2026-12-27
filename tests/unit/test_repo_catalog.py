@@ -415,7 +415,7 @@ class TestSlugGrammar:
             "audit/extract.py": 6,  # harness tool names and transcript text, never slugs
             "cli.py": 1,  # log level
             "cli_install.py": 1,  # subprocess output
-            "server/http_transport.py": 4,  # host names
+            "server/http_transport.py": 3,  # host names
             "services/ingest/github_ingest.py": 10,  # SHAs, a tag's `v`, a file path
             "services/ingest/rst_type_parser.py": 2,
             "services/ingest/taxonomy.py": 2,  # dir name, README text

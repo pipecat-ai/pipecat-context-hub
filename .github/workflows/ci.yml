@@ -112,10 +112,11 @@ jobs:
         # everywhere; its uid/mode/symlink rows are marked POSIX-only, as Windows
         # has no such permission bits. test_cli_repos.py builds its golden
         # consulted-cwd line from `Path` at runtime, and its uid/mode rows skip
-        # when `os.name != "posix"`. test_http_transport.py binds loopback sockets and
-        # raises its signals inside the child process, which works on Windows, and its
-        # index is a stub. tests/integration/ is still excluded (its serve tests use
-        # POSIX-only select() on pipes); Linux CI runs everything.
+        # when `os.name != "posix"`. test_http_transport.py binds loopback sockets, and
+        # its index is a stub. It sends signals only with signal.raise_signal, in a
+        # child process or (one test) in the pytest process with its own handlers
+        # installed, which works on Windows. tests/integration/ is still excluded
+        # (its serve tests use POSIX-only select() on pipes); Linux CI runs everything.
         run: >-
           uv run pytest -v
           tests/unit/test_metadata_types.py

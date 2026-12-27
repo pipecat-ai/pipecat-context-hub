@@ -976,9 +976,10 @@ def serve(
         }
     )
 
-    # HTTP: claim the port and take over the signals before anything slow.
+    # HTTP: claim the port and take over the signals before the slow startup.
     signals: ShutdownSignals | None = None
     sockets: list[socket.socket] = []
+    exposed: list[str] = []
     if config.server.transport == "http":
         from pipecat_context_hub.server.http_transport import (
             ShutdownSignals,
@@ -1007,6 +1008,7 @@ def serve(
                 "Listening on a non-loopback address. The endpoint has no authentication: "
                 "anyone who can reach it can use this server."
             )
+        # Until here the default signal handling applies: nothing is open yet.
         signals = ShutdownSignals(config.server.effective_shutdown_wait_secs)
         signals.install()
         ctx.call_on_close(signals.uninstall)
@@ -1236,7 +1238,9 @@ def serve(
             serve_http(
                 server,
                 sockets=sockets,
-                security=build_transport_security(config.server.host, config.server.allowed_hosts),
+                security=build_transport_security(
+                    config.server.host, config.server.allowed_hosts, exposed
+                ),
                 search_limit=search_limit,
                 index_store=index_store,
                 signals=signals,

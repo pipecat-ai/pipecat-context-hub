@@ -29,6 +29,7 @@ benchmark-stability-report out="artifacts/benchmarks/runtime-stability.json":
 benchmark-perf-report out="artifacts/benchmarks/chromadb-perf.json":
     PIPECAT_HUB_ENABLE_PERF_BENCHMARK=1 PIPECAT_HUB_PERF_OUTPUT={{out}} uv run pytest tests/benchmarks/test_chromadb_perf.py -m benchmark -v -s
 
+# Optional: PIPECAT_HUB_RERANK_BENCHMARK_SECS (seconds per setting, default 3).
 # Compare reranker batch sizes and thread counts (needs a built index and cached models)
 benchmark-rerank:
     PIPECAT_HUB_ENABLE_RERANK_BENCHMARK=1 uv run pytest tests/benchmarks/test_rerank_settings.py -m benchmark -v -s

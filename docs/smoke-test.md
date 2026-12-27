@@ -633,7 +633,7 @@ the indexed pipecat version; re-verify against the current registry if they drif
     curl "${s[@]}" "$url" -H 'MCP-Protocol-Version: 2026-07-28'               # 405
     head -c 5000000 /dev/zero | curl "${s[@]}" "$url" "${h[@]}" --data-binary @-  # 413
     curl "${s[@]}" "$url" "${h[@]}" -H 'Origin: http://localhost' -H 'Origin: http://evil.example.com' -d '{}'  # 400
-    curl "${s[@]}" "$url" "${h[@]}" -H "X-Long: $(head -c 100000 /dev/zero | tr '\0' a)" -d '{}'  # 400
+    { printf 'X-Long: '; head -c 400000 /dev/zero | tr '\0' a; } | curl "${s[@]}" "$url" "${h[@]}" -H @- -d '{}'  # 400
     ```
 65. **HTTP startup refusals.** Each exits 1 with a one-line reason:
     `uv run pipecat-context-hub serve --port 8011` (needs `--transport http`),

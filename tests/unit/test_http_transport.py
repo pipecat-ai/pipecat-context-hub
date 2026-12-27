@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import signal
 import socket
@@ -11,17 +12,24 @@ import sys
 import time
 from collections.abc import Iterator
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
+import uvicorn
+from mcp.server import streamable_http_manager
+from mcp.server.lowlevel import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import (
     TransportSecurityMiddleware,
     TransportSecuritySettings,
 )
 from starlette.requests import Request
+from uvicorn.server import ServerState
 
 from pipecat_context_hub.server import http_transport
 from pipecat_context_hub.server.http_transport import (
     ShutdownSignals,
+    _disconnect_cancels,
     bind_error,
     bind_sockets,
     build_transport_security,
@@ -185,7 +193,7 @@ _LOOPBACK_ORIGINS = [f"http://{host}" for host in _LOOPBACK_HOSTS]
 @pytest.mark.parametrize("bind", ["127.0.0.1", "localhost", "::1"])
 async def test_loopback_bind_rules(bind: str) -> None:
     await _assert_table(
-        build_transport_security(bind, []),
+        build_transport_security(bind, [], []),
         hosts=_LOOPBACK_HOSTS,
         bad_hosts=["evil.example.com", "localhost.evil.example.com", "127.0.0.2:8000"],
         origins=_LOOPBACK_ORIGINS,
@@ -195,7 +203,7 @@ async def test_loopback_bind_rules(bind: str) -> None:
 
 async def test_the_loopback_bind_address_is_allowed_too() -> None:
     await _assert_table(
-        build_transport_security("127.0.0.5", []),
+        build_transport_security("127.0.0.5", [], []),
         hosts=["127.0.0.5", "127.0.0.5:8000", "localhost:8000"],
         bad_hosts=["127.0.0.6:8000"],
         origins=["http://127.0.0.5", "http://127.0.0.5:8000"],
@@ -203,9 +211,39 @@ async def test_the_loopback_bind_address_is_allowed_too() -> None:
     )
 
 
+@pytest.mark.parametrize("allowed", [[], ["hub.example.com"]])
+@pytest.mark.parametrize(
+    ("bind", "addresses", "loopback"),
+    [
+        ("localhost", ["127.0.0.1", "::1"], True),
+        ("127.0.0.1", ["127.0.0.1"], True),
+        ("localhost", ["192.168.1.20"], False),
+        ("localhost", ["127.0.0.1", "192.168.1.20"], False),
+        ("0.0.0.0", ["0.0.0.0"], False),
+        ("mybox", ["127.0.0.1"], False),
+    ],
+)
+async def test_one_rule_decides_the_bind_and_the_loopback_headers(
+    bind: str, addresses: list[str], loopback: bool, allowed: list[str]
+) -> None:
+    """A `localhost` that resolved to a LAN address needed `--allowed-host`, but
+    then accepted `Host: localhost` from the network all the same."""
+    exposed = non_loopback_addresses([_Bound(address) for address in addresses])  # type: ignore[misc]
+
+    assert (bind_error(bind, allowed, exposed) is None) == (loopback or bool(allowed))
+
+    settings = build_transport_security(bind, allowed, exposed)
+    for host in ("localhost:8000", "127.0.0.1", "[::1]:8000"):
+        assert await _status(settings, host) == (200 if loopback else 421), host
+    if allowed:
+        assert await _status(settings, "hub.example.com:8000") == 200
+        origin = await _status(settings, "hub.example.com", "http://localhost:8000")
+        assert origin == (200 if loopback else 403)
+
+
 async def test_bare_allowed_host_takes_any_port_and_both_schemes() -> None:
     await _assert_table(
-        build_transport_security("0.0.0.0", ["hub.example.com"]),
+        build_transport_security("0.0.0.0", ["hub.example.com"], ["0.0.0.0"]),
         hosts=["hub.example.com", "hub.example.com:443", "hub.example.com:8000"],
         bad_hosts=["127.0.0.1", "localhost:8000", "0.0.0.0:8000", "other.example.com"],
         origins=[
@@ -223,7 +261,7 @@ async def test_allowed_host_with_a_port_takes_that_port_only(listed: str) -> Non
     name = listed.rsplit(":", 1)[0]
 
     await _assert_table(
-        build_transport_security("0.0.0.0", [listed]),
+        build_transport_security("0.0.0.0", [listed], ["0.0.0.0"]),
         hosts=[listed],
         bad_hosts=[name, f"{name}:9"],
         origins=[f"http://{listed}", f"https://{listed}"],
@@ -236,7 +274,7 @@ async def test_allowed_host_with_a_port_takes_that_port_only(listed: str) -> Non
 )
 async def test_a_default_port_may_be_left_out(port: str, scheme: str, other: str) -> None:
     await _assert_table(
-        build_transport_security("0.0.0.0", [f"hub.example.com:{port}"]),
+        build_transport_security("0.0.0.0", [f"hub.example.com:{port}"], ["0.0.0.0"]),
         hosts=[f"hub.example.com:{port}", "hub.example.com"],
         bad_hosts=["hub.example.com:9"],
         origins=[f"{scheme}://hub.example.com", f"{scheme}://hub.example.com:{port}"],
@@ -246,7 +284,7 @@ async def test_a_default_port_may_be_left_out(port: str, scheme: str, other: str
 
 async def test_allowed_host_adds_to_the_loopback_entries() -> None:
     await _assert_table(
-        build_transport_security("127.0.0.1", ["hub.example.com"]),
+        build_transport_security("127.0.0.1", ["hub.example.com"], []),
         hosts=["hub.example.com", "127.0.0.1:8000", "localhost"],
         bad_hosts=["other.example.com"],
         origins=["https://hub.example.com", "http://localhost:8000"],
@@ -256,7 +294,7 @@ async def test_allowed_host_adds_to_the_loopback_entries() -> None:
 
 async def test_host_and_origin_are_compared_without_case() -> None:
     """`--allowed-host MyMac.local` refused `curl http://MyMac.local:8000/mcp`."""
-    settings = build_transport_security("127.0.0.1", ["MyMac.local"])
+    settings = build_transport_security("127.0.0.1", ["MyMac.local"], [])
     seen: list[dict[str, Any]] = []
 
     async def app(scope: Any, _receive: Any, _send: Any) -> None:
@@ -277,6 +315,62 @@ async def test_host_and_origin_are_compared_without_case() -> None:
     assert (b"mcp-name", b"Keep-Case") in seen[0]["headers"]
     assert scope["headers"] is headers and headers[0] == (b"host", b"MyMac.local:8000")
     assert seen[1] == {"type": "lifespan"}
+
+
+async def _checked_status(settings: TransportSecuritySettings, host: bytes, origin: bytes) -> int:
+    """:func:`_status` for header bytes that pass through ``check_host_headers`` first."""
+    statuses: list[int] = []
+
+    async def app(scope: Any, _receive: Any, _send: Any) -> None:
+        response = await TransportSecurityMiddleware(settings).validate_request(Request(scope))
+        statuses.append(200 if response is None else response.status_code)
+
+    headers = [(b"host", host)] + ([(b"origin", origin)] if origin else [])
+    await check_host_headers(app)({"type": "http", "headers": headers}, None, None)  # type: ignore[arg-type]
+    (status,) = statuses
+    return status
+
+
+@pytest.mark.parametrize("listed", ["[::1]:8000", "[0:0:0:0:0:0:0:1]:08000"])
+@pytest.mark.parametrize(
+    ("host", "accepted"),
+    [
+        (b"[::1]:8000", True),
+        (b"[0:0:0:0:0:0:0:1]:8000", True),
+        (b"[0000:0000::0001]:8000", True),
+        (b"[::0.0.0.1]:08000", True),
+        (b"[::1]", False),
+        (b"[::1]:8001", False),
+        (b"[::2]:8000", False),
+        # Not hosts: refused as they are, and never an exception.
+        (b"", False),
+        (b"::1:8000", False),
+        (b"[::1]:8000 ", False),
+        (b"[::1]:8000/", False),
+        (b"[::1]:99999", False),
+        (b"[::1%25lo0]:8000", False),
+        (b"[1::1::1]:8000", False),
+        (b"[::1", False),
+        (b"http://[::1]:8000", False),
+        (b"\xff\xc0[::1]:8000", False),
+    ],
+)
+async def test_every_spelling_of_an_ipv6_host_is_compared_as_one(
+    listed: str, host: bytes, accepted: bool
+) -> None:
+    settings = build_transport_security("::", [listed], ["::"])
+
+    assert await _checked_status(settings, host, b"") == (200 if accepted else 421)
+    if host and b"://" not in host:
+        for scheme in (b"http://", b"HTTPS://"):
+            status = await _checked_status(settings, b"[::1]:8000", scheme + host)
+            assert status == (200 if accepted else 403), scheme
+
+
+async def test_headers_that_are_no_origin_or_host_are_refused() -> None:
+    settings = build_transport_security("127.0.0.1", [], [])
+    for origin in (b"null", b"://", b"http://", b"://localhost", b"http://a://localhost", b"\xff"):
+        assert await _checked_status(settings, b"localhost", origin) == 403, origin
 
 
 @pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/other"])
@@ -415,6 +509,62 @@ async def test_a_disconnect_cancels_only_what_the_new_protocol_says(
         assert app.outcome == "finished"
         assert client.sent == ["http.response.start", "http.response.body"]
     assert asyncio.all_tasks() == before
+
+
+_HEADER = b"mcp-protocol-version"
+
+
+@pytest.mark.parametrize("body_version", ["2025-11-25", "2026-07-28"])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        *([] if version is None else [(_HEADER, version.encode())] for version in _NOT_CANCELLED),
+        *([(_HEADER, version.encode())] for version in _CANCELLED),
+        [(_HEADER, b"")],
+        [(_HEADER, b" 2025-11-25")],
+        [(_HEADER, b"not a version")],
+        [(_HEADER, b"\xff")],
+        [(_HEADER, b"2025-11-25"), (_HEADER, b"2026-07-28")],
+        [(_HEADER, b"2026-07-28"), (_HEADER, b"2025-11-25")],
+    ],
+    ids=repr,
+)
+async def test_the_sdk_picks_the_protocol_by_the_rule_copied_here(
+    monkeypatch: pytest.MonkeyPatch, headers: list[tuple[bytes, bytes]], body_version: str
+) -> None:
+    """If this fails after an SDK upgrade, ``_disconnect_cancels`` must follow the SDK."""
+    served_as_new: list[bool] = []
+
+    async def modern(*_args: Any) -> None:
+        served_as_new.append(True)
+
+    async def legacy(*_args: Any) -> None:
+        served_as_new.append(False)
+
+    manager = StreamableHTTPSessionManager(Server("t"), json_response=True, stateless=True)
+    monkeypatch.setattr(streamable_http_manager, "handle_modern_request", modern)
+    monkeypatch.setattr(manager, "_handle_stateless_request", legacy)
+    meta = {"io.modelcontextprotocol/protocolVersion": body_version}
+    body = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": meta}}
+    ).encode()
+    scope: Any = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "headers": [(b"content-type", b"application/json"), *headers],
+    }
+
+    async def receive() -> Any:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(_message: Any) -> None:
+        pass
+
+    async with manager.run():
+        await manager.handle_request(scope, receive, send)
+
+    assert served_as_new == [_disconnect_cancels(scope)]
 
 
 @pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
@@ -644,7 +794,7 @@ def run():
     t.serve_http(
         Server("test", on_list_tools=list_tools),
         sockets=t.bind_sockets("127.0.0.1", port),
-        security=t.build_transport_security("127.0.0.1", []),
+        security=t.build_transport_security("127.0.0.1", [], []),
         search_limit=limit, index_store=store, signals=signals,
     )
 """
@@ -943,3 +1093,163 @@ run()
 
     assert code == 0, log
     assert "POOL 38" in log
+
+
+_LIMIT = http_transport._MAX_HEADER_BYTES
+
+
+@pytest.mark.parametrize(
+    ("sent", "outcome"),
+    [
+        ([b"{}"], "reading"),
+        ([b"{}\r\n"], "reading"),
+        ([b"{}", b"x" * _LIMIT], "reading"),
+        ([b"{}", b"x" * _LIMIT, b"x"], "closed"),
+        ([b"{}" + b"x" * (_LIMIT + 1)], "closed"),
+        # The body itself: uvicorn stops at 64 KiB that the app has not read.
+        ([b"x" * (_LIMIT + 1)], "paused"),
+    ],
+    ids=["request", "a little more", "the limit", "over it", "over it at once", "body"],
+)
+async def test_what_a_connection_holds_while_a_request_is_answered(
+    sent: list[bytes], outcome: str
+) -> None:
+    async def app(_scope: Any, _receive: Any, _send: Any) -> None:
+        await asyncio.sleep(60)
+
+    config = uvicorn.Config(app, log_config=None, lifespan="off", ws="none")
+    config.load()
+    state = ServerState()
+    protocol = http_transport._HubProtocol(config=config, server_state=state, app_state={})
+    transport = MagicMock()
+    transport.get_extra_info.return_value = None
+    protocol.connection_made(transport)
+    length = 2 if sent[0].startswith(b"{}") else 2**20
+
+    protocol.data_received(
+        f"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n".encode()
+    )
+    for data in sent:
+        protocol.data_received(data)
+
+    try:
+        if outcome == "closed":
+            transport.close.assert_called_once_with()
+        else:
+            transport.close.assert_not_called()
+            assert protocol.flow.read_paused == (outcome == "paused")
+    finally:
+        for task in state.tasks:
+            task.cancel()
+        await asyncio.gather(*state.tasks, return_exceptions=True)
+
+
+# Every client of `leave` goes while its call still runs.
+_LEAVE_EARLY = r"""
+import asyncio, json, socket
+from mcp import types
+async def slow(ctx, params):
+    outcome = "finished"
+    try:
+        await asyncio.sleep(3)
+        return types.ListToolsResult(tools=[])
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    finally:
+        print(f"CALL {params.cursor} {outcome}", file=sys.stderr, flush=True)
+
+def request(name, era, header=""):
+    params = {"cursor": name}
+    if era == "2026-07-28":
+        params["_meta"] = {
+            "io.modelcontextprotocol/protocolVersion": era,
+            "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "0"},
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params})
+    return (
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+        "Accept: application/json, text/event-stream\r\nMcp-Method: tools/list\r\n"
+        f"MCP-Protocol-Version: {era}\r\n{header}Content-Length: {len(body)}\r\n\r\n{body}"
+    ).encode()
+
+def leave(name, era, header, extra):
+    with socket.create_connection(("127.0.0.1", port), timeout=1) as sock:
+        sock.sendall(request(name, era, header))
+        time.sleep(0.5)
+        try:
+            for part, times in extra:
+                sock.sendall(part * times)
+                time.sleep(0.05)
+        except OSError as exc:
+            print(f"CUT {name} {type(exc).__name__}", file=sys.stderr, flush=True)
+
+def pipeline():
+    # The second request comes while the first is answered; both get answers.
+    reply = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=20) as sock:
+        for name in ("first", "second"):
+            sock.sendall(request(f"pipelined/{name}", "2026-07-28"))
+            time.sleep(0.2)
+        while reply.count(b"HTTP/1.1 200") < 2 and (data := sock.recv(65536)):
+            reply += data
+    print("PIPELINED", reply.count(b"HTTP/1.1 200"), file=sys.stderr, flush=True)
+
+def clients():
+    while True:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5)
+        except urllib.error.HTTPError:
+            break
+        except OSError:
+            time.sleep(0.05)
+    threads = [threading.Thread(target=leave, args=case) for case in cases]
+    threads.append(threading.Thread(target=pipeline))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    time.sleep(3.5)
+    signal.raise_signal(signal.SIGTERM)
+
+Server_ = Server
+def Server(name, on_list_tools):
+    return Server_(name, on_list_tools=slow)
+threading.Thread(target=clients, daemon=True).start()
+install()
+run()
+"""
+
+_NEXT_REQUEST = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"
+# Extra headers, then the writes that follow the request: bytes, and how many times.
+_BYTES_AFTER_A_REQUEST: dict[str, tuple[str, list[tuple[bytes, int]]]] = {
+    "nothing": ("", []),
+    "an-empty-line": ("", [(b"\r\n", 1)]),
+    "a-second-request": ("", [(_NEXT_REQUEST, 1)]),
+    "many-writes": ("", [(b"x", 1)] * 10),
+    "nothing-but-an-upgrade-header": ("Connection: Upgrade\r\nUpgrade: h2c\r\n", []),
+    "bytes-after-connection-close": ("Connection: close\r\n", [(b"\r\n", 1)]),
+    "a-flood": ("", [(b"x", 2**20)] * 8),
+}
+
+
+def test_a_disconnect_is_noticed_whatever_follows_the_request() -> None:
+    """One CRLF after the request made uvicorn stop reading, and so miss the close."""
+    cases = [
+        (f"{era}/{name}", era, *sent)
+        for era in ("2025-11-25", "2026-07-28")
+        for name, sent in _BYTES_AFTER_A_REQUEST.items()
+    ]
+    code, log, _ = _run_child(f"cases = {cases!r}\n" + _LEAVE_EARLY)
+
+    assert code == 0, log
+    calls = dict(line.split()[1:] for line in log.splitlines() if line.startswith("CALL "))
+    assert calls == {
+        name: "cancelled" if era == "2026-07-28" else "finished" for name, era, *_ in cases
+    } | {"pipelined/first": "finished", "pipelined/second": "finished"}, log
+    assert "PIPELINED 2" in log, log
+    # The bytes held for one connection are limited, or this client would block.
+    cut = dict(line.split()[1:] for line in log.splitlines() if line.startswith("CUT "))
+    for era in ("2025-11-25", "2026-07-28"):
+        assert cut.get(f"{era}/a-flood", "TimeoutError") != "TimeoutError", log

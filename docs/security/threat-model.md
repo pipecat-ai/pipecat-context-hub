@@ -220,15 +220,19 @@ Current controls:
   307 for `/mcp/`, without that check, because they reach no tool and no data
 - the transport, address and port are command options only, so a config file
   cannot turn a stdio server into an HTTP one
-- a connection's unfinished headers may take 64 KiB, then it is closed; request
-  bodies over 4 MiB are refused with 413 (the SDK's limit)
+- a connection that holds more than 64 KiB of unfinished headers, or of bytes
+  that follow a request still being answered, is closed. The size is checked after
+  each read of up to 256 KiB, so that much more can be held, and headers that end
+  in that read are accepted. Request bodies over 4 MiB are refused with 413 (the
+  SDK's limit)
 - searches and reranks running at once are capped; a search that gets no slot
   in time is turned away
 - a search keeps its slot until its threads end, so a disconnect cannot start
   more work than the cap. A disconnect cancels the call of an MCP 2026-07-28
   client; an older client's abandoned search still runs to the end
-- one shutdown deadline, counted from the stop signal, that holds during startup
-  too; the index is not closed under a running read
+- one shutdown deadline, counted from the stop signal, that holds from the moment
+  the port is bound, model loading included (before that, nothing is open and the
+  default signal handling applies); the index is not closed under a running read
 - uvicorn's access log is off, and exception messages, which can hold query
   text, are removed from everything the SDK, uvicorn and asyncio log
 
