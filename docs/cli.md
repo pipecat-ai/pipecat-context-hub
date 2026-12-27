@@ -70,6 +70,7 @@ header.
 - On any other address, only the `--allowed-host` values are accepted.
 - `--allowed-host HOST` accepts that host with any port. `HOST:PORT` accepts that
   port only; with `:443` or `:80` it also accepts the host without a port.
+  Upper and lower case are the same.
 - An IPv6 address needs brackets. A scheme, a path, `*` or an empty value exits 1.
 - An unlisted `Host` gets 421 and an unlisted `Origin` gets 403. A request with
   no `Origin` is accepted.

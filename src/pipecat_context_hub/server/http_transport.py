@@ -31,6 +31,8 @@ from pipecat_context_hub.server.transport import _run_atexit_bounded
 from pipecat_context_hub.shared.terminal import echo
 
 if TYPE_CHECKING:
+    from starlette.types import ASGIApp, Receive, Scope, Send
+
     from pipecat_context_hub.server.search_limit import SearchLimit
     from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
 
@@ -154,6 +156,26 @@ def build_transport_security(host: str, allowed_hosts: Sequence[str]) -> Transpo
         allowed_hosts=list(dict.fromkeys(hosts)),
         allowed_origins=list(dict.fromkeys(origins)),
     )
+
+
+def fold_host_case(app: ASGIApp) -> ASGIApp:
+    """*app*, given ``Host`` and ``Origin`` in lower case.
+
+    Host names ignore case, but the SDK compares these headers exactly with the
+    lower-case lists of :func:`build_transport_security`, and some clients (curl
+    among them) send the name as the user typed it.
+    """
+
+    async def folded(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            headers = [
+                (name, value.lower() if name in (b"host", b"origin") else value)
+                for name, value in scope["headers"]
+            ]
+            scope = {**scope, "headers": headers}
+        await app(scope, receive, send)
+
+    return folded
 
 
 def bind_sockets(host: str, port: int) -> list[socket.socket]:
@@ -364,7 +386,7 @@ async def _serve(
             transport_security=security,
         )
         config = uvicorn.Config(
-            app,
+            fold_host_case(app),
             # No log config: keep the hub's terminal-safe handlers.
             log_config=None,
             access_log=False,

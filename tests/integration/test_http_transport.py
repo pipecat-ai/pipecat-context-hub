@@ -450,6 +450,9 @@ def test_get_opens_an_event_stream_for_the_old_protocol(shared_hub: Hub) -> None
         ({"Host": "hub.example.com:8123"}, 200),
         ({"Host": "other.example.com:8443"}, 200),
         ({"Host": "localhost"}, 200),
+        # Host names ignore case.
+        ({"Host": "Hub.Example.COM", "Origin": "https://Hub.Example.COM"}, 200),
+        ({"Host": "Evil.Example.com"}, 421),
         # A proxy that keeps the public Host and the browser's Origin.
         ({"Host": "hub.example.com", "Origin": "https://hub.example.com"}, 200),
         ({"Host": "other.example.com:8443", "Origin": "https://other.example.com:8443"}, 200),

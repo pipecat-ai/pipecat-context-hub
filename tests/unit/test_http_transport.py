@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 from mcp.server.transport_security import (
@@ -22,6 +23,7 @@ from pipecat_context_hub.server.http_transport import (
     bind_sockets,
     build_transport_security,
     default_pool_size,
+    fold_host_case,
     is_loopback,
     parse_allowed_host,
 )
@@ -204,6 +206,31 @@ async def test_allowed_host_adds_to_the_loopback_entries() -> None:
         origins=["https://hub.example.com", "http://localhost:8000"],
         bad_origins=["https://localhost"],
     )
+
+
+async def test_host_and_origin_are_compared_without_case() -> None:
+    """`--allowed-host MyMac.local` refused `curl http://MyMac.local:8000/mcp`."""
+    settings = build_transport_security("127.0.0.1", ["MyMac.local"])
+    seen: list[dict[str, Any]] = []
+
+    async def app(scope: Any, _receive: Any, _send: Any) -> None:
+        seen.append(scope)
+
+    headers = [
+        (b"host", b"MyMac.local:8000"),
+        (b"origin", b"http://MyMac.local:8000"),
+        (b"content-type", b"application/json"),
+        (b"mcp-name", b"Keep-Case"),
+    ]
+    scope = {"type": "http", "method": "POST", "headers": headers}
+    await fold_host_case(app)(scope, None, None)  # type: ignore[arg-type]
+    await fold_host_case(app)({"type": "lifespan"}, None, None)  # type: ignore[arg-type]
+
+    middleware = TransportSecurityMiddleware(settings)
+    assert await middleware.validate_request(Request(seen[0]), is_post=True) is None
+    assert (b"mcp-name", b"Keep-Case") in seen[0]["headers"]
+    assert scope["headers"] is headers and headers[0] == (b"host", b"MyMac.local:8000")
+    assert seen[1] == {"type": "lifespan"}
 
 
 def _holder(family: int, address: str) -> socket.socket:
