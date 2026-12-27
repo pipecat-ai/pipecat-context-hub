@@ -871,7 +871,7 @@ def _discover_benchmark_env_reads() -> dict[str, set[str]]:
 class TestBenchmarkEnvPassthroughParity:
     """Round-9 finding #5: `tests/conftest.py`'s `_FIXTURE_PASSTHROUGH_KEYS`
     was a hand-maintained third copy of a set that already exists as module
-    constants across the four benchmark modules, with nothing linking them —
+    constants across the benchmark modules, with nothing linking them —
     unlike every other registry on this branch (`_KNOWN_KEYS`, the entry-point
     discovery above), which is parity-pinned or discovery-driven precisely to
     prevent this drift class.
@@ -894,6 +894,7 @@ class TestBenchmarkEnvPassthroughParity:
             "tests/benchmarks/test_chromadb_perf.py",
             "tests/benchmarks/test_retrieval_quality.py",
             "tests/benchmarks/test_chromadb_parity.py",
+            "tests/benchmarks/test_rerank_settings.py",
         }
     )
 

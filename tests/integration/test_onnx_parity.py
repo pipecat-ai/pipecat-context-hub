@@ -26,6 +26,8 @@ import pytest
 
 from pipecat_context_hub.services.embedding import EmbeddingService
 from pipecat_context_hub.services.onnx_backend import OnnxCrossEncoder
+from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
+from pipecat_context_hub.shared.config import RerankerConfig
 
 _FIXTURE = (
     Path(__file__).resolve().parents[1] / "fixtures" / "onnx_parity" / "reference_vectors.json"
@@ -113,3 +115,47 @@ class TestCrossEncoderParity:
             f"probabilities, which would be double-sigmoided downstream."
         )
         assert all(math.isfinite(score) for score in scores)
+
+
+# Lengths in words, from a few tokens to well past the 512-token limit. They are
+# deliberately out of order, so short and long pairs share a batch and get padded
+# differently at each batch size.
+_DOC_WORDS = (1, 600, 8, 250, 2, 900, 40, 130) * 5
+_DOC_SENTENCES = (
+    "Configure the text to speech service with a voice and a sample rate.",
+    "A frame processor receives frames and pushes them down the pipeline.",
+    "The transport connects the bot to the caller over WebRTC or a websocket.",
+    "Bananas are rich in potassium and ripen faster in a paper bag.",
+    "Interruptions cancel the current response when the user starts talking.",
+)
+
+
+def _document(number: int, words: int) -> str:
+    source = " ".join(_DOC_SENTENCES[number % len(_DOC_SENTENCES) :] + _DOC_SENTENCES).split()
+    return " ".join((source * (words // len(source) + 1))[:words])
+
+
+class TestCrossEncoderBatchSizeParity:
+    def test_batch_4_and_batch_32_agree(self):
+        model_name = RerankerConfig().cross_encoder_model
+        if not CrossEncoderReranker.is_model_cached(model_name):
+            pytest.skip("cross-encoder model not cached; run `refresh` first")
+
+        query = "how do I configure text to speech"
+        pairs = [(query, _document(n, words)) for n, words in enumerate(_DOC_WORDS)]
+        small = OnnxCrossEncoder(model_name, batch_size=4)
+        large = OnnxCrossEncoder(model_name, batch_size=32)
+
+        lengths = [int(large._backend.run([pair])[1].sum()) for pair in pairs]
+        assert len(pairs) >= 33
+        assert min(lengths) < 20
+        assert max(lengths) == 512, "no pair reaches the truncation limit"
+
+        by_4 = np.asarray(small.predict(pairs))
+        by_32 = np.asarray(large.predict(pairs))
+
+        assert np.abs(by_4 - by_32).max() < _MAX_ELEMENTWISE_DIFF
+        clearly_above = (by_32[:, None] - by_32[None, :]) > _MAX_ELEMENTWISE_DIFF
+        assert ((by_4[:, None] - by_4[None, :])[clearly_above] > 0).all(), (
+            "batch size changed the order of scores that differ by more than the tolerance"
+        )

@@ -1,6 +1,6 @@
 # Task: Stateless HTTP transport for `serve`
 
-**Status**: Not Started
+**Status**: In Progress
 **Component**: server (mcp sdk)
 **Plan format**: 2
 **Assigned to**: vr000m
@@ -337,7 +337,7 @@ sequenceDiagram
 
 ## Progress
 
-- [ ] Phase 1: Bound the reranker's memory and CPU
+- [x] Phase 1: Bound the reranker's memory and CPU
 - [ ] Phase 2: Make concurrent calls safe
 - [ ] Phase 3: Add the HTTP transport
 - [ ] Phase 4: Measure it and update the docs
@@ -345,6 +345,20 @@ sequenceDiagram
 ## Findings
 
 - 2026-12-26: `/review-plan` ran five lenses and a contradiction pass (1 Critical, 23 Important, 9 Minor). All were accepted and are reflected above; none were waived.
+- 2026-12-27, Phase 1: `just benchmark-rerank` on a 16-core M4 Max that was busy with other programs, before the defaults changed. The absolute times are high for that reason; compare rows only.
+
+  | Batch | Threads | Concurrency | p50 ms | p95 ms | Reranks/s | Peak RSS MB | Est. search p50 ms | Change |
+  |---|---|---|---|---|---|---|---|---|
+  | 32 | default (4) | 1 | 639 | 882 | 1.5 | 1478 | 792 | +0.0% |
+  | 32 | 1 | 1 | 1210 | 1421 | 0.9 | 1480 | 1363 | +72.1% |
+  | 4 | default (4) | 1 | 488 | 630 | 2.0 | 506 | 642 | -19.0% |
+  | 4 | 1 | 1 | 746 | 1152 | 1.3 | 510 | 900 | +13.6% |
+  | 32 | default (4) | 8 | 1750 | 2511 | 4.2 | 5118 | - | - |
+  | 32 | 1 | 8 | 1682 | 2242 | 4.3 | 5207 | - | - |
+  | 4 | default (4) | 8 | 1361 | 1773 | 5.4 | 1276 | - | - |
+  | 4 | 1 | 8 | 1226 | 1907 | 5.6 | 1442 | - | - |
+
+- 2026-12-27, Phase 1, change from the plan: the cross-encoder uses batch 4 but keeps the default thread count (at most 4) instead of 1. One thread raised the estimated single-search p50 by 13.6%, over the 10% limit, and the plan says to choose again from the table in that case. The batch size gives the memory saving on its own, and throughput at 8 reranks is nearly the same.
 
 ## Promoted Decisions
 
