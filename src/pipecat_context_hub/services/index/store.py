@@ -239,13 +239,21 @@ class IndexStore:
             )
         return vector_count
 
+    def vector_search_sync(self, query: IndexQuery) -> list[IndexResult]:
+        """:meth:`vector_search` on the calling thread."""
+        return self._vector.search(query)
+
     async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
         """Return results ranked by embedding similarity.
 
         Offloads the synchronous ChromaDB HNSW query to a thread so it
         doesn't block the event loop during concurrent MCP tool calls.
         """
-        return await asyncio.to_thread(self._vector.search, query)
+        return await asyncio.to_thread(self.vector_search_sync, query)
+
+    def keyword_search_sync(self, query: IndexQuery) -> list[IndexResult]:
+        """:meth:`keyword_search` on the calling thread."""
+        return self._fts.search(query)
 
     async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
         """Return results ranked by FTS5 keyword relevance.
@@ -253,7 +261,7 @@ class IndexStore:
         Offloads the synchronous SQLite FTS5 query to a thread so it
         doesn't block the event loop during concurrent MCP tool calls.
         """
-        return await asyncio.to_thread(self._fts.search, query)
+        return await asyncio.to_thread(self.keyword_search_sync, query)
 
     def set_metadata(self, key: str, value: str) -> None:
         """Store a key-value pair in persistent index metadata."""

@@ -10,14 +10,19 @@ Tests cover:
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import pytest
 from mcp import types
 
 from pipecat_context_hub.server.main import _BASE_TOOLS, _HUB_STATUS_TOOL, create_server
+from pipecat_context_hub.server.search_limit import SearchBusyError, SearchLimit
+from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
 from pipecat_context_hub.shared.types import (
     ApiHit,
     Citation,
@@ -35,6 +40,7 @@ from pipecat_context_hub.shared.types import (
     SearchExamplesOutput,
     TaxonomyEntry,
 )
+from tests.unit._concurrency import WAIT, Gate, until
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -425,6 +431,347 @@ class TestToolDispatch:
             mock_retriever, configured_repos=frozenset(), tainted_repos=frozenset()
         )
         assert server.name == "pipecat-context-hub"
+
+
+# ---------------------------------------------------------------------------
+# Concurrent calls
+# ---------------------------------------------------------------------------
+
+SEARCH_CALLS: list[tuple[str, dict[str, Any]]] = [
+    ("search_docs", {"query": "x"}),
+    ("search_examples", {"query": "x"}),
+    ("search_api", {"query": "x"}),
+    ("get_code_snippet", {"symbol": "X"}),
+]
+UNLIMITED_CALLS: list[tuple[str, dict[str, Any]]] = [
+    ("get_doc", {"doc_id": "d1"}),
+    ("get_example", {"example_id": "e1"}),
+]
+
+
+class _ServingStub:
+    """Just enough of a serving index for hub status and check_deprecation."""
+
+    def __init__(self, data_dir: Any = "/tmp/hub") -> None:
+        self.data_dir = data_dir
+
+    def get_index_stats(self) -> dict[str, Any]:
+        return {"total": 1, "counts_by_type": {"doc": 1}, "commit_shas": []}
+
+    def get_all_metadata(self) -> dict[str, str]:
+        return {}
+
+    def get_counts_by_repo(self) -> dict[str, int]:
+        return {}
+
+
+def _server(retriever: Any, **kwargs: Any) -> Any:
+    retriever.deprecation_map = None
+    retriever._deprecation_map_path = None
+    return create_server(
+        retriever, configured_repos=frozenset(), tainted_repos=frozenset(), **kwargs
+    )
+
+
+def _call(server: Any, name: str, args: dict[str, Any] | None = None) -> asyncio.Task[Any]:
+    if args is None:
+        args = {"symbol": "DailyTransport"} if name == "check_deprecation" else {}
+    entry = server.get_request_handler("tools/call")
+    params = types.CallToolRequestParams(name=name, arguments=args)
+    return asyncio.ensure_future(entry.handler(cast(Any, None), params))
+
+
+async def _answer(task: asyncio.Task[Any], timeout: float = WAIT) -> types.CallToolResult:
+    return await asyncio.wait_for(task, timeout)
+
+
+async def _list_tools(server: Any) -> None:
+    entry = server.get_request_handler("tools/list")
+    result = await asyncio.wait_for(entry.handler(cast(Any, None), None), 1)
+    assert result.tools
+
+
+def _block_searches(retriever: Any, gate: Gate) -> None:
+    """Make every limited search hold a default-pool thread until released."""
+
+    async def search(_input: Any) -> Any:
+        await asyncio.to_thread(gate.block)
+        return DEFAULT
+
+    for name, _ in SEARCH_CALLS:
+        getattr(retriever, name).side_effect = search
+
+
+class TestEventLoopStaysPrompt:
+    async def test_slow_gate(self, mock_retriever):
+        gate = Gate()
+
+        def unavailable_reason() -> str | None:
+            gate.block()
+            return None
+
+        server = _server(mock_retriever, unavailable_reason=unavailable_reason)
+        call = _call(server, "search_docs", {"query": "x"})
+        try:
+            await until(gate.entered.is_set)
+            await _list_tools(server)
+            assert not gate.finished.is_set()
+        finally:
+            gate.release.set()
+        assert not (await _answer(call)).is_error
+        assert not gate.timed_out
+
+    async def test_slow_reopen_started_by_another_call(self, mock_retriever, tmp_path):
+        gate = Gate()
+
+        def opener() -> Any:
+            gate.block()
+            return MagicMock()
+
+        store = ReopeningIndexStore(tmp_path / "hub", opener)
+        server = _server(mock_retriever, unavailable_reason=store.unavailable_reason)
+        other = threading.Thread(target=store.open_now)
+        other.start()
+        call = None
+        try:
+            await until(gate.entered.is_set)
+            call = _call(server, "search_docs", {"query": "x"})
+            await asyncio.sleep(0.02)
+            await _list_tools(server)
+            assert not call.done()
+            assert not gate.finished.is_set()
+        finally:
+            gate.release.set()
+            other.join(WAIT)
+        assert call is not None
+        assert not (await _answer(call)).is_error
+        assert not gate.timed_out
+        store.close()
+
+
+class TestSearchLimitDispatch:
+    @pytest.mark.parametrize(("name", "args"), SEARCH_CALLS)
+    async def test_full_limit_is_a_tool_error(self, mock_retriever, name, args):
+        gate = Gate()
+        _block_searches(mock_retriever, gate)
+        limit = SearchLimit(1, 0)
+        tracker = MagicMock()
+        server = _server(mock_retriever, search_limit=limit, idle_tracker=tracker)
+        first = _call(server, name, args)
+        try:
+            await until(gate.entered.is_set)
+            refused = await _answer(_call(server, name, args), 1)
+            assert refused.is_error is True
+            assert "retry" in cast(types.TextContent, refused.content[0]).text.lower()
+        finally:
+            gate.release.set()
+        assert not (await _answer(first)).is_error
+        assert limit.running == 0
+        assert tracker.begin.call_count == tracker.end.call_count == 2
+
+    @pytest.mark.parametrize(("name", "args"), UNLIMITED_CALLS)
+    async def test_fetches_are_not_limited(self, mock_retriever, name, args):
+        limit = SearchLimit(1, 0)
+        limit.stop()
+        server = _server(mock_retriever, search_limit=limit)
+        assert not (await _answer(_call(server, name, args))).is_error
+
+    async def test_busy_text_is_the_error_text(self, mock_retriever):
+        limit = SearchLimit(1, 0)
+        limit.stop()
+        with pytest.raises(SearchBusyError) as busy:
+            await limit.run(lambda: asyncio.sleep(0))
+        server = _server(mock_retriever, search_limit=limit)
+        result = await _answer(_call(server, "search_docs", {"query": "x"}))
+        assert result.is_error is True
+        assert cast(types.TextContent, result.content[0]).text == str(busy.value)
+        mock_retriever.search_docs.assert_not_called()
+
+    async def test_without_a_limit_searches_overlap(self, mock_retriever):
+        entered = 0
+        release = asyncio.Event()
+
+        async def search(_input: Any) -> Any:
+            nonlocal entered
+            entered += 1
+            await release.wait()
+            return DEFAULT
+
+        mock_retriever.search_docs.side_effect = search
+        server = _server(mock_retriever)
+        calls = [_call(server, "search_docs", {"query": "x"}) for _ in range(12)]
+        try:
+            await until(lambda: entered == 12)
+        finally:
+            release.set()
+        for call in calls:
+            assert not (await _answer(call)).is_error
+
+    async def test_cancelled_request_keeps_its_slot_until_the_thread_ends(self, mock_retriever):
+        gate = Gate()
+        _block_searches(mock_retriever, gate)
+        limit = SearchLimit(1, 0)
+        tracker = MagicMock()
+        server = _server(mock_retriever, search_limit=limit, idle_tracker=tracker)
+        call = _call(server, "search_docs", {"query": "x"})
+        try:
+            await until(gate.entered.is_set)
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await _answer(call)
+            assert tracker.begin.call_count == tracker.end.call_count == 1
+            assert limit.running == 1
+            assert (await _answer(_call(server, "search_docs", {"query": "x"}), 1)).is_error
+            assert await asyncio.wait_for(limit.drain(0), 1) is False
+        finally:
+            gate.release.set()
+        assert await asyncio.wait_for(limit.drain(WAIT), WAIT) is True
+
+    async def test_finishing_the_response_is_inside_the_slot(self, mock_retriever, monkeypatch):
+        gate = Gate()
+
+        def finish(_store: Any, **kwargs: Any) -> tuple[str, None]:
+            gate.block()
+            return kwargs["result_json"], None
+
+        monkeypatch.setattr("pipecat_context_hub.server.main.finish_response", finish)
+        limit = SearchLimit(1, 0)
+        server = _server(mock_retriever, index_store=_ServingStub(), search_limit=limit)
+        call = _call(server, "search_docs", {"query": "x"})
+        try:
+            await until(gate.entered.is_set)
+            assert limit.running == 1
+            assert await asyncio.wait_for(limit.drain(0), 1) is False
+        finally:
+            gate.release.set()
+        assert not (await _answer(call)).is_error
+        assert await asyncio.wait_for(limit.drain(WAIT), WAIT) is True
+
+
+class TestShortWorkDoesNotStarve:
+    async def test_with_every_slot_and_default_thread_taken(self, mock_retriever, tmp_path):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=6))
+        gate = Gate()
+        _block_searches(mock_retriever, gate)
+        limit = SearchLimit(8, 0)
+        gate_threads: list[str] = []
+
+        def unavailable_reason() -> str | None:
+            gate_threads.append(threading.current_thread().name)
+            return None
+
+        server = _server(
+            mock_retriever,
+            index_store=_ServingStub(tmp_path),
+            search_limit=limit,
+            unavailable_reason=unavailable_reason,
+        )
+        searches = [_call(server, "search_docs", {"query": "x"}) for _ in range(8)]
+        try:
+            await until(lambda: limit.running == 8 and gate.entered.is_set())
+            assert not (await _answer(_call(server, "get_hub_status"), 2)).is_error
+            assert not (await _answer(_call(server, "check_deprecation"), 2)).is_error
+            retry = await _answer(_call(server, "search_docs", {"query": "x"}), 2)
+            assert retry.is_error is True
+            assert not gate.finished.is_set()
+        finally:
+            gate.release.set()
+        for search in searches:
+            assert not (await _answer(search)).is_error
+        assert threading.current_thread().name not in gate_threads
+
+    async def test_searches_never_use_the_short_work_threads(self, mock_retriever, monkeypatch):
+        short: list[str] = []
+        finishing: dict[str, str] = {}
+
+        def unavailable_reason() -> str | None:
+            short.append(threading.current_thread().name)
+            return None
+
+        def finish(_store: Any, **kwargs: Any) -> tuple[str, None]:
+            finishing[kwargs["tool"]] = threading.current_thread().name
+            return kwargs["result_json"], None
+
+        monkeypatch.setattr("pipecat_context_hub.server.main.finish_response", finish)
+        server = _server(
+            mock_retriever,
+            index_store=_ServingStub(),
+            search_limit=SearchLimit(1, 0),
+            unavailable_reason=unavailable_reason,
+        )
+        await _answer(_call(server, "check_deprecation"))
+        await _answer(_call(server, "search_docs", {"query": "x"}))
+        prefix = short[0].rsplit("_", 1)[0]
+        assert finishing["check_deprecation"].startswith(prefix)
+        assert not finishing["search_docs"].startswith(prefix)
+
+
+class TestOverlappingDeprecationChecks:
+    async def test_sixteen_calls_all_succeed(self, mock_retriever, tmp_path):
+        server = _server(mock_retriever, index_store=_ServingStub(tmp_path))
+        calls = [_call(server, "check_deprecation") for _ in range(16)]
+        results = await asyncio.wait_for(asyncio.gather(*calls), WAIT)
+        assert not any(result.is_error for result in results)
+
+    async def test_waiting_calls_hold_no_thread(self, mock_retriever):
+        gate = Gate()
+        reads: list[int] = []
+
+        class Store(_ServingStub):
+            def get_all_metadata(self) -> dict[str, str]:
+                reads.append(1)
+                if len(reads) == 1:
+                    gate.block()
+                return {}
+
+        server = _server(mock_retriever, index_store=Store())
+        calls = [_call(server, "check_deprecation") for _ in range(16)]
+        try:
+            await until(gate.entered.is_set)
+            await asyncio.sleep(0.05)
+            assert len(reads) == 1
+            # The short-work threads are still free for other calls.
+            assert not (await _answer(_call(server, "get_hub_status"), 1)).is_error
+            assert not gate.finished.is_set()
+        finally:
+            gate.release.set()
+        results = await asyncio.wait_for(asyncio.gather(*calls), WAIT)
+        assert not any(result.is_error for result in results)
+
+    async def test_lock_outlives_a_cancelled_request(self, mock_retriever):
+        gate = Gate()
+        second_read = threading.Event()
+        reads: list[int] = []
+
+        class Store(_ServingStub):
+            def get_all_metadata(self) -> dict[str, str]:
+                reads.append(1)
+                if len(reads) == 1:
+                    gate.block()
+                elif not gate.finished.is_set():
+                    second_read.set()
+                return {}
+
+        # A non-Path data_dir takes no file lock, so only the server's own lock
+        # can keep the second call out.
+        server = _server(mock_retriever, index_store=Store())
+        first = _call(server, "check_deprecation")
+        second = None
+        try:
+            await until(gate.entered.is_set)
+            first.cancel()
+            await asyncio.wait({first}, timeout=0.05)
+            second = _call(server, "check_deprecation")
+            await asyncio.wait({second}, timeout=0.1)
+            assert not second_read.is_set()
+            assert not second.done()
+        finally:
+            gate.release.set()
+        assert second is not None
+        assert not (await _answer(second)).is_error
+        with pytest.raises(asyncio.CancelledError):
+            await _answer(first)
 
 
 # ---------------------------------------------------------------------------

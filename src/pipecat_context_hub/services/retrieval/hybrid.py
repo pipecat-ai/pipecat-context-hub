@@ -13,8 +13,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Awaitable, Iterable
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 if TYPE_CHECKING:
     from pipecat_context_hub.services.embedding import EmbeddingService
@@ -55,6 +56,8 @@ from pipecat_context_hub.shared.types import (
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 _VersionCompat = Literal["compatible", "newer_required", "older_targeted", "unknown"]
 
 # Number of candidate results to fetch for code snippet lookups.
@@ -87,6 +90,21 @@ def _area_path_prefix(area: str) -> str:
     if path.endswith(".md"):
         return path
     return path.rstrip("/") + "/"
+
+
+async def _gather_all(awaitables: Iterable[Awaitable[_T]]) -> list[_T]:
+    """``asyncio.gather`` that waits for every child before raising the first error.
+
+    Plain ``gather`` raises while the other children still run, which would end
+    the search (and free its slot) while their threads are still working.
+    """
+    results = await asyncio.gather(*awaitables, return_exceptions=True)
+    values: list[_T] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+        values.append(result)
+    return values
 
 
 class HybridRetriever:
@@ -178,9 +196,8 @@ class HybridRetriever:
         if hybrid_search is not None:
             vector_results, keyword_results = await hybrid_search(self._index, query)
         else:
-            vector_results, keyword_results = await asyncio.gather(
-                self._index.vector_search(query),
-                self._index.keyword_search(query),
+            vector_results, keyword_results = await _gather_all(
+                [self._index.vector_search(query), self._index.keyword_search(query)]
             )
 
         logger.debug(
@@ -275,7 +292,7 @@ class HybridRetriever:
                     return None
                 return await asyncio.to_thread(self._embedding.embed_query, concept)
 
-            embeddings = await asyncio.gather(*(embed_concept(concept) for concept in concepts))
+            embeddings = await _gather_all(embed_concept(concept) for concept in concepts)
             queries = [
                 IndexQuery(
                     query_text=c,
@@ -300,13 +317,11 @@ class HybridRetriever:
                 )
             ]
         else:
-            raw_results = await asyncio.gather(
-                *(
-                    self._single_concept_search(
-                        c, filters, per_concept, pipecat_version=pipecat_version
-                    )
-                    for c in concepts
+            raw_results = await _gather_all(
+                self._single_concept_search(
+                    c, filters, per_concept, pipecat_version=pipecat_version
                 )
+                for c in concepts
             )
         concept_results = [r for r, _ in raw_results]
         merged_compat: dict[str, str] = {}

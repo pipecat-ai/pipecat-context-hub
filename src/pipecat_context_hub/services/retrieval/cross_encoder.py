@@ -9,6 +9,7 @@ system is offline.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import math
 import threading
@@ -43,6 +44,7 @@ class CrossEncoderReranker:
         model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2",
         top_n: int = 20,
         enabled: bool = False,
+        max_concurrent: int | None = None,
     ) -> None:
         if model_name not in _ALLOWED_MODELS:
             logger.warning(
@@ -57,6 +59,7 @@ class CrossEncoderReranker:
         self._model: _CrossEncoderModel | None = None  # Lazy-loaded CrossEncoder instance
         self._available = enabled  # False if model fails to load
         self._lock = threading.Lock()
+        self._permits = None if max_concurrent is None else asyncio.Semaphore(max_concurrent)
 
     @property
     def enabled(self) -> bool:
@@ -121,7 +124,28 @@ class CrossEncoderReranker:
         """Async cross-encoder reranking. Returns candidates unchanged if disabled."""
         if not self.enabled or not candidates:
             return candidates
-        return await asyncio.to_thread(self._score, candidates, query)
+        if self._permits is None:
+            return await asyncio.to_thread(self._score, candidates, query)
+        permits = self._permits
+        await permits.acquire()
+        try:
+            scoring = asyncio.get_running_loop().run_in_executor(
+                None, contextvars.copy_context().run, self._score, candidates, query
+            )
+        except BaseException:
+            permits.release()
+            raise
+
+        def finished(done: asyncio.Future[list[IndexResult]]) -> None:
+            permits.release()
+            if not done.cancelled():
+                done.exception()  # retrieved even if the caller is gone
+
+        scoring.add_done_callback(finished)
+        # asyncio.wait leaves the future running if the caller is cancelled, so
+        # the permit is held until the thread ends.
+        await asyncio.wait({scoring})
+        return scoring.result()
 
     def ensure_model(self) -> None:
         """Pre-download the model (called during ``refresh`` CLI command).

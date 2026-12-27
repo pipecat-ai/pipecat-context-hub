@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
@@ -6225,6 +6226,31 @@ class TestServeRefreshGate:
             handle = captured["args"][1]
             assert handle.get_counts_by_repo() == {"owner/repo": 3}
             store.get_counts_by_repo.assert_called_once_with()
+
+    def test_serve_lets_a_running_read_finish_before_closing(self, tmp_path, monkeypatch):
+        """A tool call's index read runs in a thread that outlives the event loop."""
+        events: list[str] = []
+        reading, store = threading.Event(), self._ready_store()
+        store.close = MagicMock(side_effect=lambda: events.append("closed"))
+
+        with self._run_serve(tmp_path, monkeypatch, [store]) as (_, captured):
+            handle = captured["args"][1]
+
+            def read() -> dict[str, int]:
+                reading.set()
+                deadline = time.monotonic() + 30
+                while not handle._closed and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                time.sleep(0.1)  # still reading once serve has asked to close
+                events.append("read")
+                return {}
+
+            store.get_counts_by_repo = MagicMock(side_effect=read)
+            reader = threading.Thread(target=handle.get_counts_by_repo)
+            reader.start()
+            assert reading.wait(timeout=30)
+        reader.join(timeout=30)
+        assert events == ["read", "closed"]
 
     def test_serve_passes_config_repo_sets_to_create_server(self, tmp_path, monkeypatch):
         """`serve` captures `effective_repos` / `tainted_repos` once, as frozensets."""

@@ -237,6 +237,10 @@ def _require_free_disk(data_dir: Path, *, min_free: int | None = None) -> None:
 _REFRESH_LOCK_ATTEMPTS = 200
 _REFRESH_LOCK_RETRY_DELAY = 0.05
 
+# How long `serve` lets a read that is still running finish before it closes the
+# index on exit. A read takes milliseconds; the bound is for one that is stuck.
+_SERVE_CLOSE_WAIT_SECS = 5.0
+
 
 class _RefreshLockBusy(click.ClickException):
     """A retry-later refusal: exits 75 (EX_TEMPFAIL) like the query commands."""
@@ -1090,7 +1094,10 @@ def serve(ctx: click.Context) -> None:
             exit_on_watchdog_shutdown=True,
         )
     finally:
-        index_store.close()
+        # The server's short-work threads outlive its event loop, so a read may
+        # still be using the index here.
+        if not index_store.close(wait_secs=_SERVE_CLOSE_WAIT_SECS):
+            index_store.close()
 
 
 @main.command()

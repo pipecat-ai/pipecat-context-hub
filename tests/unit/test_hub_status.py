@@ -9,7 +9,10 @@ Tests cover:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -20,6 +23,7 @@ import pytest
 from pipecat_context_hub.server.main import _SERVER_VERSION
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.shared.types import ChunkedRecord, HubStatusOutput
+from tests.unit._concurrency import WAIT, Gate, until
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -373,6 +377,55 @@ class TestHandleGetHubStatus:
         assert "server_version" in parsed
         assert "total_records" in parsed
         assert "counts_by_type" in parsed
+
+
+class TestHubStatusReadsOffTheLoop:
+    @pytest.mark.parametrize("own_executor", [True, False])
+    async def test_every_index_read_runs_in_one_worker_thread(self, own_executor: bool):
+        from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
+
+        gate = Gate()
+        threads: list[threading.Thread] = []
+
+        def read(value: Any, *, block: bool = False) -> Any:
+            def run() -> Any:
+                threads.append(threading.current_thread())
+                if block:
+                    gate.block()
+                return value
+
+            return run
+
+        store = MagicMock()
+        store.get_index_stats.side_effect = read(
+            {"total": 0, "counts_by_type": {}, "commit_shas": []}, block=True
+        )
+        store.get_all_metadata.side_effect = read({})
+        store.get_counts_by_repo.side_effect = read({})
+        store.data_dir = Path("/tmp/test")
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="status-test") as executor:
+            task = asyncio.ensure_future(
+                handle_get_hub_status(
+                    {},
+                    store,
+                    configured_repos=frozenset(),
+                    tainted_repos=frozenset(),
+                    executor=executor if own_executor else None,
+                )
+            )
+            try:
+                await until(gate.entered.is_set)
+                assert not gate.finished.is_set()
+            finally:
+                gate.release.set()
+            await asyncio.wait_for(task, WAIT)
+
+        assert len(threads) == 3
+        assert len(set(threads)) == 1
+        assert threads[0] is not threading.current_thread()
+        assert threads[0].name.startswith("status-test") is own_executor
+        assert not gate.timed_out
 
 
 # ---------------------------------------------------------------------------

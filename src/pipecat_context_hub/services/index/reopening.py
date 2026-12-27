@@ -12,9 +12,11 @@ and (c) never open while a refresh runs: every open happens under
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -139,6 +141,8 @@ class ReopeningIndexStore:
         self._closed = False
         self._open_listeners: list[Callable[[], None]] = []
         self._lock = threading.RLock()
+        # Notified when a handle's last user leaves.
+        self._idle = threading.Condition(self._lock)
 
     @property
     def data_dir(self) -> Path:
@@ -181,19 +185,23 @@ class ReopeningIndexStore:
 
     # -- ServingIndex ------------------------------------------------------
 
+    # Acquire, search and release all run in one worker thread: a reopen never
+    # blocks the event loop, and a cancelled caller cannot release the handle
+    # while its read still runs.
+
     async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
-        handle = self._acquire()
-        try:
-            return await handle.store.vector_search(query)
-        finally:
-            self._release(handle)
+        def read() -> list[IndexResult]:
+            with self._using() as store:
+                return store.vector_search_sync(query)
+
+        return await asyncio.to_thread(read)
 
     async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
-        handle = self._acquire()
-        try:
-            return await handle.store.keyword_search(query)
-        finally:
-            self._release(handle)
+        def read() -> list[IndexResult]:
+            with self._using() as store:
+                return store.keyword_search_sync(query)
+
+        return await asyncio.to_thread(read)
 
     def get_index_stats(self) -> dict[str, Any]:
         with self._using() as store:
@@ -207,19 +215,47 @@ class ReopeningIndexStore:
         with self._using() as store:
             return store.get_counts_by_repo()
 
-    def close(self) -> None:
-        """Close the current store now (shutdown), even if a call is using it.
+    def close(self, wait_secs: float | None = None) -> bool:
+        """Close the current store (shutdown) and report whether it was closed.
 
-        Terminal: a call arriving afterwards gets ``CLOSED_MESSAGE`` rather
-        than reopening an index nobody will close again.
+        With ``None``, close now even if a call is using it. With a number,
+        wait at most that long (for the lock and then for current users) and
+        return ``False``, closing nothing, if the store is still in use or
+        another thread still holds the lock. With 0 even a brief hold counts,
+        so pass a small wait when a clean close matters.
+        Either way this is terminal: a call arriving afterwards gets
+        ``CLOSED_MESSAGE`` rather than reopening an index nobody will close
+        again.
         """
-        with self._lock:
-            self._closed = True
-            handle, self._handle = self._handle, None
-            if handle is not None and not handle.closed:
-                handle.retired = True
-                handle.closed = True
-                handle.store.close()
+        if wait_secs is None:
+            with self._lock:
+                self._closed = True
+                self._close_current()
+            return True
+        # Marked before the lock: a slow reopen holds it, and new calls must
+        # be refused meanwhile.
+        self._closed = True
+        wait_secs = min(max(wait_secs, 0.0), threading.TIMEOUT_MAX)
+        deadline = time.monotonic() + wait_secs
+        if not self._lock.acquire(timeout=wait_secs):
+            return False
+        try:
+            if not self._idle.wait_for(
+                lambda: self._handle is None or not self._handle.users,
+                timeout=max(deadline - time.monotonic(), 0.0),
+            ):
+                return False
+            self._close_current()
+            return True
+        finally:
+            self._lock.release()
+
+    def _close_current(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is not None and not handle.closed:
+            handle.retired = True
+            handle.closed = True
+            handle.store.close()
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -232,6 +268,8 @@ class ReopeningIndexStore:
             self._release(handle)
 
     def _acquire(self) -> _Handle:
+        if self._closed:
+            raise IndexUnavailableError(CLOSED_MESSAGE)
         with self._lock:
             if self._closed:
                 raise IndexUnavailableError(CLOSED_MESSAGE)
@@ -252,6 +290,9 @@ class ReopeningIndexStore:
                 self._handle = handle = None
             if handle is None:
                 handle = self._open()
+                if self._closed:  # close() gave up on the lock during the open
+                    self._close_quietly(handle)
+                    raise IndexUnavailableError(CLOSED_MESSAGE)
                 self._handle = handle
             handle.users += 1
             return handle
@@ -259,10 +300,13 @@ class ReopeningIndexStore:
     def _release(self, handle: _Handle) -> None:
         with self._lock:
             handle.users -= 1
-            if handle.retired and handle.users == 0:
+            if handle.users:
+                return
+            if handle.retired:
                 self._close_quietly(handle)
                 if self._handle is handle:
                     self._handle = None
+            self._idle.notify_all()
 
     def _open(self) -> _Handle:
         # The hold keeps a refresh from starting until the open (and the

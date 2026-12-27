@@ -338,7 +338,7 @@ sequenceDiagram
 ## Progress
 
 - [x] Phase 1: Bound the reranker's memory and CPU
-- [ ] Phase 2: Make concurrent calls safe
+- [x] Phase 2: Make concurrent calls safe
 - [ ] Phase 3: Add the HTTP transport
 - [ ] Phase 4: Measure it and update the docs
 
@@ -360,6 +360,8 @@ sequenceDiagram
 
 - 2026-12-27, Phase 1, change from the plan: the cross-encoder uses batch 4 but keeps the default thread count (at most 4) instead of 1. One thread raised the estimated single-search p50 by 13.6%, over the 10% limit, and the plan says to choose again from the table in that case. The batch size gives the memory saving on its own, and throughput at 8 reranks is nearly the same.
 - 2026-12-27, Phase 1, repeat runs: over three full runs on the same busy machine, batch 4 with the default threads changed the estimated single-search p50 by -19%, -21%, and -31%. Batch 4 with one thread gave +14%, +40%, and +9%. One run with a 0.05 s duration failed an assertion that was not captured, probably the 10% latency check, so do not shorten the runs.
+- 2026-12-27, Phase 2, additions to the plan: `services/retrieval/hybrid.py` now waits for every concept before it raises, because `asyncio.gather` returned at the first failure and would have freed the slot while other concepts still ran. stdio's final close first waits up to 5 seconds for a running index read, because the new short-work threads outlive the event loop. Breaking each of 15 guarantees in a scratch copy made a test fail every time.
+- 2026-12-27, Phase 2 review, for Phase 3: size the default thread pool for five-concept searches, not only for twice the search limit, or `get_doc` queues behind them. `close(0)` can also return `False` when another thread only holds the lock briefly, so shutdown should pass a small minimum wait. A short-work thread can wait for the index lock while a `refresh` runs, and neither `drain` nor `close` waits for it, so it must not be able to hold up the exit.
 
 ## Promoted Decisions
 

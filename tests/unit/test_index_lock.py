@@ -395,32 +395,37 @@ class TestReopeningIndexStore:
         a refresh is not closed under a running call, and no replacement opens
         until it is closed (calls meanwhile get the reopen-pending message)."""
         import asyncio
+        import threading
 
         from pipecat_context_hub.services.index.reopening import REOPEN_PENDING_MESSAGE
 
         data_dir = tmp_path / "hub"
         first, second = MagicMock(), MagicMock()
-        started, finish = asyncio.Event(), asyncio.Event()
+        started, finish = threading.Event(), threading.Event()
+        closed_during_search: list[bool] = []
 
-        async def slow_search(_query: object) -> list[object]:
+        def slow_search(_query: object) -> list[object]:
             started.set()
-            await finish.wait()
-            first.close.assert_not_called()
+            finish.wait(5)
+            closed_during_search.append(first.close.called)
             return []
 
-        first.vector_search = slow_search
+        first.vector_search_sync = slow_search
         opener = MagicMock(side_effect=[first, second])
         store = self._store(data_dir, opener)
 
         async def scenario() -> None:
             call = asyncio.create_task(store.vector_search(MagicMock()))
-            await started.wait()
-            _simulate_refresh(data_dir)
-            assert store.unavailable_reason() == REOPEN_PENDING_MESSAGE
-            assert opener.call_count == 1  # nothing opened beside the stale store
-            first.close.assert_not_called()
-            finish.set()
-            await call
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                _simulate_refresh(data_dir)
+                assert store.unavailable_reason() == REOPEN_PENDING_MESSAGE
+                assert opener.call_count == 1  # nothing opened beside the stale store
+                first.close.assert_not_called()
+            finally:
+                finish.set()
+            await asyncio.wait_for(call, 5)
+            assert closed_during_search == [False]
             first.close.assert_called_once()
             assert store.unavailable_reason() is None  # now reopens
             assert opener.call_count == 2
