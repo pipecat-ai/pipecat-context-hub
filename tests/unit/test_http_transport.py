@@ -840,7 +840,8 @@ def test_shutdown_signals_record_the_first_signal(
         signal.raise_signal(sig)
 
         deadline = time.monotonic() + 5
-        while not signals.requested and time.monotonic() < deadline:
+        # The clock moves in steps of about 16 ms on Windows.
+        while signals.remaining() == 60 and time.monotonic() < deadline:
             time.sleep(0.01)
         assert signals.requested
         assert 50 < signals.remaining() < 60
@@ -931,7 +932,8 @@ from pipecat_context_hub.server import http_transport as t
 from pipecat_context_hub.server.search_limit import SearchLimit
 
 async def list_tools(ctx, params):
-    raise RuntimeError("MARKER-IN-MESSAGE")
+    # Joined, because Python 3.13+ shows this source line in the traceback.
+    raise RuntimeError("-".join(["MARKER", "IN", "MESSAGE"]))
 
 class Store:
     def close(self, wait_secs=None):
