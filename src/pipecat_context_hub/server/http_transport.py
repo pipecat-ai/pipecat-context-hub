@@ -649,6 +649,8 @@ async def _serve(
             access_log=False,
             ws="none",
             lifespan="on",
+            # Without it, uvicorn reads WEB_CONCURRENCY, and an empty one stops the start.
+            workers=1,
             timeout_keep_alive=_KEEP_ALIVE_SECS,
             # uvicorn types this as int, but only passes it to asyncio.wait_for,
             # which takes a float.

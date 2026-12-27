@@ -891,6 +891,29 @@ run()
     assert log.count("CALLS 0.1\n") == 2, log
 
 
+@pytest.mark.parametrize("value", ["", "4", "many"])
+def test_web_concurrency_is_not_read(value: str) -> None:
+    """uvicorn takes it for the number of workers, and an empty one stopped the start."""
+    code, log, _ = _run_child(
+        f"""
+import os
+os.environ["WEB_CONCURRENCY"] = {value!r}
+serve_config = t.uvicorn.Config
+def config(*args, **kwargs):
+    made = serve_config(*args, **kwargs)
+    print("WORKERS", made.workers, file=sys.stderr, flush=True)
+    return made
+t.uvicorn.Config = config
+install()
+stop_when_listening()
+run()
+"""
+    )
+
+    assert code == 0, log
+    assert "WORKERS 1\n" in log, log
+
+
 @pytest.mark.parametrize("searches", [1, 8, 20])
 def test_default_pool_holds_every_thread_of_the_widest_searches(searches: int) -> None:
     assert default_pool_size(searches) == searches * MAX_CONCEPTS * 2 + 8
