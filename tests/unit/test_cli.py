@@ -6,6 +6,7 @@ import contextlib
 import logging
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -7461,6 +7462,29 @@ class TestServeTransportOptions:
         assert ("192.168.1.20" in result.stderr) == (not allowed)
         assert stubbed_serve["serve_http"].called == allowed
         sock.close.assert_called()
+
+    def test_the_warning_comes_after_the_signals_are_taken(
+        self, stubbed_serve: dict[str, MagicMock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A full stderr pipe blocks it, and a signal then ended the process at once."""
+        (sock,) = stubbed_serve["bind_sockets"].return_value
+        sock.getsockname.return_value = ("192.168.1.20", 8000)
+        before = signal.getsignal(signal.SIGTERM)
+        during: list[Any] = []
+
+        def warning(message: str, *_: Any, **__: Any) -> None:
+            if "no authentication" in message:
+                during.append(signal.getsignal(signal.SIGTERM))
+
+        monkeypatch.setattr(logging.getLogger("pipecat_context_hub.cli"), "warning", warning)
+
+        result = CliRunner().invoke(
+            main,
+            ["serve", "--transport", "http", "--host", "0.0.0.0", "--allowed-host", "hub.test"],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert len(during) == 1 and during[0] is not before
 
     def test_sockets_are_closed_when_startup_fails(
         self, stubbed_serve: dict[str, MagicMock]

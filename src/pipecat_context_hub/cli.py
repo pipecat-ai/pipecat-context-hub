@@ -995,17 +995,18 @@ def serve(
         except BindError as exc:
             raise click.ClickException(str(exc)) from exc
         ctx.call_on_close(binding.close)
-        if binding.exposed:
-            logger.warning(
-                "Listening on a non-loopback address. The endpoint has no authentication: "
-                "anyone who can reach it can use this server."
-            )
         # Until here the default signal handling applies: the sockets are bound, but
         # no model or index is open. HTTP ends in os._exit, which skips click's
         # cleanup and `finally`: what must also run then needs `atexit`.
         signals = ShutdownSignals(config.server.effective_shutdown_wait_secs)
         signals.install()
         ctx.call_on_close(signals.uninstall)
+        # Only now, because writing to stderr can block.
+        if binding.exposed:
+            logger.warning(
+                "Listening on a non-loopback address. The endpoint has no authentication: "
+                "anyone who can reach it can use this server."
+            )
 
     # Quiet, offline-first model loading (must precede the heavy imports):
     # skips huggingface_hub's network revalidation of already-cached models
