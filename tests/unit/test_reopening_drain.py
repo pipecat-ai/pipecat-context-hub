@@ -66,7 +66,7 @@ def _blocking_store(gate: Gate) -> MagicMock:
     return store
 
 
-async def _close(store: ReopeningIndexStore, wait_secs: float | None) -> bool:
+async def _close(store: ReopeningIndexStore, wait_secs: float) -> bool:
     return await asyncio.wait_for(asyncio.to_thread(store.close, wait_secs), WAIT)
 
 
@@ -196,17 +196,8 @@ async def test_slow_reopen_leaves_the_loop_free(tmp_path: Path, name: str) -> No
 
 
 class TestClose:
-    def test_without_a_wait_closes_under_a_running_call(self, tmp_path: Path) -> None:
-        inner = MagicMock()
-        store = ReopeningIndexStore(tmp_path / "hub", lambda: inner)
-        handle = store._acquire()
-        assert store.close() is True
-        inner.close.assert_called_once()
-        store._release(handle)
-        inner.close.assert_called_once()
-
-    @pytest.mark.parametrize("wait_secs", [0, 0.5, None])
-    def test_never_opened(self, tmp_path: Path, wait_secs: float | None) -> None:
+    @pytest.mark.parametrize("wait_secs", [0, 0.5])
+    def test_never_opened(self, tmp_path: Path, wait_secs: float) -> None:
         opener = MagicMock()
         store = ReopeningIndexStore(tmp_path / "hub", opener)
         assert store.close(wait_secs) is True
@@ -225,22 +216,23 @@ class TestClose:
         assert str(refused.value) == CLOSED_MESSAGE
         opener.assert_called_once()
 
-    @pytest.mark.parametrize("wait_secs", [0, 0.02])
-    def test_gives_up_without_closing_then_close_none_closes(
-        self, tmp_path: Path, wait_secs: float
+    @pytest.mark.parametrize("wait", [(), (0,), (0.02,)])
+    def test_never_closes_under_a_running_call(
+        self, tmp_path: Path, wait: tuple[float, ...]
     ) -> None:
         inner = MagicMock()
         store = ReopeningIndexStore(tmp_path / "hub", lambda: inner)
         handle = store._acquire()
-        assert store.close(wait_secs) is False
+        assert store.close(*wait) is False
         inner.close.assert_not_called()
         assert store.unavailable_reason() == CLOSED_MESSAGE
         with pytest.raises(IndexUnavailableError) as refused:
             store.get_index_stats()
         assert str(refused.value) == CLOSED_MESSAGE
-        assert store.close(None) is True
-        inner.close.assert_called_once()
         store._release(handle)
+        inner.close.assert_not_called()
+        assert store.close(*wait) is True
+        assert store.close(*wait) is True
         inner.close.assert_called_once()
 
     async def test_refuses_new_calls_while_waiting_then_closes_after_the_read(
@@ -299,7 +291,7 @@ class TestClose:
             await asyncio.wait_for(opening, WAIT)
         assert str(late.value) == CLOSED_MESSAGE
         inner.keyword_search_sync.assert_not_called()
-        assert await _close(store, None) is True
+        assert await _close(store, WAIT) is True
         inner.close.assert_called_once()
 
 

@@ -80,7 +80,7 @@ EmbeddingService.embed_query = _embed  # type: ignore[method-assign, assignment]
 _close = ReopeningIndexStore.close
 
 
-def _recording_close(self: ReopeningIndexStore, wait_secs: float | None = None) -> bool:
+def _recording_close(self: ReopeningIndexStore, wait_secs: float = 0.0) -> bool:
     closed = _close(self, wait_secs)
     _mark("closes", str(closed))
     return closed

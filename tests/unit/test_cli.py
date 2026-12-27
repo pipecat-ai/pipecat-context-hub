@@ -7501,6 +7501,36 @@ class TestServeTransportOptions:
         close.assert_called_once_with(wait_secs=cli_module._SERVE_CLOSE_WAIT_SECS)
         assert ("index left open" in caplog.text) == in_use
 
+    @pytest.mark.parametrize("in_use", [False, True])
+    def test_a_watchdog_never_closes_the_index_under_a_running_read(
+        self,
+        stubbed_serve: dict[str, MagicMock],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        in_use: bool,
+    ) -> None:
+        """It closed the index at once, and the read then used a closed connection."""
+        from pipecat_context_hub.server import transport
+
+        close = stubbed_serve["index"].return_value.close
+        close.return_value = not in_use
+        seen: list[Any] = []
+
+        def watchdog_fires(*_args: Any, on_watchdog_shutdown: Any, **_kwargs: Any) -> None:
+            on_watchdog_shutdown()
+            seen.append((close.call_args.kwargs, "index left open" in caplog.text))
+
+        stubbed_serve["serve_stdio"].side_effect = watchdog_fires
+
+        result = CliRunner().invoke(main, ["serve"])
+
+        assert result.exit_code == 0, result.output
+        wait_secs = cli_module._WATCHDOG_CLOSE_WAIT_SECS
+        assert seen == [({"wait_secs": wait_secs}, in_use)]
+        # Or the watchdog exits first, and says nothing about the index.
+        assert 0 < wait_secs < transport._SHUTDOWN_CB_TIMEOUT_SECS
+        assert wait_secs < transport._HARD_EXIT_TIMEOUT_SECS
+
     def test_start_takes_the_same_options_as_serve(self) -> None:
         def options(name: str) -> list[tuple[Any, ...]]:
             return [

@@ -120,7 +120,6 @@ class _Handle:
     generation: tuple[int, int, int] | None
     users: int = 0
     retired: bool = False
-    closed: bool = False
     # Results of whole-table counts, by name, each with the data version it was
     # taken at. The generation above is not enough: a refresh that cannot create
     # or open its lock file writes without changing it.
@@ -259,23 +258,17 @@ class ReopeningIndexStore:
     def get_counts_by_repo(self) -> dict[str, int]:
         return self._counted("by_repo", lambda store: store.get_counts_by_repo())
 
-    def close(self, wait_secs: float | None = None) -> bool:
+    def close(self, wait_secs: float = 0.0) -> bool:
         """Close the current store (shutdown) and report whether it was closed.
 
-        With ``None``, close now even if a call is using it. With a number,
-        wait at most that long (for the lock and then for current users) and
-        return ``False``, closing nothing, if the store is still in use or
+        Waits at most *wait_secs* (for the lock and then for current users) and
+        returns ``False``, closing nothing, if the store is still in use or
         another thread still holds the lock. With 0 even a brief hold counts,
         so pass a small wait when a clean close matters.
         Either way this is terminal: a call arriving afterwards gets
         ``CLOSED_MESSAGE`` rather than reopening an index nobody will close
         again.
         """
-        if wait_secs is None:
-            with self._lock:
-                self._closed = True
-                self._close_current()
-            return True
         # Marked before the lock: a slow reopen holds it, and new calls must
         # be refused meanwhile.
         self._closed = True
@@ -289,17 +282,12 @@ class ReopeningIndexStore:
                 timeout=max(deadline - time.monotonic(), 0.0),
             ):
                 return False
-            self._close_current()
+            handle, self._handle = self._handle, None
+            if handle is not None:
+                handle.store.close()
             return True
         finally:
             self._lock.release()
-
-    def _close_current(self) -> None:
-        handle, self._handle = self._handle, None
-        if handle is not None and not handle.closed:
-            handle.retired = True
-            handle.closed = True
-            handle.store.close()
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -404,9 +392,6 @@ class ReopeningIndexStore:
 
     @staticmethod
     def _close_quietly(handle: _Handle) -> None:
-        if handle.closed:
-            return
-        handle.closed = True
         try:
             handle.store.close()
         except Exception:

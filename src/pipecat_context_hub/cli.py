@@ -242,6 +242,10 @@ _REFRESH_LOCK_RETRY_DELAY = 0.05
 # How long stdio `serve` waits, before it closes the index on exit, for a read that
 # is still running. A read takes milliseconds; the bound is for one that is stuck.
 _SERVE_CLOSE_WAIT_SECS = 5.0
+# The same when a watchdog ends stdio `serve`. Shorter than the 1 s that
+# `server/transport.py` gives this step before it exits without it.
+_WATCHDOG_CLOSE_WAIT_SECS = 0.5
+_INDEX_LEFT_OPEN = "Shutdown: index left open, a call is still using it."
 
 
 class _RefreshLockBusy(click.ClickException):
@@ -1240,10 +1244,12 @@ def serve(
             A single-shot guard in `run_stdio` ensures at most one
             invocation. Since `os._exit(0)` then skips the outer
             `finally`, closing the store here keeps Chroma's SQLite
-            WAL / FTS handles from leaking on abrupt exit.
+            WAL / FTS handles from leaking on abrupt exit. An index that a
+            read still uses is left open, as on every other exit.
             """
             try:
-                index_store.close()
+                if not index_store.close(wait_secs=_WATCHDOG_CLOSE_WAIT_SECS):
+                    logger.warning(_INDEX_LEFT_OPEN)
             except Exception:
                 logger.exception("Failed to close index store on watchdog shutdown")
 
@@ -1266,7 +1272,7 @@ def serve(
         # still be using the index here. Python waits for them before it exits, so
         # one that outlasts this wait is left to finish, with the index open.
         if not index_store.close(wait_secs=_SERVE_CLOSE_WAIT_SECS):
-            logger.warning("Shutdown: index left open, a call is still using it.")
+            logger.warning(_INDEX_LEFT_OPEN)
 
 
 @main.command()
