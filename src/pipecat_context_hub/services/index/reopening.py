@@ -157,20 +157,13 @@ class IndexSnapshot:
     # blocks the event loop, and a cancelled caller cannot release the handle
     # while its read still runs.
     def _read(self, search: Callable[[IndexStore], list[IndexResult]]) -> list[IndexResult]:
-        handle = self._index._acquire()
-        try:
+        with self._index._using() as handle:
             with self._lock:
                 if self._handle is None:
                     self._handle = handle
             if self._handle is not handle:
                 raise IndexUnavailableError(REOPEN_PENDING_MESSAGE)
-            results = search(handle.store)
-            # Checked after the read: `refresh` changes the generation before it
-            # writes anything, so an unchanged one means only old records.
-            self._index._require_unchanged(handle)
-            return results
-        finally:
-            self._index._release(handle)
+            return search(handle.store)
 
 
 class ReopeningIndexStore:
@@ -253,8 +246,8 @@ class ReopeningIndexStore:
         return self._counted("stats", lambda store: store.get_index_stats())
 
     def get_all_metadata(self) -> dict[str, str]:
-        with self._using() as store:
-            return store.get_all_metadata()
+        with self._using() as handle:
+            return handle.store.get_all_metadata()
 
     def get_counts_by_repo(self) -> dict[str, int]:
         return self._counted("by_repo", lambda store: store.get_counts_by_repo())
@@ -309,8 +302,7 @@ class ReopeningIndexStore:
         It scans the whole table (0.2 s for 63,000 chunks) under the lock
         that keyword searches need.
         """
-        handle = self._acquire()
-        try:
+        with self._using() as handle:
             # Read before counting: a write in between then causes a recount.
             version = handle.store.keyword_data_version()
             cached = handle.counts.get(name)
@@ -318,14 +310,24 @@ class ReopeningIndexStore:
                 cached = handle.counts[name] = (version, count(handle.store))
             result: dict[str, _V] = copy.deepcopy(cached[1])
             return result
-        finally:
-            self._release(handle)
 
     @contextmanager
-    def _using(self) -> Iterator[IndexStore]:
+    def _using(self) -> Iterator[_Handle]:
+        """The open handle, for one read. Every read of the index goes through here.
+
+        If a refresh began since the handle was opened, the read is refused with
+        a retry message, whether it returned or failed. That is checked after
+        the read: `refresh` changes the generation before it writes anything, so
+        an unchanged one means that the read saw only old records.
+        """
         handle = self._acquire()
         try:
-            yield handle.store
+            try:
+                yield handle
+            except Exception as exc:
+                self._require_unchanged(handle, cause=exc)
+                raise
+            self._require_unchanged(handle)
         finally:
             self._release(handle)
 
@@ -359,13 +361,15 @@ class ReopeningIndexStore:
             handle.users += 1
             return handle
 
-    def _require_unchanged(self, handle: _Handle) -> None:
-        """Raise ``IndexUnavailableError`` if a refresh began since *handle* was opened."""
-        if refresh_generation(self._data_dir) == handle.generation:
-            return
-        if refresh_in_progress(self._data_dir):
-            raise RefreshInProgressError()
-        raise IndexUnavailableError(REOPEN_PENDING_MESSAGE)
+    def _require_unchanged(self, handle: _Handle, cause: Exception | None = None) -> None:
+        """Raise ``RefreshInProgressError`` if a refresh began since *handle* was opened.
+
+        That type even if the refresh has ended: a later call can succeed, so
+        ``serve`` must not give up when this happens while it starts.
+        """
+        if refresh_generation(self._data_dir) != handle.generation:
+            running = refresh_in_progress(self._data_dir)
+            raise RefreshInProgressError("" if running else REOPEN_PENDING_MESSAGE) from cause
 
     def _release(self, handle: _Handle) -> None:
         with self._lock:

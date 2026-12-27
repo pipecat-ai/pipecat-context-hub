@@ -31,6 +31,7 @@ from pipecat_context_hub.shared.index_lock import (
     REFRESH_IN_PROGRESS_MESSAGE,
     REFRESH_LOCK,
     IndexLock,
+    RefreshInProgressError,
 )
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.types import (
@@ -437,6 +438,60 @@ async def test_a_refresh_at_any_point_never_mixes_two_indexes(
         store.close()
     last = "answered" if when == "after" else "retry"
     assert outcomes == ["retry"] * (reads - 1) + [last]
+
+
+_READS = [*SEARCHES, "get_index_stats", "get_counts_by_repo", "get_all_metadata"]
+
+
+@pytest.mark.parametrize("name", _READS)
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("refresh", ["none", "running", "finished"])
+async def test_the_generation_judges_every_outcome_of_a_read(
+    tmp_path: Path, name: str, fails: bool, refresh: str
+) -> None:
+    """Chroma's `NotFoundError`, from a collection that a refresh had deleted,
+    reached the client instead of the retry message."""
+    lock = IndexLock(tmp_path / "hub", REFRESH_LOCK, exclusive=True)
+    failure = RuntimeError("Collection [...] does not exist.")
+    answer: Any = [] if name in SEARCHES else {"a": 1}
+
+    def read(*_: Any) -> Any:
+        if refresh != "none":
+            lock.acquire()
+        if refresh == "finished":
+            lock.release()
+        if fails:
+            raise failure
+        return answer
+
+    inner = MagicMock()
+    getattr(inner, f"{name}_sync" if name in SEARCHES else name).side_effect = read
+    store = ReopeningIndexStore(tmp_path / "hub", lambda: inner)
+    store.open_now()
+
+    async def call() -> Any:
+        if name in SEARCHES:
+            return await asyncio.wait_for(_search(store, name), WAIT)
+        return getattr(store, name)()
+
+    try:
+        if refresh == "none" and not fails:
+            assert await call() == answer
+        elif refresh == "none":
+            with pytest.raises(RuntimeError) as raised:
+                await call()
+            assert raised.value is failure
+        else:
+            # Not the parent class: that one makes a starting `serve` exit 2.
+            with pytest.raises(RefreshInProgressError) as refused:
+                await call()
+            assert str(refused.value) == (
+                REFRESH_IN_PROGRESS_MESSAGE if refresh == "running" else REOPEN_PENDING_MESSAGE
+            )
+            assert refused.value.__cause__ is (failure if fails else None)
+        assert store.close(WAIT), "the read gave its handle back"
+    finally:
+        lock.release()
 
 
 @pytest.mark.parametrize("running", [True, False])
