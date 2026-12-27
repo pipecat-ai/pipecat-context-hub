@@ -302,6 +302,28 @@ def test_whole_table_counts_run_once_until_a_refresh(tmp_path: Path, name: str) 
     store.close()
 
 
+async def test_counts_follow_a_refresh_that_could_not_lock(tmp_path: Path) -> None:
+    """Without its lock file (a read-only parent directory), a refresh does not
+    change the generation, so the open handle stays and must not keep old counts."""
+    config = StorageConfig(data_dir=tmp_path / "hub")
+    writer = IndexStore(config, create=True)
+    try:
+        await writer.upsert([_make_record("a", embedding=[1.0, 0.0])])
+        opener = MagicMock(side_effect=lambda: IndexStore(config))
+        store = ReopeningIndexStore(config.data_dir, opener)
+        assert store.get_index_stats()["total"] == 1
+        before = store.get_counts_by_repo()
+
+        await writer.upsert([_make_record("b", embedding=[0.0, 1.0])])
+
+        assert store.get_index_stats()["total"] == 2
+        assert sum(store.get_counts_by_repo().values()) == sum(before.values()) + 1
+        opener.assert_called_once_with()
+        assert store.close(WAIT)
+    finally:
+        writer.close()
+
+
 def test_a_failed_count_is_not_remembered(tmp_path: Path) -> None:
     index = MagicMock()
     index.get_counts_by_repo.side_effect = [RuntimeError("locked"), {"a": 1}]

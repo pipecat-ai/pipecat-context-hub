@@ -585,6 +585,11 @@ class FTSIndex:
             cursor = self._conn.execute("SELECT key, value FROM index_metadata")
             return dict(cursor.fetchall())
 
+    def data_version(self) -> int:
+        """A number that changes once another connection has written to the database."""
+        with self._lock:
+            return int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+
     def get_counts_by_repo(self) -> dict[str, int]:
         """Return record counts grouped by repo, plus ``DOCS_COUNT_KEY`` for crawled doc chunks."""
         with self._lock:

@@ -283,6 +283,10 @@ class IndexStore:
         """Return all persistent index metadata as a dict."""
         return self._fts.get_all_metadata()
 
+    def keyword_data_version(self) -> int:
+        """Changes once another process writes the keyword half (counts, metadata)."""
+        return self._fts.data_version()
+
     def get_counts_by_repo(self) -> dict[str, int]:
         """Return record counts grouped by repo."""
         return self._fts.get_counts_by_repo()

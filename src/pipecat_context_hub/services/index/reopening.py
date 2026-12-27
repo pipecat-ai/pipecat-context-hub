@@ -120,9 +120,10 @@ class _Handle:
     users: int = 0
     retired: bool = False
     closed: bool = False
-    # Results of whole-table counts, by name. Only a refresh changes them, and
-    # a refresh retires this handle before it writes.
-    counts: dict[str, Any] = field(default_factory=dict)
+    # Results of whole-table counts, by name, each with the data version it was
+    # taken at. The generation above is not enough: a refresh that cannot create
+    # or open its lock file writes without changing it.
+    counts: dict[str, tuple[int, Any]] = field(default_factory=dict)
 
 
 class ReopeningIndexStore:
@@ -264,16 +265,19 @@ class ReopeningIndexStore:
     # -- lifecycle ---------------------------------------------------------
 
     def _counted(self, name: str, count: Callable[[IndexStore], dict[str, _V]]) -> dict[str, _V]:
-        """*count*, run once per open index.
+        """*count*, run again only once another process has written the index.
 
         It scans the whole table (0.2 s for 63,000 chunks) under the lock
         that keyword searches need.
         """
         handle = self._acquire()
         try:
-            if name not in handle.counts:
-                handle.counts[name] = count(handle.store)
-            result: dict[str, _V] = copy.deepcopy(handle.counts[name])
+            # Read before counting: a write in between then causes a recount.
+            version = handle.store.keyword_data_version()
+            cached = handle.counts.get(name)
+            if cached is None or cached[0] != version:
+                cached = handle.counts[name] = (version, count(handle.store))
+            result: dict[str, _V] = copy.deepcopy(cached[1])
             return result
         finally:
             self._release(handle)
