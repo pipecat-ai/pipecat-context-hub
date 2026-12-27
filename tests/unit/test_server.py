@@ -11,6 +11,7 @@ Tests cover:
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -23,6 +24,8 @@ from mcp import types
 from pipecat_context_hub.server.main import _BASE_TOOLS, _HUB_STATUS_TOOL, create_server
 from pipecat_context_hub.server.search_limit import SearchBusyError, SearchLimit
 from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
+from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
+from pipecat_context_hub.shared.response_finish import IndexNotes
 from pipecat_context_hub.shared.types import (
     ApiHit,
     Citation,
@@ -627,14 +630,17 @@ class TestSearchLimitDispatch:
             gate.release.set()
         assert await asyncio.wait_for(limit.drain(WAIT), WAIT) is True
 
-    async def test_finishing_the_response_is_inside_the_slot(self, mock_retriever, monkeypatch):
+    @pytest.mark.parametrize("step", ["read_index_notes", "finish_response"])
+    async def test_adding_the_index_notes_is_inside_the_slot(
+        self, mock_retriever, monkeypatch, step
+    ):
         gate = Gate()
 
-        def finish(_store: Any, **kwargs: Any) -> tuple[str, None]:
+        def held(result_json: Any, *_: Any, **__: Any) -> Any:
             gate.block()
-            return kwargs["result_json"], None
+            return IndexNotes() if step == "read_index_notes" else result_json
 
-        monkeypatch.setattr("pipecat_context_hub.server.main.finish_response", finish)
+        monkeypatch.setattr(f"pipecat_context_hub.server.main.{step}", held)
         limit = SearchLimit(1, 0)
         server = _server(mock_retriever, index_store=_ServingStub(), search_limit=limit)
         call = _call(server, "search_docs", {"query": "x"})
@@ -683,17 +689,17 @@ class TestShortWorkDoesNotStarve:
 
     async def test_searches_never_use_the_short_work_threads(self, mock_retriever, monkeypatch):
         short: list[str] = []
-        finishing: dict[str, str] = {}
+        reading: dict[str, str] = {}
 
         def unavailable_reason() -> str | None:
             short.append(threading.current_thread().name)
             return None
 
-        def finish(_store: Any, **kwargs: Any) -> tuple[str, None]:
-            finishing[kwargs["tool"]] = threading.current_thread().name
-            return kwargs["result_json"], None
+        def read_notes(_store: Any, *, tool: str, **_: Any) -> IndexNotes:
+            reading[tool] = threading.current_thread().name
+            return IndexNotes()
 
-        monkeypatch.setattr("pipecat_context_hub.server.main.finish_response", finish)
+        monkeypatch.setattr("pipecat_context_hub.server.main.read_index_notes", read_notes)
         server = _server(
             mock_retriever,
             index_store=_ServingStub(),
@@ -703,8 +709,9 @@ class TestShortWorkDoesNotStarve:
         await _answer(_call(server, "check_deprecation"))
         await _answer(_call(server, "search_docs", {"query": "x"}))
         prefix = short[0].rsplit("_", 1)[0]
-        assert finishing["check_deprecation"].startswith(prefix)
-        assert not finishing["search_docs"].startswith(prefix)
+        assert not reading["search_docs"].startswith(prefix)
+        # check_deprecation has a thread of its own, so a slow one starves neither.
+        assert reading["check_deprecation"].startswith("hub-deprecation-read")
 
 
 class TestOverlappingDeprecationChecks:
@@ -738,6 +745,38 @@ class TestOverlappingDeprecationChecks:
             gate.release.set()
         results = await asyncio.wait_for(asyncio.gather(*calls), WAIT)
         assert not any(result.is_error for result in results)
+
+    async def test_cancelled_calls_start_nothing_and_log_nothing(
+        self, mock_retriever, monkeypatch, caplog
+    ):
+        gate = Gate()
+        loads: list[int] = []
+
+        def load(_path: Any) -> DeprecationMap:
+            loads.append(1)
+            if len(loads) == 1:
+                gate.block()
+                raise RuntimeError("nobody is left to tell")
+            return DeprecationMap()
+
+        monkeypatch.setattr(DeprecationMap, "load", load)
+        server = _server(mock_retriever, index_store=_ServingStub())
+        mock_retriever._deprecation_map_path = "map.json"
+        calls = [_call(server, "check_deprecation") for _ in range(4)]
+        try:
+            await until(gate.entered.is_set)
+            for call in calls:
+                call.cancel()
+            await asyncio.wait(calls, timeout=WAIT)
+            assert all(call.cancelled() for call in calls)
+        finally:
+            gate.release.set()
+        assert not (await _answer(_call(server, "check_deprecation"))).is_error
+        assert len(loads) == 2
+        del calls
+        gc.collect()
+        await asyncio.sleep(0)
+        assert not [record for record in caplog.records if record.name == "asyncio"]
 
     async def test_lock_outlives_a_cancelled_request(self, mock_retriever):
         gate = Gate()

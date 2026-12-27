@@ -7,7 +7,6 @@ import re
 import contextlib
 import contextvars
 import asyncio
-import functools
 from collections.abc import Callable, Set
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -32,7 +31,11 @@ from pipecat_context_hub.server.dispatch import (
     iter_tool_definitions,
 )
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError, Retriever, ServingIndex
-from pipecat_context_hub.shared.response_finish import finish_response
+from pipecat_context_hub.shared.response_finish import (
+    IndexNotes,
+    finish_response,
+    read_index_notes,
+)
 from pipecat_context_hub.shared.support_links import (
     BUG_REPORT_ISSUE_URL,
     RETRIEVAL_QUALITY_ISSUE_URL,
@@ -302,13 +305,17 @@ def create_server(
         max_workers=_SHORT_WORK_THREADS, thread_name_prefix="hub-short-work"
     )
     # One check_deprecation read at a time: they exclude each other on the index
-    # lock anyway, and waiting here holds no thread.
-    deprecation_read = asyncio.Lock()
+    # lock anyway, and a queue here takes no short-work thread. Only the thread
+    # frees the place, so a cancelled request cannot let the next read in early.
+    deprecation_reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hub-deprecation-read")
+
+    def run_in(pool: ThreadPoolExecutor, func: Callable[[], _T]) -> asyncio.Future[_T]:
+        return asyncio.get_running_loop().run_in_executor(
+            pool, contextvars.copy_context().run, func
+        )
 
     def run_short(func: Callable[[], _T]) -> asyncio.Future[_T]:
-        return asyncio.get_running_loop().run_in_executor(
-            short_work, contextvars.copy_context().run, func
-        )
+        return run_in(short_work, func)
 
     tool_registry = tuple(iter_tool_definitions(include_hub_status=index_store is not None))
     search_tools = {definition.name for definition in tool_registry if definition.is_search}
@@ -333,34 +340,18 @@ def create_server(
             ]
         )
 
-    async def _finish_response(
-        name: str, args: dict[str, Any], result_json: str, *, short: bool = False
-    ) -> str:
-        """``finish_response`` (the step the CLI door shares), in one worker thread.
-
-        *short* runs it on the short-work threads instead of the default pool.
-
-        Attaches the index_staleness footer and, for search tools, the corpus
-        hint. Skipped for get_hub_status (it *is* the staleness report) by
-        virtue of that branch returning before this is called, and a no-op
-        when no index_store was provided. Best-effort: neither step raises.
-        """
+    def read_notes(name: str, args: dict[str, Any]) -> IndexNotes:
+        """``read_index_notes``, which the CLI door shares. Reads the index, so
+        run it off the event loop. No notes without an *index_store*."""
         if index_store is None:
-            return result_json
-        # Metadata reads acquire the cross-process generation lock.  Keep
-        # that synchronous wait out of the MCP event loop so an in-progress
-        # refresh cannot stall unrelated requests or watchdog progress.
-        finish = functools.partial(
-            finish_response,
+            return IndexNotes()
+        return read_index_notes(
             index_store,
             tool=name,
             args=args,
-            result_json=result_json,
             configured_repos=configured_repos,
             tainted_repos=tainted_repos,
         )
-        finished, _hint = await (run_short(finish) if short else asyncio.to_thread(finish))
-        return finished
 
     async def call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
         # Mark the call in-flight so the idle watchdog treats the whole
@@ -417,42 +408,26 @@ def create_server(
                     else contextlib.nullcontext()
                 )
 
-                def load_deprecation_context() -> tuple[Any, str | None]:
+                def load_deprecation_context() -> tuple[IndexNotes, Any, str | None]:
                     with lock:
+                        notes = read_notes(name, args)
                         dep_map = (
                             DeprecationMap.load(map_path)
                             if map_path is not None
                             else getattr(retriever, "deprecation_map", None)
                         )
-                        return dep_map, resolve_framework_version(index_store, dep_map)
+                        return notes, dep_map, resolve_framework_version(index_store, dep_map)
 
                 # Both the lock wait and synchronous metadata/map reads must
                 # run off the event loop; refresh can hold this lock for
                 # several minutes.
-                await deprecation_read.acquire()
-                try:
-                    reading = run_short(load_deprecation_context)
-                except BaseException:
-                    deprecation_read.release()
-                    raise
-
-                def release_read(done: asyncio.Future[tuple[Any, str | None]]) -> None:
-                    deprecation_read.release()
-                    if not done.cancelled():
-                        done.exception()  # retrieved even if the request is gone
-
-                # Released by the read itself: a cancelled request must not let
-                # the next one in while this thread still holds the index lock.
-                reading.add_done_callback(release_read)
-                await asyncio.wait({reading})
-                dep_map, fw_version = reading.result()
+                notes, dep_map, fw_version = await run_in(
+                    deprecation_reads, load_deprecation_context
+                )
                 result_json = await handle_check_deprecation(args, dep_map, fw_version)
                 return types.CallToolResult(
                     content=[
-                        types.TextContent(
-                            type="text",
-                            text=await _finish_response(name, args, result_json, short=True),
-                        )
+                        types.TextContent(type="text", text=finish_response(result_json, notes))
                     ]
                 )
 
@@ -461,9 +436,11 @@ def create_server(
                 raise ValueError(f"Unknown tool: {name}")
 
             async def answer() -> str:
-                return await _finish_response(name, args, await handler(args, retriever))
+                notes = await asyncio.to_thread(read_notes, name, args)
+                result_json = await handler(args, retriever)
+                return await asyncio.to_thread(finish_response, result_json, notes)
 
-            # The footer is inside the limit too, so a drain covers whole calls.
+            # The notes are inside the limit too, so a drain covers whole calls.
             if search_limit is not None and name in search_tools:
                 text = await search_limit.run(answer)
             else:

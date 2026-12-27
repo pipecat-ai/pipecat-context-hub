@@ -71,10 +71,22 @@ def staleness_info(index_store: ServingIndex) -> dict[str, Any] | None:
 
     Reads ``last_refresh_at`` per call rather than caching, so a long-lived
     ``serve`` reflects a concurrent ``refresh`` immediately. Unknown or
-    unparseable timestamps return None — the annotation must never nag when
-    it can't substantiate the claim, and never break a response (callers
-    additionally guard with try/except).
+    unparseable timestamps return None, as does any failure: the annotation
+    must never nag when it can't substantiate the claim, and never cost a
+    response.
     """
+    try:
+        return _staleness_info(index_store)
+    except IndexUnavailableError:
+        # A refresh started, or a reopen is pending: an expected race, not a
+        # failure worth a traceback.
+        logger.debug("Skipping the staleness annotation: index unavailable", exc_info=True)
+    except Exception:
+        logger.exception("Failed to read the index age")
+    return None
+
+
+def _staleness_info(index_store: ServingIndex) -> dict[str, Any] | None:
     threshold = _stale_after_days()
     if threshold <= 0:
         return None
@@ -102,32 +114,24 @@ def staleness_info(index_store: ServingIndex) -> dict[str, Any] | None:
     }
 
 
-def annotate_response(result_json: str, index_store: ServingIndex) -> str:
-    """Inject ``index_staleness`` into a tool handler's JSON response.
+def annotate_response(result_json: str, staleness: dict[str, Any] | None) -> str:
+    """Inject :func:`staleness_info`'s payload into a tool handler's JSON response.
 
-    Returns the input unchanged when the index is fresh, when the payload
-    isn't a JSON object, or when anything at all goes wrong — the annotation
-    is best-effort and must never cost a response. Both front doors (MCP's
-    ``call_tool`` and the CLI's ``_invoke``) call this the same way, on the
-    handler's raw JSON string — this module carries no front-door-specific
-    parameters, so there is exactly one representation of the payload to
-    reason about here.
+    Returns the input unchanged when there is none (the index is fresh), when
+    the response isn't a JSON object, or when anything at all goes wrong — the
+    annotation is best-effort and must never cost a response. Both front doors
+    reach this through ``finish_response``, on the handler's raw JSON string —
+    this module carries no front-door-specific parameters, so there is exactly
+    one representation of the payload to reason about here.
     """
+    if staleness is None:
+        return result_json
     try:
-        info = staleness_info(index_store)
-        if info is None:
-            return result_json
         payload = json.loads(result_json)
         if not isinstance(payload, dict):
             return result_json
-        payload["index_staleness"] = info
+        payload["index_staleness"] = staleness
         return json.dumps(payload)
-    except IndexUnavailableError:
-        # The index went unavailable between the handler and this read (a
-        # refresh started, or a reopen is pending): an expected race, not a
-        # failure worth a traceback. The response is still good; skip the footer.
-        logger.debug("Skipping the staleness annotation: index unavailable", exc_info=True)
-        return result_json
     except Exception:
         logger.exception("Failed to annotate response with staleness info")
         return result_json

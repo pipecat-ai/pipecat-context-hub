@@ -28,7 +28,7 @@ from pipecat_context_hub.shared.corpus_hint import (
 )
 from pipecat_context_hub.shared.interfaces import DOCS_COUNT_KEY, IndexUnavailableError
 from pipecat_context_hub.shared.repo_catalog import Catalog, CatalogGroup, CatalogRepo
-from pipecat_context_hub.shared.response_finish import finish_response
+from pipecat_context_hub.shared.response_finish import finish_response, read_index_notes
 from pipecat_context_hub.shared.support_links import RETRIEVAL_QUALITY_ISSUE_URL
 from pipecat_context_hub.shared.types import ChunkedRecord
 
@@ -915,7 +915,7 @@ class TestFrozenRealQueries:
 
 
 class _FinishIndex(_CountsIndex):
-    """Counts plus the metadata ``annotate_response`` reads (a 30-day-old refresh)."""
+    """Counts plus the metadata ``staleness_info`` reads (a 30-day-old refresh)."""
 
     def get_all_metadata(self) -> dict[str, str]:
         return {"last_refresh_at": "2000-01-01T00:00:00+00:00"}
@@ -925,19 +925,19 @@ class _FinishIndex(_CountsIndex):
 
 
 def _finish(tool: str, result_json: str, counts: Any = None) -> tuple[str, Any]:
-    return finish_response(
+    notes = read_index_notes(
         cast(Any, _FinishIndex({} if counts is None else counts)),
         tool=tool,
         args={"query": "nvidia voice agent"},
-        result_json=result_json,
         configured_repos=frozenset(),
         tainted_repos=frozenset(),
     )
+    return finish_response(result_json, notes), notes.hint
 
 
 @pytest.mark.usefixtures("hint_catalog")
 class TestFinishResponse:
-    """The one post-handler step both front doors call (hint, footer, then attach)."""
+    """The one pair of steps both front doors call (read the notes, then attach them)."""
 
     def test_search_tool_gets_footer_then_hint(self) -> None:
         text, hint = _finish("search_docs", '{"hits": []}')
@@ -968,8 +968,14 @@ class TestFinishResponse:
 
         for module in (main, cli_query):
             src = inspect.getsource(module)
+            assert "read_index_notes(" in src, module.__name__
             assert "finish_response(" in src, module.__name__
-            for private_step in ("corpus_hint(", "attach_corpus_hint(", "annotate_response("):
+            for private_step in (
+                "corpus_hint(",
+                "attach_corpus_hint(",
+                "annotate_response(",
+                "staleness_info(",
+            ):
                 assert private_step not in src, (module.__name__, private_step)
 
     def test_both_front_doors_capture_repo_sets_through_one_accessor(self) -> None:
