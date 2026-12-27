@@ -1,27 +1,41 @@
 """Index handle use, reopen, and ``ReopeningIndexStore.close(wait_secs)``.
 
 The invariant under test: the event loop never takes the handle lock or reads
-the index, and a handle is released only when the thread reading it has ended.
+the index, a handle is released only when the thread reading it has ended, and
+every read of one search comes from one opened index.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from pipecat_context_hub.services.index.reopening import CLOSED_MESSAGE, ReopeningIndexStore
+from pipecat_context_hub.services.index.reopening import (
+    CLOSED_MESSAGE,
+    REOPEN_PENDING_MESSAGE,
+    ReopeningIndexStore,
+)
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.shared.config import StorageConfig
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
-from pipecat_context_hub.shared.types import GetDocInput, IndexQuery
+from pipecat_context_hub.shared.types import (
+    GetCodeSnippetInput,
+    GetDocInput,
+    IndexQuery,
+    SearchApiInput,
+    SearchDocsInput,
+    SearchExamplesInput,
+)
 from tests.unit._concurrency import WAIT, Gate, until
 from tests.unit.test_index_lock import _simulate_refresh
 from tests.unit.test_index_store import _make_record
@@ -334,3 +348,61 @@ def test_a_failed_count_is_not_remembered(tmp_path: Path) -> None:
 
     assert store.get_counts_by_repo() == {"a": 1}
     assert store.close(0.5)
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "reads"),
+    [
+        ("search_docs", SearchDocsInput(query="alpha"), 2),
+        ("search_docs", SearchDocsInput(query="alpha + beta + gamma"), 6),
+        ("search_examples", SearchExamplesInput(query="alpha + beta"), 4),
+        ("search_api", SearchApiInput(query="alpha + beta"), 4),
+        ("get_code_snippet", GetCodeSnippetInput(symbol="Alpha"), 6),
+    ],
+)
+async def test_a_refresh_at_any_point_never_mixes_two_indexes(
+    tmp_path: Path, tool: str, args: Any, reads: int
+) -> None:
+    """One refresh finishes just after read number N, for every N."""
+    # One thread runs the reads in turn, so N names the same point every time.
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+    outcomes = []
+    for refresh_after in range(1, reads + 1):
+        data_dir = tmp_path / str(refresh_after)
+        read_from: list[int] = []
+
+        def opener(
+            data_dir: Path = data_dir,
+            read_from: list[int] = read_from,
+            refresh_after: int = refresh_after,
+            number: Any = itertools.count(),
+        ) -> Any:
+            index = next(number)
+
+            def read(_query: IndexQuery) -> list[Any]:
+                read_from.append(index)
+                if index == 0 and len(read_from) == refresh_after:
+                    _simulate_refresh(data_dir)
+                return []
+
+            opened = MagicMock()
+            opened.vector_search_sync.side_effect = read
+            opened.keyword_search_sync.side_effect = read
+            return opened
+
+        store = ReopeningIndexStore(data_dir, opener)
+        search = getattr(HybridRetriever(store), tool)
+        try:
+            await asyncio.wait_for(search(args), WAIT)
+            outcomes.append("answered")
+        except IndexUnavailableError as exc:
+            assert str(exc) == REOPEN_PENDING_MESSAGE
+            outcomes.append("retry")
+        assert set(read_from) == {0}
+
+        read_from.clear()
+        await asyncio.wait_for(search(args), WAIT)
+        assert len(read_from) == reads, "the retry reads the new index throughout"
+        assert set(read_from) == {1}
+        store.close()
+    assert outcomes == ["retry"] * (reads - 1) + ["answered"]

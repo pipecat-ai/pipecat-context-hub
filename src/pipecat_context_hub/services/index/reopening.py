@@ -126,6 +126,40 @@ class _Handle:
     counts: dict[str, tuple[int, Any]] = field(default_factory=dict)
 
 
+class IndexSnapshot:
+    """Reads that all come from one opened index, or fail with the retry message.
+
+    It holds no handle between reads, so a slow search never delays a reopen or
+    a close: a read that finds the index replaced since the first one is refused.
+    """
+
+    def __init__(self, index: ReopeningIndexStore) -> None:
+        self._index = index
+        self._handle: _Handle | None = None
+        self._lock = threading.Lock()
+
+    async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
+        return await asyncio.to_thread(self._read, lambda store: store.vector_search_sync(query))
+
+    async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
+        return await asyncio.to_thread(self._read, lambda store: store.keyword_search_sync(query))
+
+    # Acquire, search and release all run in one worker thread: a reopen never
+    # blocks the event loop, and a cancelled caller cannot release the handle
+    # while its read still runs.
+    def _read(self, search: Callable[[IndexStore], list[IndexResult]]) -> list[IndexResult]:
+        handle = self._index._acquire()
+        try:
+            with self._lock:
+                if self._handle is None:
+                    self._handle = handle
+            if self._handle is not handle:
+                raise IndexUnavailableError(REOPEN_PENDING_MESSAGE)
+            return search(handle.store)
+        finally:
+            self._index._release(handle)
+
+
 class ReopeningIndexStore:
     """Lazily opened, replaceable read handle satisfying ``ServingIndex``.
 
@@ -192,23 +226,15 @@ class ReopeningIndexStore:
 
     # -- ServingIndex ------------------------------------------------------
 
-    # Acquire, search and release all run in one worker thread: a reopen never
-    # blocks the event loop, and a cancelled caller cannot release the handle
-    # while its read still runs.
+    def snapshot(self) -> IndexSnapshot:
+        """A reader for one search, whose reads all come from one opened index."""
+        return IndexSnapshot(self)
 
     async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
-        def read() -> list[IndexResult]:
-            with self._using() as store:
-                return store.vector_search_sync(query)
-
-        return await asyncio.to_thread(read)
+        return await self.snapshot().vector_search(query)
 
     async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
-        def read() -> list[IndexResult]:
-            with self._using() as store:
-                return store.keyword_search_sync(query)
-
-        return await asyncio.to_thread(read)
+        return await self.snapshot().keyword_search(query)
 
     def get_index_stats(self) -> dict[str, Any]:
         return self._counted("stats", lambda store: store.get_index_stats())

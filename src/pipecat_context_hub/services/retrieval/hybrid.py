@@ -139,12 +139,21 @@ class HybridRetriever:
             "enabled" if cross_encoder and cross_encoder.enabled else "disabled",
         )
 
+    def _snapshot(self) -> IndexReader:
+        """The reader for one search: a refresh must not give it two indexes to merge.
+
+        A reader without ``snapshot`` never replaces its index.
+        """
+        snapshot = getattr(type(self._index), "snapshot", None)
+        return self._index if snapshot is None else cast(IndexReader, snapshot(self._index))
+
     async def _hybrid_search(
         self,
         query_text: str,
         filters: dict[str, Any],
         limit: int,
         pipecat_version: str | None = None,
+        index: IndexReader | None = None,
     ) -> tuple[list[IndexResult], dict[str, str]]:
         """Run both vector and keyword search, merge with reranking.
 
@@ -152,19 +161,24 @@ class HybridRetriever:
         or `` & ``), runs per-concept searches and interleaves results
         for balanced coverage.
 
+        *index* is the :meth:`_snapshot` of a search that calls this more than
+        once.
+
         Returns (results, version_compatibility_map).
         """
+        index = index or self._snapshot()
         concepts = decompose_query(query_text)
         if concepts is not None:
             return await self._multi_concept_search(
-                concepts, filters, limit, pipecat_version=pipecat_version
+                index, concepts, filters, limit, pipecat_version=pipecat_version
             )
         return await self._single_concept_search(
-            query_text, filters, limit, pipecat_version=pipecat_version
+            index, query_text, filters, limit, pipecat_version=pipecat_version
         )
 
     async def _single_concept_search(
         self,
+        index: IndexReader,
         query_text: str,
         filters: dict[str, Any],
         limit: int,
@@ -189,16 +203,9 @@ class HybridRetriever:
             "Single-concept search: query=%r filters=%r limit=%d", query_text, filters, limit
         )
 
-        # IndexStore can hold one shared generation lock across both reads.
-        # Keep the fallback for lightweight test doubles and third-party
-        # readers that implement only the original two-method protocol.
-        hybrid_search = getattr(type(self._index), "hybrid_search", None)
-        if hybrid_search is not None:
-            vector_results, keyword_results = await hybrid_search(self._index, query)
-        else:
-            vector_results, keyword_results = await _gather_all(
-                [self._index.vector_search(query), self._index.keyword_search(query)]
-            )
+        vector_results, keyword_results = await _gather_all(
+            [index.vector_search(query), index.keyword_search(query)]
+        )
 
         logger.debug(
             "Raw results: vector=%d keyword=%d",
@@ -206,24 +213,6 @@ class HybridRetriever:
             len(keyword_results),
         )
 
-        return await self._rerank_raw(
-            vector_results,
-            keyword_results,
-            query_text,
-            filters,
-            limit,
-            pipecat_version,
-        )
-
-    async def _rerank_raw(
-        self,
-        vector_results: list[IndexResult],
-        keyword_results: list[IndexResult],
-        query_text: str,
-        filters: dict[str, Any],
-        limit: int,
-        pipecat_version: str | None,
-    ) -> tuple[list[IndexResult], dict[str, str]]:
         if not vector_results and not keyword_results:
             return [], {}
 
@@ -247,6 +236,7 @@ class HybridRetriever:
 
     async def _multi_concept_search(
         self,
+        index: IndexReader,
         concepts: list[str],
         filters: dict[str, Any],
         limit: int,
@@ -264,6 +254,7 @@ class HybridRetriever:
         # search using the full (joined) query.
         if limit < n:
             return await self._single_concept_search(
+                index,
                 " ".join(concepts),
                 filters,
                 limit,
@@ -279,50 +270,12 @@ class HybridRetriever:
             limit,
         )
 
-        # IndexStore exposes a batched hybrid read that holds one generation
-        # lock across all concepts. This prevents a refresh from publishing
-        # between the per-concept reads and producing a mixed-generation answer.
-        batch_search = getattr(type(self._index), "hybrid_search_many", None)
-        if batch_search is not None:
-            batch_search = getattr(self._index, "hybrid_search_many")
-        if callable(batch_search):
-
-            async def embed_concept(concept: str) -> list[float] | None:
-                if self._embedding is None:
-                    return None
-                return await asyncio.to_thread(self._embedding.embed_query, concept)
-
-            embeddings = await _gather_all(embed_concept(concept) for concept in concepts)
-            queries = [
-                IndexQuery(
-                    query_text=c,
-                    query_embedding=embedding,
-                    filters=filters,
-                    limit=_candidate_limit(per_concept),
-                )
-                for c, embedding in zip(concepts, embeddings, strict=True)
-            ]
-            raw_pairs = await batch_search(queries)
-            raw_results = [
-                await self._rerank_raw(
-                    vector_results,
-                    keyword_results,
-                    concept,
-                    filters,
-                    per_concept,
-                    pipecat_version,
-                )
-                for concept, (vector_results, keyword_results) in zip(
-                    concepts, raw_pairs, strict=True
-                )
-            ]
-        else:
-            raw_results = await _gather_all(
-                self._single_concept_search(
-                    c, filters, per_concept, pipecat_version=pipecat_version
-                )
-                for c in concepts
+        raw_results = await _gather_all(
+            self._single_concept_search(
+                index, c, filters, per_concept, pipecat_version=pipecat_version
             )
+            for c in concepts
+        )
         concept_results = [r for r, _ in raw_results]
         merged_compat: dict[str, str] = {}
         for _, cm in raw_results:
@@ -647,6 +600,7 @@ class HybridRetriever:
             cascade_steps.append({"method_name": input.symbol})
             cascade_steps.append({})
 
+            index = self._snapshot()
             cascade_filters: dict[str, Any] = base_filters
             for extra_filter in cascade_steps:
                 cascade_filters = {**base_filters, **extra_filter}
@@ -655,6 +609,7 @@ class HybridRetriever:
                     cascade_filters,
                     _DEFAULT_SNIPPET_CANDIDATES,
                     pipecat_version=input.pipecat_version,
+                    index=index,
                 )
                 if results:
                     break
