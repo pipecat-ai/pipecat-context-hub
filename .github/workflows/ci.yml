@@ -186,6 +186,15 @@ jobs:
         # upstream fix). Affects 0.4.17-1.5.9, no fixed release yet. Unreachable
         # here: no server, and this codebase never sets trust_remote_code.
         #
+        # CVE-2026-111182, CVE-2026-111189, CVE-2026-120506 (orjson): cache-key
+        # collision in loads(), use-after-free on a released memoryview in
+        # loads(), and an out-of-bounds write in dumps() of nested arrays. All
+        # three affect every release through 3.13.0 (the latest), so there is no
+        # version to move to. orjson is here only because chromadb requires it,
+        # and chromadb calls it only from its HTTP server and HTTP clients.
+        # Unreachable here: embedded PersistentClient only, and this codebase
+        # never imports orjson.
+        #
         # The unfiltered biweekly security-audit.yml job re-surfaces all of
         # these so the ignores cannot silently outlive their upstream patches.
         run: >-
@@ -194,6 +203,9 @@ jobs:
           --ignore-vuln CVE-2026-45830
           --ignore-vuln CVE-2026-45831
           --ignore-vuln CVE-2026-45833
+          --ignore-vuln CVE-2026-111182
+          --ignore-vuln CVE-2026-111189
+          --ignore-vuln CVE-2026-120506
 
       - name: Bandit
         run: uv run bandit -r src
