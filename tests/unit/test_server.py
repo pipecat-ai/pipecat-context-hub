@@ -13,20 +13,36 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import pytest
 from mcp import types
 
-from pipecat_context_hub.server.main import _BASE_TOOLS, _HUB_STATUS_TOOL, create_server
+from pipecat_context_hub.server.main import (
+    _BASE_TOOLS,
+    _HUB_STATUS_TOOL,
+    _SHORT_WORK_THREADS,
+    create_server,
+)
 from pipecat_context_hub.server.search_limit import SearchBusyError, SearchLimit
-from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
+from pipecat_context_hub.server.tools.check_deprecation import resolve_framework_version
+from pipecat_context_hub.services.index.reopening import (
+    REOPEN_PENDING_MESSAGE,
+    ReopeningIndexStore,
+)
 from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
-from pipecat_context_hub.shared.response_finish import IndexNotes
+from pipecat_context_hub.shared.index_lock import (
+    REFRESH_IN_PROGRESS_MESSAGE,
+    REFRESH_LOCK,
+    IndexLock,
+)
+from pipecat_context_hub.shared.response_finish import IndexNotes, read_index_notes
 from pipecat_context_hub.shared.types import (
     ApiHit,
     Citation,
@@ -722,39 +738,13 @@ class TestShortWorkDoesNotStarve:
         await _answer(_call(server, "search_docs", {"query": "x"}))
         prefix = short[0].rsplit("_", 1)[0]
         assert not reading["search_docs"].startswith(prefix)
-        # check_deprecation has a thread of its own, so a slow one starves neither.
-        assert reading["check_deprecation"].startswith("hub-deprecation-read")
+        assert reading["check_deprecation"].startswith(prefix)
 
 
 class TestOverlappingDeprecationChecks:
     async def test_sixteen_calls_all_succeed(self, mock_retriever, tmp_path):
         server = _server(mock_retriever, index_store=_ServingStub(tmp_path))
         calls = [_call(server, "check_deprecation") for _ in range(16)]
-        results = await asyncio.wait_for(asyncio.gather(*calls), WAIT)
-        assert not any(result.is_error for result in results)
-
-    async def test_waiting_calls_hold_no_thread(self, mock_retriever):
-        gate = Gate()
-        reads: list[int] = []
-
-        class Store(_ServingStub):
-            def get_all_metadata(self) -> dict[str, str]:
-                reads.append(1)
-                if len(reads) == 1:
-                    gate.block()
-                return {}
-
-        server = _server(mock_retriever, index_store=Store())
-        calls = [_call(server, "check_deprecation") for _ in range(16)]
-        try:
-            await until(gate.entered.is_set)
-            await asyncio.sleep(0.05)
-            assert len(reads) == 1
-            # The short-work threads are still free for other calls.
-            assert not (await _answer(_call(server, "get_hub_status"), 1)).is_error
-            assert not gate.finished.is_set()
-        finally:
-            gate.release.set()
         results = await asyncio.wait_for(asyncio.gather(*calls), WAIT)
         assert not any(result.is_error for result in results)
 
@@ -766,7 +756,7 @@ class TestOverlappingDeprecationChecks:
 
         def load(_path: Any) -> DeprecationMap:
             loads.append(1)
-            if len(loads) == 1:
+            if not gate.release.is_set():
                 gate.block()
                 raise RuntimeError("nobody is left to tell")
             return DeprecationMap()
@@ -774,9 +764,10 @@ class TestOverlappingDeprecationChecks:
         monkeypatch.setattr(DeprecationMap, "load", load)
         server = _server(mock_retriever, index_store=_ServingStub())
         mock_retriever._deprecation_map_path = "map.json"
-        calls = [_call(server, "check_deprecation") for _ in range(4)]
+        # One for each short-work thread, and as many that wait for one.
+        calls = [_call(server, "check_deprecation") for _ in range(2 * _SHORT_WORK_THREADS)]
         try:
-            await until(gate.entered.is_set)
+            await until(lambda: len(loads) == _SHORT_WORK_THREADS)
             for call in calls:
                 call.cancel()
             await asyncio.wait(calls, timeout=WAIT)
@@ -784,45 +775,145 @@ class TestOverlappingDeprecationChecks:
         finally:
             gate.release.set()
         assert not (await _answer(_call(server, "check_deprecation"))).is_error
-        assert len(loads) == 2
+        assert len(loads) == _SHORT_WORK_THREADS + 1
         del calls
         gc.collect()
         await asyncio.sleep(0)
         assert not [record for record in caplog.records if record.name == "asyncio"]
 
-    async def test_lock_outlives_a_cancelled_request(self, mock_retriever):
-        gate = Gate()
-        second_read = threading.Event()
-        reads: list[int] = []
 
-        class Store(_ServingStub):
-            def get_all_metadata(self) -> dict[str, str]:
-                reads.append(1)
-                if len(reads) == 1:
-                    gate.block()
-                elif not gate.finished.is_set():
-                    second_read.set()
-                return {}
+_DEPRECATION_POINTS = [
+    "never",
+    "before",
+    "after the gate",
+    "in notes",
+    "after notes",
+    "after map",
+    "in version",
+    "after version",
+]
 
-        # A non-Path data_dir takes no file lock, so only the server's own lock
-        # can keep the second call out.
-        server = _server(mock_retriever, index_store=Store())
-        first = _call(server, "check_deprecation")
-        second = None
-        try:
-            await until(gate.entered.is_set)
-            first.cancel()
-            await asyncio.wait({first}, timeout=0.05)
-            second = _call(server, "check_deprecation")
-            await asyncio.wait({second}, timeout=0.1)
-            assert not second_read.is_set()
-            assert not second.done()
-        finally:
-            gate.release.set()
-        assert second is not None
-        assert not (await _answer(second)).is_error
-        with pytest.raises(asyncio.CancelledError):
-            await _answer(first)
+
+@pytest.mark.parametrize("notes_fail", [False, True])
+@pytest.mark.parametrize("map_from", ["reopen", "file"])
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize("point", _DEPRECATION_POINTS)
+async def test_a_deprecation_check_describes_one_index_wherever_a_refresh_falls(
+    mock_retriever: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    point: str,
+    running: bool,
+    map_from: str,
+    notes_fail: bool,
+) -> None:
+    """A refresh between two of the reads paired the old map with the new version."""
+    map_path = tmp_path / "map.json"
+    lock = IndexLock(tmp_path / "hub", REFRESH_LOCK, exclusive=True)
+    on_disk = 0
+    pending = iter([True])
+
+    def publish(number: int) -> None:
+        nonlocal on_disk
+        on_disk = number
+        DeprecationMap(pipecat_commit_sha=str(number)).save(map_path)
+
+    def reached(here: str) -> None:
+        if here == point and next(pending, False):
+            lock.acquire()
+            publish(1)
+            if not running:
+                lock.release()
+
+    in_notes = False
+
+    def metadata() -> dict[str, str]:
+        reached("in notes" if in_notes else "in version")
+        if in_notes and notes_fail:
+            raise RuntimeError("unreadable age")
+        return {
+            "last_refresh_at": f"2020-01-01T00:00:0{on_disk}+00:00",
+            "framework_version": str(on_disk),
+        }
+
+    def notes(*args: Any, **kwargs: Any) -> IndexNotes:
+        nonlocal in_notes
+        in_notes = True
+        found = read_index_notes(*args, **kwargs)
+        in_notes = False
+        reached("after notes")
+        return found
+
+    def version(index_store: Any, dep_map: Any) -> str | None:
+        reached("after map")
+        found = resolve_framework_version(index_store, dep_map)
+        reached("after version")
+        return found
+
+    def gate() -> str | None:
+        reason = store.unavailable_reason()
+        reached("after the gate")
+        return reason
+
+    async def handle(_args: Any, dep_map: Any, fw_version: str | None) -> str:
+        return json.dumps({"map": dep_map.pipecat_commit_sha, "version": fw_version})
+
+    monkeypatch.setattr("pipecat_context_hub.server.main.read_index_notes", notes)
+    monkeypatch.setattr("pipecat_context_hub.server.main.resolve_framework_version", version)
+    monkeypatch.setattr("pipecat_context_hub.server.main.handle_check_deprecation", handle)
+
+    inner = MagicMock()
+    inner.get_all_metadata.side_effect = metadata
+    store = ReopeningIndexStore(tmp_path / "hub", lambda: inner)
+    server = _server(mock_retriever, index_store=store, unavailable_reason=gate)
+    if map_from == "file":
+        mock_retriever._deprecation_map_path = map_path
+
+    def load_map() -> None:
+        mock_retriever.deprecation_map = DeprecationMap.load(map_path)
+
+    store.add_open_listener(load_map)
+
+    async def check() -> str | set[str]:
+        """The refusal, or the number of every index that the answer describes."""
+        result = await _answer(_call(server, "check_deprecation"))
+        (content,) = result.content
+        assert isinstance(content, types.TextContent)
+        if result.is_error:
+            return content.text
+        answer = json.loads(content.text)
+        described = {answer["map"], answer["version"]}
+        assert ("index_staleness" in answer) == (not notes_fail)
+        if not notes_fail:
+            described.add(
+                str(datetime.fromisoformat(answer["index_staleness"]["last_refresh_at"]).second)
+            )
+        return described
+
+    try:
+        publish(0)
+        store.open_now()
+        reached("before")
+        if point == "never":
+            assert await check() == {"0"}
+        elif point in ("before", "after the gate") and not running:
+            assert await check() == {"1"}
+        else:
+            assert await check() == (
+                REFRESH_IN_PROGRESS_MESSAGE if running else REOPEN_PENDING_MESSAGE
+            )
+            lock.release()
+            assert await check() == {"1"}, "the retry reads the new index"
+        assert store.close(WAIT), "the reads gave the index back"
+    finally:
+        lock.release()
+
+
+async def test_a_deprecation_check_needs_no_index(mock_retriever: Any) -> None:
+    server = _server(mock_retriever)
+    mock_retriever.deprecation_map = DeprecationMap()
+
+    assert not (await _answer(_call(server, "check_deprecation"))).is_error
 
 
 # ---------------------------------------------------------------------------

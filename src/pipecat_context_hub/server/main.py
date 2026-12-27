@@ -9,7 +9,6 @@ import contextvars
 import asyncio
 from collections.abc import Callable, Set
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from typing import Any, TypeVar
 
 from mcp import types
@@ -22,7 +21,6 @@ from pipecat_context_hub.server.tools.check_deprecation import (
 )
 from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
 from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
-from pipecat_context_hub.services.index.locking import index_lock
 from pipecat_context_hub.server.search_limit import SearchBusyError, SearchLimit
 from pipecat_context_hub.server.dispatch import (
     BASE_TOOLS,
@@ -305,18 +303,11 @@ def create_server(
     short_work = ThreadPoolExecutor(
         max_workers=_SHORT_WORK_THREADS, thread_name_prefix="hub-short-work"
     )
-    # One check_deprecation read at a time: they exclude each other on the index
-    # lock anyway, and a queue here takes no short-work thread. Only the thread
-    # frees the place, so a cancelled request cannot let the next read in early.
-    deprecation_reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hub-deprecation-read")
-
-    def run_in(pool: ThreadPoolExecutor, func: Callable[[], _T]) -> asyncio.Future[_T]:
-        return asyncio.get_running_loop().run_in_executor(
-            pool, contextvars.copy_context().run, func
-        )
 
     def run_short(func: Callable[[], _T]) -> asyncio.Future[_T]:
-        return run_in(short_work, func)
+        return asyncio.get_running_loop().run_in_executor(
+            short_work, contextvars.copy_context().run, func
+        )
 
     tool_registry = tuple(iter_tool_definitions(include_hub_status=index_store is not None))
     search_tools = {definition.name for definition in tool_registry if definition.is_search}
@@ -396,23 +387,14 @@ def create_server(
             # indexed framework version as the default for version-relative status.
             if name == "check_deprecation":
                 map_path = getattr(retriever, "_deprecation_map_path", None)
-                # Refresh holds the exclusive generation lock while replacing
-                # records, metadata, and the map. Keep the map load and
-                # provenance read in one shared-generation window so a request
-                # cannot pair a new map with old records (or vice versa).
-                data_dir = getattr(index_store, "data_dir", None)
-                lock = (
-                    # Metadata access synchronizes a long-lived writer store
-                    # when a refresh publishes in place; hold the exclusive
-                    # generation lock for the map + provenance pair so the
-                    # nested accessor can safely reopen before reading.
-                    index_lock(data_dir, exclusive=True)
-                    if isinstance(data_dir, Path)
-                    else contextlib.nullcontext()
-                )
 
                 def load_deprecation_context() -> tuple[IndexNotes, Any, str | None]:
-                    with lock:
+                    # The map belongs to the index: a reopen reloads it.
+                    with (
+                        index_store.one_state()
+                        if index_store is not None
+                        else contextlib.nullcontext()
+                    ):
                         notes = read_notes(name, request)
                         dep_map = (
                             DeprecationMap.load(map_path)
@@ -421,12 +403,7 @@ def create_server(
                         )
                         return notes, dep_map, resolve_framework_version(index_store, dep_map)
 
-                # Both the lock wait and synchronous metadata/map reads must
-                # run off the event loop; refresh can hold this lock for
-                # several minutes.
-                notes, dep_map, fw_version = await run_in(
-                    deprecation_reads, load_deprecation_context
-                )
+                notes, dep_map, fw_version = await run_short(load_deprecation_context)
                 result_json = await handle_check_deprecation(args, dep_map, fw_version)
                 return types.CallToolResult(
                     content=[

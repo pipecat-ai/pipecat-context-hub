@@ -20,8 +20,9 @@ This changelog retains repository and Context Hub package history.
   **no authentication or TLS**.
   stdio stays the default, with the same commands and tool output. On every transport, the reranker
   now works in smaller batches to use less memory, index reads no longer block the event loop,
-  `get_hub_status` no longer counts the whole index on every call, a search or status call that a
-  `refresh` overtakes asks the agent to retry instead of mixing two indexes, and results
+  `get_hub_status` no longer counts the whole index on every call, a search, status or
+  `check_deprecation` call that a `refresh` overtakes asks the agent to retry instead of mixing two
+  indexes, and results
   from an old index keep their `index_staleness` note when a `refresh` finishes during the call.
   `uvicorn`, `starlette` and `h11` are now direct dependencies, and the `mcp` floor is 2.2. See
   "Serving over HTTP" in `docs/cli.md`.

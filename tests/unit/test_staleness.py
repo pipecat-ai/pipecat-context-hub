@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -185,6 +186,7 @@ class _Index:
     """An index that a refresh can replace: 21 days old, then new."""
 
     data_dir = "/tmp/hub"
+    one_state = staticmethod(contextlib.nullcontext)
 
     def __init__(self) -> None:
         self.age_days = 21
