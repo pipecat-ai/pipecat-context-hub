@@ -12,6 +12,12 @@ This changelog retains repository and Context Hub package history.
 
 ## [Unreleased]
 
+### Security
+- **Ignore three `orjson` pip-audit advisories** (`CVE-2026-111182`, `CVE-2026-111189`,
+  `CVE-2026-120506`) that were failing the Dependency Audit check. No `orjson` release fixes them
+  (3.13.0 is the latest). `orjson` is installed because `chromadb` requires it, and `chromadb`
+  calls it only from its HTTP server and HTTP clients, which the hub never uses.
+
 ## [0.10.2] - 2026-11-24
 
 ### Changed

@@ -86,9 +86,13 @@ audit-deps:
     #                   trust_remote_code).
     # All four chromadb CVEs affect every release through 1.5.9 (the latest);
     # no fixed version exists yet as of this writing.
+    #   CVE-2026-111182, CVE-2026-111189, CVE-2026-120506: orjson memory-safety and
+    #                   key-collision bugs — unreachable (only chromadb's HTTP
+    #                   server and HTTP clients call orjson). No fixed release
+    #                   through 3.13.0, the latest.
     # The two torch advisories (PYSEC-2026-139, CVE-2025-3000) were dropped when
     # torch left the tree — embedding and reranking now run on ONNX Runtime.
-    uv run pip-audit --local --progress-spinner off --ignore-vuln CVE-2026-45829 --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833
+    uv run pip-audit --local --progress-spinner off --ignore-vuln CVE-2026-45829 --ignore-vuln CVE-2026-45830 --ignore-vuln CVE-2026-45831 --ignore-vuln CVE-2026-45833 --ignore-vuln CVE-2026-111182 --ignore-vuln CVE-2026-111189 --ignore-vuln CVE-2026-120506
 
 # Static security scan for Python code
 audit-security:

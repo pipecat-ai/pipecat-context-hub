@@ -211,7 +211,9 @@ Current exceptions:
 - `pip-audit` ignores four ChromaDB HTTP-server advisories (`CVE-2026-45829`,
   `CVE-2026-45830`, `CVE-2026-45831`, `CVE-2026-45833`) because no fixed
   release exists and the hub runs only the embedded `PersistentClient` (no
-  server, endpoint or listener). The ignore set lives in `ci.yml` and the
+  server, endpoint or listener). It also ignores three `orjson` advisories
+  (`CVE-2026-111182`, `CVE-2026-111189`, `CVE-2026-120506`): no fixed release
+  exists, and only ChromaDB's HTTP server and clients call `orjson`. The ignore set lives in `ci.yml` and the
   `justfile` (kept identical by a test); the accepted risk is tracked in
   [AGENTS.md](../../AGENTS.md) and should be revisited as soon as upstream
   publishes a fix.
