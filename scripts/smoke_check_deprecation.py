@@ -59,7 +59,7 @@ CURRENT: dict[str, str] = {
 # deprecated: true.
 DEPRECATED: dict[str, str] = {
     "pipecat.services.grok.llm": "module move -> pipecat.services.xai.llm",
-    "ResampyResampler": "class -> SOXRAudioResampler",
+    "ResampyResampler": "class -> SincAudioResampler",
     "PipelineTask": "class -> PipelineWorker (1.3.0)",
     "PipelineRunner": "class -> WorkerRunner (1.3.0)",
     "InterruptionTaskFrame": "class -> InterruptionWorkerFrame",

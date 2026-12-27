@@ -185,7 +185,8 @@ the indexed pipecat version; re-verify against the current registry if they drif
     `check_deprecation("pipecat.services.grok.llm.GrokLLMService")` — also `true`
     (forward-prefix: a symbol nested under the deprecated module).
 35. `check_deprecation("ResampyResampler")` — `deprecated: true`, `kind: "class"`,
-    `relation: "use_existing"`, `replacement: "SOXRAudioResampler"`. The
+    `relation: "use_existing"`, `replacement: "SincAudioResampler"` (it was
+    `SOXRAudioResampler` until pipecat deprecated that class in 1.16.0). The
     fully-qualified
     `pipecat.audio.resamplers.resampy_resampler.ResampyResampler` resolves
     identically (dual keying: bare subject + `<module>.<subject>` alias).
