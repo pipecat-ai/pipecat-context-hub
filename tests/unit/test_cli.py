@@ -7486,6 +7486,19 @@ class TestServeTransportOptions:
         stubbed_serve["serve_http"].assert_not_called()
         stubbed_serve["bind_sockets"].assert_not_called()
 
+    @pytest.mark.parametrize("in_use", [False, True])
+    def test_stdio_never_closes_the_index_under_a_running_read(
+        self, stubbed_serve: dict[str, MagicMock], caplog: pytest.LogCaptureFixture, in_use: bool
+    ) -> None:
+        close = stubbed_serve["index"].return_value.close
+        close.return_value = not in_use
+
+        result = CliRunner().invoke(main, ["serve"])
+
+        assert result.exit_code == 0, result.output
+        close.assert_called_once_with(wait_secs=cli_module._SERVE_CLOSE_WAIT_SECS)
+        assert ("index left open" in caplog.text) == in_use
+
     def test_start_takes_the_same_options_as_serve(self) -> None:
         def options(name: str) -> list[tuple[Any, ...]]:
             return [

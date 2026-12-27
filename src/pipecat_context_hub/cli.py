@@ -240,8 +240,8 @@ def _require_free_disk(data_dir: Path, *, min_free: int | None = None) -> None:
 _REFRESH_LOCK_ATTEMPTS = 200
 _REFRESH_LOCK_RETRY_DELAY = 0.05
 
-# How long `serve` lets a read that is still running finish before it closes the
-# index on exit. A read takes milliseconds; the bound is for one that is stuck.
+# How long stdio `serve` waits, before it closes the index on exit, for a read that
+# is still running. A read takes milliseconds; the bound is for one that is stuck.
 _SERVE_CLOSE_WAIT_SECS = 5.0
 
 
@@ -1279,9 +1279,10 @@ def serve(
         )
     finally:
         # The server's short-work threads outlive its event loop, so a read may
-        # still be using the index here.
+        # still be using the index here. Python waits for them before it exits, so
+        # one that outlasts this wait is left to finish, with the index open.
         if not index_store.close(wait_secs=_SERVE_CLOSE_WAIT_SECS):
-            index_store.close()
+            logger.warning("Shutdown: index left open, a call is still using it.")
 
 
 @main.command()
