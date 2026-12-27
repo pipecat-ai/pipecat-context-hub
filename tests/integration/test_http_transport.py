@@ -410,7 +410,9 @@ def test_idle_connection_outlives_a_clients_own_idle_limit(shared_hub: Hub) -> N
     """The load benchmark lost a request on a connection closed after 5 s idle."""
     connection = http.client.HTTPConnection("127.0.0.1", shared_hub.port, timeout=10)
     connection.connect()
-    connection.auto_open = 0  # a closed connection fails instead of reopening
+    # Otherwise http.client reconnects silently after an answer that closes the
+    # connection, and this test would pass without any idle connection.
+    connection.auto_open = 0
     try:
         for pause in (6.5, 0):
             body = json.dumps(_message(MODERN, "tools/list"))

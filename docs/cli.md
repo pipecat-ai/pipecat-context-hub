@@ -78,7 +78,8 @@ header.
 - An unlisted `Host` gets 421 and an unlisted `Origin` gets 403. So does one that
   is not a valid host or origin, such as `localhost:abc`. A request with
   no `Origin`, or an empty one, is accepted. A repeated `Origin` gets 403 and a
-  repeated `Host` gets 400.
+  repeated `Host` gets 400. These two faults, and values that are not valid, are
+  answered before an unlisted value is.
 
 The server keeps no sessions and serves both MCP 2026-07-28 and older,
 handshake-based clients. A request is a POST answered with JSON. GET gets 405

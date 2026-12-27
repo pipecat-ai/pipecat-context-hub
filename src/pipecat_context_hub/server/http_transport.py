@@ -226,7 +226,8 @@ def check_host_headers(app: ASGIApp) -> ASGIApp:
     anything that starts with ``localhost:``. It also reads only the first of
     repeated headers, so a second could carry a value it would refuse. A repeated
     ``Origin`` is an invalid one (403, as MCP requires); a repeated ``Host`` gets
-    HTTP's 400.
+    HTTP's 400. The SDK compares both with its lists only after this, so a repeated
+    ``Origin`` is answered before an unlisted ``Host``.
     """
 
     async def checked(scope: Scope, receive: Receive, send: Send) -> None:

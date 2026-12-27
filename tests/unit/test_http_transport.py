@@ -450,6 +450,8 @@ async def test_an_absent_or_empty_origin_is_accepted_and_an_empty_host_is_not() 
     assert await _checked_status(settings, b"", b"") == 421
     # Both wrong: the Host answer, as from the SDK.
     assert await _checked_status(settings, b"localhost:x", b"null") == 421
+    # A valid Host is compared with the list only after both are parsed.
+    assert await _checked_status(settings, b"evil.example.com", b"null") == 403
 
     passed: list[Any] = []
 
