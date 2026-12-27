@@ -1440,6 +1440,14 @@ class TestServerInstructions:
         assert "`indexed_repos` and `configured_no_records` out of a public bug report" in flat
         assert "private" in flat
 
+    def test_the_registry_says_which_tools_are_searches(self):
+        """The search limit reads it, and the session audit's own list must agree."""
+        from pipecat_context_hub.audit.shell import SEARCH_TOOLS
+        from pipecat_context_hub.server.dispatch import iter_tool_definitions
+
+        tools = {t.name: t.is_search for t in iter_tool_definitions(include_hub_status=True)}
+        assert {name for name, is_search in tools.items() if is_search} == SEARCH_TOOLS
+
     def test_docs_tool_examples_come_from_one_source(self):
         """``area`` and ``path`` examples match on every caller-facing surface.
 

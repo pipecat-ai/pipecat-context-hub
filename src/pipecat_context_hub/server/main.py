@@ -53,8 +53,6 @@ _SERVER_VERSION = "0.10.2"
 _BASE_TOOLS = BASE_TOOLS
 _HUB_STATUS_TOOL = HUB_STATUS_TOOL_TUPLE
 
-# The tools a SearchLimit applies to; get_doc and get_example are cheap lookups.
-_SEARCH_TOOLS = frozenset({"search_docs", "search_examples", "search_api", "get_code_snippet"})
 _SHORT_WORK_THREADS = 4
 
 _T = TypeVar("_T")
@@ -313,6 +311,7 @@ def create_server(
         )
 
     tool_registry = tuple(iter_tool_definitions(include_hub_status=index_store is not None))
+    search_tools = {definition.name for definition in tool_registry if definition.is_search}
 
     async def list_tools(
         _ctx: Any, _params: types.PaginatedRequestParams | None
@@ -465,7 +464,7 @@ def create_server(
                 return await _finish_response(name, args, await handler(args, retriever))
 
             # The footer is inside the limit too, so a drain covers whole calls.
-            if search_limit is not None and name in _SEARCH_TOOLS:
+            if search_limit is not None and name in search_tools:
                 text = await search_limit.run(answer)
             else:
                 text = await answer()

@@ -33,6 +33,8 @@ class ToolDefinition:
     description: str
     input_schema: dict[str, Any]
     handler: ToolHandler
+    # Takes a SearchLimit slot over HTTP; the rest are cheap lookups.
+    is_search: bool
 
 
 async def _handle_check_deprecation_registry(
@@ -100,6 +102,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "For multiple topics, use ` + ` or ` & ` delimiters (e.g. 'TTS + STT').",
         SearchDocsInput.model_json_schema(),
         _handle_search_docs,
+        is_search=True,
     ),
     ToolDefinition(
         "get_doc",
@@ -109,6 +112,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         f"Use `section` to extract a specific heading. {GET_DOC_SECTION_NOTE}",
         GetDocInput.model_json_schema(),
         _handle_get_doc,
+        is_search=False,
     ),
     ToolDefinition(
         "search_examples",
@@ -122,6 +126,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "For multiple topics, use ` + ` or ` & ` delimiters (e.g. 'idle timeout + function calling').",
         SearchExamplesInput.model_json_schema(),
         _handle_search_examples,
+        is_search=True,
     ),
     ToolDefinition(
         "get_example",
@@ -129,6 +134,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "Use after search_examples to get complete runnable code.",
         GetExampleInput.model_json_schema(),
         _handle_get_example,
+        is_search=False,
     ),
     ToolDefinition(
         "get_code_snippet",
@@ -142,6 +148,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "For multiple topics, use ` + ` or ` & ` delimiters.",
         GetCodeSnippetInput.model_json_schema(),
         _handle_get_code_snippet,
+        is_search=True,
     ),
     ToolDefinition(
         "search_api",
@@ -155,6 +162,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "For multiple topics, use ` + ` or ` & ` delimiters (e.g. 'BaseTransport + WebSocketTransport').",
         SearchApiInput.model_json_schema(),
         _handle_search_api,
+        is_search=True,
     ),
     ToolDefinition(
         "check_deprecation",
@@ -164,6 +172,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "E.g., check_deprecation(symbol='pipecat.services.grok.llm') → deprecated, use pipecat.services.xai.llm.",
         CheckDeprecationInput.model_json_schema(),
         _handle_check_deprecation_registry,
+        is_search=False,
     ),
 )
 
@@ -177,6 +186,7 @@ HUB_STATUS_TOOL = ToolDefinition(
     "include private ones.",
     GetHubStatusInput.model_json_schema(),
     _handle_hub_status_front_door_only,
+    is_search=False,
 )
 
 
