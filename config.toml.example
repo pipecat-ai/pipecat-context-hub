@@ -51,12 +51,12 @@
 # cross-encoder/ms-marco-MiniLM-L-12-v2, cross-encoder/ms-marco-TinyBERT-L-2-v2.
 # PIPECAT_HUB_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
-# Idle backstop: exit `serve` if no MCP request arrives for this many
+# stdio only. Idle backstop: exit `serve` if no MCP request arrives for this many
 # seconds. Auto-disabled when serve has reliable client-death detection;
 # set an explicit value (incl. 0) to override the auto-decision.
 # PIPECAT_HUB_IDLE_TIMEOUT_SECS = 1800
 
-# Hidden tuning knob (primarily for tests): poll interval (seconds) for the
+# stdio only. Hidden tuning knob (primarily for tests): poll interval (seconds) for the
 # parent-death watchdog. Floored at 0.1s when non-zero; 0 disables it.
 # PIPECAT_HUB_PARENT_WATCH_INTERVAL = 2.0
 

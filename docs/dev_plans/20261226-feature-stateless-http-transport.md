@@ -340,7 +340,7 @@ sequenceDiagram
 - [x] Phase 1: Bound the reranker's memory and CPU
 - [x] Phase 2: Make concurrent calls safe
 - [x] Phase 3: Add the HTTP transport
-- [ ] Phase 4: Measure it and update the docs
+- [x] Phase 4: Measure it and update the docs
 
 ## Findings
 
@@ -366,6 +366,34 @@ sequenceDiagram
 - 2026-12-27, Phase 3, additions to the plan: `--allowed-host HOST:443` (or `:80`) also accepts the host without the port, because clients leave out a default port. SDK and uvicorn request loggers keep an exception's type and frames but drop its message, which can hold query text. The SDK's `Terminating session: None` line, once per request, is silenced at INFO.
 - 2026-12-27, Phase 3, known limit: on Linux two processes can bind a port that neither listens on yet (from the kernel's bind rules, not run), so a second hub started while the first loads models fails only when it starts to listen. It exits 1 and says another server took the port.
 - 2026-12-27, Phase 3: a test fails for each of 17 guarantees broken one at a time in a scratch copy. The HTTP unit tests have not run on Windows yet; CI does that.
+- 2026-12-27, Phase 4, HTTP load benchmark (`just benchmark-http-load`, 20 s per step, 62,990 index records, M4 Max with 16 CPUs, macOS). Other programs kept the machine busy (load average 20 to 60), so an idle one should be faster. The last four rows were measured again on their own, because the load average rose to 178 during them; under that load 47% of answers at 16 clients were retry advice. No request failed in either run. Peak RSS is per server process and includes the earlier steps of its mix.
+
+  | Search wait | Mix | Clients | Searches/s | p50 ms | p95 ms | Retry answers | `tools/list` p95 ms | `get_hub_status` p95 ms | Peak RSS MB |
+  |---|---|---|---|---|---|---|---|---|---|
+  | 600 s | single | 1 | 2.1 | 390 | 540 | 0% | 6 | 10 | 918 |
+  | 600 s | single | 4 | 5.0 | 773 | 920 | 0% | 8 | 17 | 1222 |
+  | 600 s | single | 16 | 5.6 | 2482 | 2922 | 0% | 24 | 24 | 1617 |
+  | 600 s | single | 100 | 6.3 | 13671 | 15757 | 0% | 20 | 27 | 1633 |
+  | 600 s | five-concept, one in four | 1 | 1.6 | 403 | 1154 | 0% | 5 | 4 | 1456 |
+  | 600 s | five-concept, one in four | 4 | 3.0 | 1295 | 1662 | 0% | 10 | 22 | 1839 |
+  | 600 s | five-concept, one in four | 16 | 2.4 | 5216 | 6726 | 0% | 21 | 26 | 1947 |
+  | 600 s | five-concept, one in four | 100 | 3.2 | 22194 | 29801 | 0% | 16 | 32 | 2012 |
+  | 5 s (default) | single | 1 | 2.3 | 374 | 469 | 0% | 4 | 4 | 903 |
+  | 5 s (default) | single | 4 | 4.8 | 691 | 874 | 0% | 7 | 9 | 1214 |
+  | 5 s (default) | single | 16 | 5.7 | 2571 | 3040 | 0% | 9 | 23 | 1646 |
+  | 5 s (default) | single | 100 | 5.5 | 6132 | 6724 | 57.6% | 23 | 28 | 1656 |
+  | 5 s (default) | five-concept, one in four | 1 | 1.6 | 370 | 1192 | 0% | 9 | 29 | 1451 |
+  | 5 s (default) | five-concept, one in four | 4 | 2.1 | 1658 | 2307 | 0% | 14 | 21 | 1798 |
+  | 5 s (default) | five-concept, one in four | 16 | 2.5 | 5434 | 6137 | 0% | 28 | 31 | 1967 |
+  | 5 s (default) | five-concept, one in four | 100 | 2.5 | 6977 | 8613 | 75.8% | 40 | 34 | 2022 |
+
+  The defaults stay (8 searches, 5 s): nobody is turned away at 16 clients, and memory stays under 3 GB.
+- 2026-12-27, Phase 4, what the first full run found. It failed, and three things changed before the run above:
+  - Peak RSS reached 4.8 GB. ONNX Runtime keeps working memory for every thread that has run a model, and capped reranks ran on the event loop's 88 threads. They now have as many threads as the cap. In isolation, 8 reranks at once peaked near 4.1 GB on 88 threads and 1.9 GB on 8, at the same speed. stdio has no rerank cap and still uses the default pool, so it probably has the same growth (not measured).
+  - One request in about 1,200 was lost: uvicorn closes an idle connection after 5 seconds, just as a client may reuse it. The server now waits 75 seconds.
+  - `get_hub_status` and `tools/list` reached a p95 of 0.4 to 0.8 seconds with 100 clients, because the benchmark's clients started, timed out, and retried in the same instant. They now start over 5 seconds and vary the pause. A real burst of 100 requests at once would still see that delay.
+  - The benchmark also left out searches that finished after their step, which hid the longest waits. It now counts them.
+- 2026-12-27, Phase 4: `get_hub_status` counted the whole index twice per call (0.4 s). The counts are now kept until the next refresh.
 
 ## Promoted Decisions
 

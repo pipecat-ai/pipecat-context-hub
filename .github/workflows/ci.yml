@@ -160,7 +160,7 @@ jobs:
         # /api/v2/.../collections endpoint with a malicious model repo and
         # trust_remote_code=true. Affects 1.0.0-1.5.9 with no fixed release yet
         # (1.5.9 is the latest 1.x). Unreachable here: the hub runs the embedded
-        # PersistentClient only (no server, no HTTP endpoint, no listener) and
+        # PersistentClient only (no ChromaDB server or endpoint) and
         # never uses chromadb's embedding functions / trust_remote_code.
         #
         # The two torch advisories previously ignored here (PYSEC-2026-139 /

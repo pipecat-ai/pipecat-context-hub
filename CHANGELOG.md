@@ -12,6 +12,17 @@ This changelog retains repository and Context Hub package history.
 
 ## [Unreleased]
 
+### Added
+- **`serve --transport http`** serves MCP over stateless HTTP at `/mcp`, so one process can serve
+  many clients, for both MCP 2026-07-28 and older handshake-based clients. It listens on
+  `127.0.0.1:8000` by default, always checks `Host` and `Origin`, needs `--allowed-host` for a
+  non-loopback address, limits how many searches run at once, and has **no authentication or TLS**.
+  stdio stays the default, with the same commands and tool output. On every transport, the reranker
+  now works in smaller batches to use less memory, index reads no longer block the event loop, and
+  `get_hub_status` no longer counts the whole index on every call.
+  `uvicorn` and `starlette` are now direct dependencies, and the `mcp` floor is 2.2. See
+  "Serving over HTTP" in `docs/cli.md`.
+
 ### Security
 - **Ignore three `orjson` pip-audit advisories** (`CVE-2026-111182`, `CVE-2026-111189`,
   `CVE-2026-120506`) that were failing the Dependency Audit check. No `orjson` release fixes them

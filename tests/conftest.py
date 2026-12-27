@@ -37,7 +37,9 @@ from pipecat_context_hub.shared.types import (
 # (tests/benchmarks/test_retrieval_quality.py:43-44), and
 # PIPECAT_HUB_PARITY_REFERENCE (tests/benchmarks/test_chromadb_parity.py:55),
 # PIPECAT_HUB_ENABLE_RERANK_BENCHMARK / PIPECAT_HUB_RERANK_BENCHMARK_SECS
-# (tests/benchmarks/test_rerank_settings.py).
+# (tests/benchmarks/test_rerank_settings.py), and
+# PIPECAT_HUB_ENABLE_HTTP_LOAD_BENCHMARK / PIPECAT_HUB_HTTP_LOAD_SECS /
+# PIPECAT_HUB_HTTP_LOAD_CLIENTS (tests/benchmarks/test_http_load.py).
 # This is orthogonal to shared/env_loading.py's `_INVOCATION_SCOPED_KEYS`:
 # that one stops config.toml from setting these vars; this one protects the
 # real shell-invocation env var a developer sets from being wiped here.
@@ -53,6 +55,9 @@ _FIXTURE_PASSTHROUGH_KEYS = frozenset(
         "PIPECAT_HUB_PARITY_REFERENCE",
         "PIPECAT_HUB_ENABLE_RERANK_BENCHMARK",
         "PIPECAT_HUB_RERANK_BENCHMARK_SECS",
+        "PIPECAT_HUB_ENABLE_HTTP_LOAD_BENCHMARK",
+        "PIPECAT_HUB_HTTP_LOAD_SECS",
+        "PIPECAT_HUB_HTTP_LOAD_CLIENTS",
     }
 )
 

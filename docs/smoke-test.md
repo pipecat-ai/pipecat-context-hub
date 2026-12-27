@@ -607,6 +607,44 @@ the indexed pipecat version; re-verify against the current registry if they drif
     directory) must print the plain line only, no paragraph. Verified 2026-11-24
     against github.com (`Repository not found`).
 
+63. **HTTP transport, both protocol eras** (when `server/http_transport.py`,
+    `server/search_limit.py`, `serve`, or the `mcp` version changes). Start the
+    working tree with `uv run pipecat-context-hub serve --transport http --port
+    8011`; it logs `Listening on http://127.0.0.1:8011/mcp` after the models load.
+    Then, in another shell:
+    ```bash
+    url=http://127.0.0.1:8011/mcp
+    h=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
+    # handshake-era call, no initialize needed
+    curl -si "$url" "${h[@]}" -H 'MCP-Protocol-Version: 2025-11-25' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","arguments":{"query":"TTS + STT"}}}'
+    # 2026-07-28 call
+    curl -si "$url" "${h[@]}" -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/list' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"smoke","version":"1"}}}}'
+    ```
+    Both answer `200` with JSON and no `mcp-session-id` header. The first holds
+    search hits, the second lists 8 tools.
+64. **HTTP refusals.** With the server from item 63 (same shell variables), each
+    command prints the status shown:
+    ```bash
+    s=(-s -o /dev/null -w '%{http_code}\n')
+    curl "${s[@]}" "$url" "${h[@]}" -H 'Host: evil.example.com' -d '{}'       # 421
+    curl "${s[@]}" "$url" "${h[@]}" -H 'Origin: http://evil.example.com' -d '{}'  # 403
+    curl "${s[@]}" "$url" -H 'MCP-Protocol-Version: 2026-07-28'               # 405
+    head -c 5000000 /dev/zero | curl "${s[@]}" "$url" "${h[@]}" --data-binary @-  # 413
+    ```
+65. **HTTP startup refusals.** Each exits 1 with a one-line reason:
+    `uv run pipecat-context-hub serve --port 8011` (needs `--transport http`),
+    `... serve --transport http --host 0.0.0.0` (needs `--allowed-host`), and,
+    with the server from item 63 running, `... serve --transport http --port
+    8011` (cannot listen, before any model loads).
+66. **HTTP from a real client, and shutdown.** With the server from item 63, run
+    `claude mcp add --transport http -s local hub-http http://127.0.0.1:8011/mcp`,
+    ask the client to call `get_hub_status` and `search_api("DailyTransport")`
+    through `hub-http`, and expect a non-empty index and hits. Remove it with
+    `claude mcp remove hub-http -s local`. Then press Ctrl-C on the server: it
+    logs `Shutdown: index closed.` and `echo $?` prints `0`.
+
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.
 

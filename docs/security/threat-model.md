@@ -6,7 +6,7 @@ This document covers the Pipecat Context Hub MCP server and its refresh/runtime
 pipeline:
 
 - `pipecat-context-hub refresh`
-- `pipecat-context-hub serve`
+- `pipecat-context-hub serve`, over stdio or HTTP (`--transport http`)
 - local Chroma/SQLite persistence under `storage.data_dir`
 - remote documentation ingestion
 - remote GitHub repository ingestion
@@ -36,7 +36,7 @@ Out of scope for this document unless they directly affect the server runtime:
 - local developer machine integrity
 - local index data under `~/.pipecat-context-hub/` or configured override
 - repo metadata and cached commit SHAs
-- MCP responses returned to local coding agents
+- MCP responses returned to coding agents
 - CPU, memory, threads, file descriptors, and disk usage on the developer host
 
 ## Trust Boundaries
@@ -187,9 +187,66 @@ Residual risks:
 - response content is still untrusted input to the downstream agent
 - the concurrency benchmark is opt-in and currently runs only on demand
 
+### Boundary 6: MCP HTTP server to network clients
+
+Only with `serve --transport http`; stdio is the default.
+
+Path:
+
+- [`server/http_transport.py`](../../src/pipecat_context_hub/server/http_transport.py)
+- [`server/search_limit.py`](../../src/pipecat_context_hub/server/search_limit.py)
+- the MCP SDK's HTTP app, served by uvicorn
+- any client that can reach the listening address
+
+Risks:
+
+- use by anyone who can reach the port, including other users of the same
+  machine on a loopback bind
+- DNS rebinding: a web page reaching the server through the user's browser
+- large, frequent or slow requests exhausting memory, threads or connections
+- work that continues after its client has gone
+- disclosure through tool results: everything indexed, private repos included,
+  and `get_hub_status`, which returns the names of the configured and indexed
+  repos and the index path (by default it holds the user's home directory and
+  so the account name)
+
+Current controls:
+
+- binds `127.0.0.1` by default; a non-loopback address needs `--allowed-host`
+  and logs a warning
+- `Host` and `Origin` are checked on every request (421 and 403), which covers
+  DNS rebinding. A request with no `Origin` is accepted
+- the transport, address and port are command options only, so a config file
+  cannot turn a stdio server into an HTTP one
+- request bodies over 4 MiB are refused with 413 (the SDK's limit)
+- searches and reranks running at once are capped; a search that gets no slot
+  in time is turned away
+- a search keeps its slot until its threads end, so a disconnect cannot start
+  more work than the cap. The abandoned search still runs to the end
+- one shutdown deadline, and the index is not closed under a running read
+- uvicorn's access log is off, and exception messages, which can hold query
+  text, are removed from the SDK's and uvicorn's request logs
+
+Not mitigated:
+
+- **no authentication**: every client that can connect can call every tool.
+  `--allowed-host` does not restrict clients, which can send any `Host`
+- **no TLS**: queries and results cross the network in clear text
+- **no rate limit**: the search cap bounds work in progress, not the number of
+  requests, waiting searches or calls to the other tools
+- **no connection cap**
+- **slow clients**: there is no timeout on receiving a request or sending a
+  response while the server is running
+- **event streams**: clients older than MCP 2026-07-28 can open a GET stream
+  that stays open until they close it or the server stops
+
+To serve beyond one trusted machine, put something in front that provides the
+missing controls.
+
 ## Assumptions
 
 - the developer intentionally trusts the local Python runtime and package manager
+- every client that can reach an HTTP server is trusted to read the whole index
 - default upstream repos are maintained by trusted organizations unless marked
   tainted locally
 - network compromise and package registry compromise are outside the scope of
@@ -211,7 +268,7 @@ Current exceptions:
 - `pip-audit` ignores four ChromaDB HTTP-server advisories (`CVE-2026-45829`,
   `CVE-2026-45830`, `CVE-2026-45831`, `CVE-2026-45833`) because no fixed
   release exists and the hub runs only the embedded `PersistentClient` (no
-  server, endpoint or listener). It also ignores three `orjson` advisories
+  ChromaDB server or endpoint; the hub's HTTP transport serves MCP only). It also ignores three `orjson` advisories
   (`CVE-2026-111182`, `CVE-2026-111189`, `CVE-2026-120506`): no fixed release
   exists, and only ChromaDB's HTTP server and clients call `orjson`. The ignore set lives in `ci.yml` and the
   `justfile` (kept identical by a test); the accepted risk is tracked in

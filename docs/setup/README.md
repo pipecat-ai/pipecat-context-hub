@@ -1,6 +1,6 @@
 # Client Setup Guides
 
-Pipecat Context Hub is a local-first MCP server that provides fresh Pipecat documentation and code examples to your AI-powered IDE. It communicates over **stdio** — your client spawns the server process and talks to it via stdin/stdout.
+Pipecat Context Hub is a local-first MCP server that provides fresh Pipecat documentation and code examples to your AI-powered IDE. By default it communicates over **stdio** — your client spawns the server process and talks to it via stdin/stdout. To share one server between clients, see [Serving over HTTP](../cli.md#serving-over-http).
 
 ## Supported Clients
 
