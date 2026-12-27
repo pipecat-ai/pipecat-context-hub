@@ -12,7 +12,7 @@
 
 ## Objective
 
-Let `serve` answer MCP over stateless HTTP, as an opt-in alternative to stdio, and keep it responsive and bounded in memory when many clients search at once. stdio stays the default and behaves as it does now.
+Let `serve` answer MCP over stateless HTTP, as an opt-in alternative to stdio, and keep it responsive and bounded in memory when many clients search at once. stdio stays the default. Its commands, protocol, tool output, and process lifetime do not change; it does get the reranker settings from Phase 1.
 
 ## Context
 
@@ -24,93 +24,149 @@ The same tests showed that sharing one process needs more than a new transport:
 
 | Clients | Settings | Searches/s | p50 | RSS |
 |---|---|---|---|---|
+| 1 | current | 3.0 | 0.33 s | 2.5 GB |
+| 1 | rerank batch 4, 1 thread, 8 searches at once | 3.2 | 0.32 s | 1.0 GB |
 | 16 | current | 5.7 | 2.4 s | 8.9 GB |
 | 16 | rerank batch 4, 1 thread, 8 searches at once | 9.3 | 1.7 s | 2.2 GB |
 | 100 | current | 5.4 | 17.7 s | 10.5 GB |
 | 100 | rerank batch 4, 1 thread, 8 searches at once | 9.4 | 7.2 s | 2.3 GB |
 
-These are four-second runs on a busy 16-core M4 Max. The scripts were lost, so Phase 4 rebuilds them as a repeatable benchmark. Rerank batches of 4 gave the same order as 32 in 86 of 90 searches, with a largest score difference of 8.2e-07.
+**These numbers are provisional.** They come from four-second runs on a busy 16-core M4 Max, the three settings changed together, and the scripts were lost. Phase 1 measures the reranker settings one at a time before changing them, and Phase 4 measures the finished server. The "current" rows are history: once Phase 1 lands, the HTTP benchmark cannot reproduce them.
+
+Rerank batches of 4 gave the same order as 32 in 86 of 90 searches, with a largest score difference of 8.2e-07.
 
 ## Requirements
 
-- `serve --transport http [--host HOST] [--port PORT] [--allowed-host HOST]...`; `serve` with no options is stdio, unchanged.
-- One endpoint, `/mcp`, stateless, JSON responses, for both protocol eras.
+- `serve --transport http [--host HOST] [--port PORT] [--allowed-host HOST[:PORT]]...`; `serve` with no options is stdio.
+- One endpoint, `/mcp`, stateless, JSON responses to POST, for both protocol eras.
 - Binds to `127.0.0.1:8000` by default. Host and Origin checks are always on.
-- Binding to a non-loopback address requires at least one `--allowed-host`; otherwise `serve` exits 1 and says why. It also logs a warning that the endpoint has no authentication.
-- At most 8 searches run at once over HTTP. A search that waits longer than 5 seconds for a slot gets a tool error asking the agent to retry. Both values are configurable.
-- No tool call blocks the event loop on index, lock, or metadata work.
-- SIGTERM and Ctrl-C stop new work, let running calls finish within a time limit, close the index, and exit 0.
-- Query text is never written to the HTTP access log.
+- `localhost` and any address in `127.0.0.0/8` or `::1` count as loopback. Everything else, including `0.0.0.0` and `::`, requires at least one `--allowed-host`; otherwise `serve` exits 1 and says why. A non-loopback bind also logs a warning that the endpoint has no authentication.
+- `--allowed-host` values follow the rules under Host and Origin rules below. An invalid value exits 1.
+- HTTP options given without `--transport http` exit 1.
+- "Search" below means one call to `search_docs`, `search_examples`, `search_api`, or `get_code_snippet`, however many concepts it contains. At most 8 searches run at once over HTTP, and at most 8 reranks run at once across all of them.
+- A search that waits longer than 5 seconds for a slot gets a tool error asking the agent to retry.
+- The search limit, search wait, and shutdown wait are configurable. The defaults are 8, 5 seconds, and 8 seconds.
+- No tool call blocks the event loop on index, lock, or metadata work, including while the index reopens.
+- Calls that do not search stay responsive while every search slot is taken.
+- SIGTERM and Ctrl-C stop new work, turn away searches still waiting for a slot, let running calls finish within the shutdown wait, close the index, and exit 0. If a call outlasts the wait, or a second signal arrives, the process logs it and exits 0 without closing the index under that call.
+- Query text is never logged at the default log level, and uvicorn's access log is off.
+- stdio may change in memory use, latency, and the order of near-tied results, because of Phase 1. Its single-search p50 may rise by at most 10%.
 - Out of scope: Docker, health endpoints, version addresses, read-only index opening, authentication, rate limiting, and registering HTTP servers through `install`.
 
 ## Review Focus
 
 - MCP 2026-07-28 and 2025-11-25 Streamable HTTP: status codes, headers, and Host/Origin rules. The SDK owns these; check that we don't override them.
-- A search cancelled by the client keeps running in its worker thread. Its slot and its index use must be held until that thread finishes, not until the request ends.
-- uvicorn restores the previous signal handlers and re-raises the captured signal after shutdown (`Server.capture_signals`). With the default SIGTERM handler, the process dies before `serve`'s `finally` closes the index.
+- In JSON mode the SDK does not cancel a search when its client disconnects. When a request is cancelled another way, for example by uvicorn's shutdown timeout, the worker thread keeps running. The slot and the index use must be held until that thread finishes.
+- uvicorn restores the previous signal handlers and re-raises the captured signal after shutdown (`Server.capture_signals`). With the default SIGTERM handler, the process dies before `serve` closes the index.
+- `uvicorn.Server.run` and `asyncio.run` both wait for worker threads before returning: up to 300 seconds on Python 3.12, by its documentation. The shutdown deadline must therefore be enforced inside the event loop.
 - `_OnnxSession` is shared by the embedding model and the reranker. `refresh` depends on embedding batches of 32 and up to 4 threads, so the new settings must apply to the reranker only.
 - `check_deprecation` takes the exclusive cross-process index lock on every call (`server/main.py`), so overlapping calls run one at a time.
-- `asyncio.to_thread` uses a pool of `min(32, cpu_count + 4)` threads. On a small machine, searches could occupy it and delay short calls.
+- `asyncio.to_thread` uses a pool of `min(32, cpu_count + 4)` threads, which is 6 on a 2-core machine. Searches must not be able to starve short calls.
 - AGENTS.md records several accepted risks on the basis that the hub never serves HTTP. Each needs re-checking.
 
 ## Implementation Checklist
 
 ### Phase 1: Bound the reranker's memory and CPU
 
-**Impl files:** `src/pipecat_context_hub/services/onnx_backend.py`
-**Test files:** `tests/unit/test_onnx_backend.py, tests/integration/test_onnx_parity.py`
+**Impl files:** `src/pipecat_context_hub/services/onnx_backend.py, justfile`
+**Test files:** `tests/unit/test_onnx_backend.py, tests/integration/test_onnx_parity.py, tests/benchmarks/test_rerank_settings.py`
 **Test command:** `uv run pytest tests/unit/test_onnx_backend.py tests/integration/test_onnx_parity.py -v`
+**Validation cmd:** `just benchmark-rerank`
 **Goal:** Reranking uses less memory for every transport without changing results beyond floating-point noise; embedding and `refresh` are untouched.
 
-- Give the cross-encoder its own batch size of 4. Keep `_BATCH_SIZE = 32` for embeddings.
-- Let `_OnnxSession` take a thread count. The cross-encoder passes 1; the embedding model keeps `min(4, cpu_count)`.
-- Test that each model gets its own settings, and that batch sizes 4 and 32 give scores within 1e-5 on real weights. Follow the existing skip rule in `test_onnx_parity.py` when weights are not cached.
+- Make batch size and thread count constructor arguments of `_OnnxSession` and the cross-encoder, with today's values as defaults, so that old and new settings can be compared in one run.
+- Add the opt-in `benchmark-rerank`: 20 real candidates per query, batch 32 and 4, 1 and 4 threads, each combination at 1 and 8 concurrent reranks. Report p50, throughput, and peak RSS, using a separate process for each combination so that the memory figures are independent.
+- Run it before changing the defaults, and record the table under Findings. Then set the cross-encoder to batch 4 and 1 thread. If the p50 at 1 rerank would raise a single search by more than 10%, stop and choose the settings again from the table.
+- Keep `_BATCH_SIZE = 32` and `min(4, cpu_count)` threads for embeddings.
+- Test that each model gets its own settings.
+- Test that batch sizes 4 and 32 agree on real weights, with at least 33 pairs ranging from a few tokens to the truncation limit. The existing fixture has only 4 documents, so it cannot show a difference. Scores must agree within 1e-5, and order must match wherever scores differ by more than that. Skip when weights are not cached, as `tests/integration/test_concurrent_model_load.py` does.
 - Correct the comment above the session options so that it describes both models.
 
 ### Phase 2: Make concurrent calls safe
 
-**Impl files:** `src/pipecat_context_hub/server/main.py, src/pipecat_context_hub/server/search_limit.py, src/pipecat_context_hub/server/tools/get_hub_status.py, src/pipecat_context_hub/services/index/reopening.py`
-**Test files:** `tests/unit/test_server.py, tests/unit/test_search_limit.py, tests/unit/test_hub_status.py, tests/unit/test_reopening_drain.py`
-**Test command:** `uv run pytest tests/unit/test_server.py tests/unit/test_search_limit.py tests/unit/test_hub_status.py tests/unit/test_reopening_drain.py -v`
+**Impl files:** `src/pipecat_context_hub/server/main.py, src/pipecat_context_hub/server/search_limit.py, src/pipecat_context_hub/server/tools/get_hub_status.py, src/pipecat_context_hub/services/index/reopening.py, src/pipecat_context_hub/services/index/store.py, src/pipecat_context_hub/services/retrieval/cross_encoder.py`
+**Test files:** `tests/unit/test_server.py, tests/unit/test_search_limit.py, tests/unit/test_hub_status.py, tests/unit/test_reopening_drain.py, tests/unit/test_index_lock.py`
+**Test command:** `uv run pytest tests/unit/test_server.py tests/unit/test_search_limit.py tests/unit/test_hub_status.py tests/unit/test_reopening_drain.py tests/unit/test_index_lock.py -v`
+**Validation cmd:** `uv run pytest tests/integration/test_mcp_v2_compat.py tests/integration/test_serve_lifetime.py -v`
 **Goal:** The event loop never waits on index work, and a slot or index handle is released only when the work using it has ended.
 
-- Run `unavailable_reason()` in a worker thread. It can reopen the index, which takes over a second.
-- Run the index reads in `handle_get_hub_status` in a worker thread.
+- Add synchronous vector and keyword search methods to `IndexStore`. In `ReopeningIndexStore.vector_search` and `keyword_search`, run acquire, search, and release inside one worker-thread function. Today acquire can reopen the index on the event loop, and release runs when the caller is cancelled rather than when the read ends. This covers every caller, including `get_doc` and `get_example`, on both transports.
+- Give the server a small executor of its own for short work: `unavailable_reason()`, the index reads in `handle_get_hub_status`, and the metadata reads in `check_deprecation`. Searches never use it.
+- Put an `asyncio.Lock` around the locked section of `check_deprecation`, so that waiting calls do not each hold a thread.
 - Add `SearchLimit(max_running, max_wait_secs)`. It runs a search as its own task, shielded from request cancellation, and frees the slot when the task ends. When the wait runs out, it raises an error that `call_tool` turns into a tool error with retry advice.
-- Add an optional `search_limit` argument to `create_server`. Apply it to `search_docs`, `search_examples`, `search_api`, and `get_code_snippet`. stdio passes none.
-- Add `ReopeningIndexStore.close(wait_secs=0.0)`. It refuses new calls at once, then waits for current users to finish. The default keeps today's behaviour. It returns whether the store drained, and does not close a store that is still in use after a non-zero wait.
-- Test: a slow gate does not delay `tools/list`; the limit is never exceeded; cancelling a request keeps its slot until its thread ends; a timed-out waiter leaks nothing; close waits for a running read; 16 overlapping `check_deprecation` calls all succeed.
+- Add `SearchLimit.stop()`, which refuses new searches and turns away waiting ones without blocking, and `SearchLimit.drain(wait_secs)`, which calls `stop()` and returns whether the running ones finished in time. It tracks whole searches, because a search between two index reads holds no index handle.
+- Add an optional `search_limit` argument to `create_server`, applied to the four search tools. stdio passes none.
+- Add an optional cap on concurrent reranks to `CrossEncoderReranker`. Wait for it with an `asyncio` semaphore before taking a thread. stdio passes none.
+- Change `ReopeningIndexStore.close` to `close(wait_secs=None)`. `None` keeps today's immediate close. A number, including 0, refuses new calls at once, waits up to that long for current users, and returns `False` without closing if any remain.
+- Test the event loop: a slow gate and a slow reopen started by another call each leave `tools/list` prompt.
+- Test the limits: neither is exceeded with five-concept searches; cancelling a request keeps its slot until its thread ends; a timed-out waiter leaks nothing; `drain` returns `False` while a search runs and turns waiters away.
+- Test index use: cancel a blocked `keyword_search`, and separately a blocked `get_doc`, and check that `close(0)` returns `False` until the thread ends.
+- Test starvation: with 8 blocked searches and a default pool of 6 threads, `get_hub_status`, `check_deprecation`, and the retry answer still return promptly. 16 overlapping `check_deprecation` calls all succeed.
 
 ### Phase 3: Add the HTTP transport
 
-**Impl files:** `src/pipecat_context_hub/server/http_transport.py, src/pipecat_context_hub/cli.py, src/pipecat_context_hub/shared/config.py, src/pipecat_context_hub/shared/env_loading.py, pyproject.toml, uv.lock, config.toml.example, docs/configuration.md`
-**Test files:** `tests/integration/test_http_transport.py, tests/unit/test_http_transport.py, tests/unit/test_config.py, tests/unit/test_cli.py`
-**Test command:** `uv run pytest tests/integration/test_http_transport.py tests/unit/test_http_transport.py tests/unit/test_config.py tests/unit/test_cli.py -v`
+**Impl files:** `src/pipecat_context_hub/server/http_transport.py, src/pipecat_context_hub/cli.py, src/pipecat_context_hub/shared/config.py, src/pipecat_context_hub/shared/env_loading.py, pyproject.toml, uv.lock, config.toml.example, docs/configuration.md, .github/workflows/ci.yml`
+**Test files:** `tests/integration/test_http_transport.py, tests/unit/test_http_transport.py, tests/unit/test_config.py, tests/unit/test_cli.py, tests/unit/test_audit_sync.py`
+**Test command:** `uv run pytest tests/integration/test_http_transport.py tests/unit/test_http_transport.py tests/unit/test_config.py tests/unit/test_cli.py tests/unit/test_audit_sync.py -v`
 **Validation cmd:** `uv run pytest tests/integration/test_mcp_v2_compat.py tests/integration/test_serve_lifetime.py -v`
-**Goal:** Any server process can answer any request, and stdio behaves exactly as before.
+**Goal:** Any server process can answer any request, and stdio keeps its commands, protocol, output, and lifetime.
+
+Settings and options:
 
 - Widen `ServerConfig.transport` to `Literal["stdio", "http"]`. Add host, port, allowed hosts, search limit, search wait, and shutdown wait.
 - Add the four `serve` options, and give `start` the same ones.
-- Add `PIPECAT_HUB_MAX_CONCURRENT_SEARCHES` and `PIPECAT_HUB_SEARCH_WAIT_SECS` to the config model, `_KNOWN_KEYS`, `config.toml.example`, and `docs/configuration.md` together. Transport, host, and port are command options only, so a global config file cannot switch an agent's stdio server to HTTP.
-- Build the app with `streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True, transport_security=...)`. Pass explicit `TransportSecuritySettings` for every bind address.
+- Add `PIPECAT_HUB_MAX_CONCURRENT_SEARCHES`, `PIPECAT_HUB_SEARCH_WAIT_SECS`, and `PIPECAT_HUB_SHUTDOWN_WAIT_SECS` to the config model, `_KNOWN_KEYS`, `config.toml.example`, and `docs/configuration.md` together. Transport, host, and port are command options only, so a global config file cannot switch an agent's stdio server to HTTP.
+- Handle invalid values as `effective_idle_timeout_secs` does: warn and use the default. The search limit must be at least 1. The waits must be finite and at least 0, where 0 means do not wait.
+
+App:
+
+- Build the app with `streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True, transport_security=...)`. Pass explicit `TransportSecuritySettings` for every bind address, built by the Host and Origin rules.
 - Run uvicorn with its access log off and `log_config=None`, so that logs keep the hub's terminal-safe formatting.
 - Skip the parent-death and idle watchdogs, and pass no `IdleTracker`. Both belong to a server owned by one client.
-- Install a no-op SIGTERM and SIGINT handler before uvicorn starts, so that its re-raised signal does not end the process. Then drain and close the index. If the drain times out, log it and exit through the existing bounded `atexit` path without closing the native handles under a running call.
-- Declare `uvicorn` and `starlette` as direct dependencies with published floors, raise the `mcp` floor to 2.2, and remove the `starlette` constraint that this replaces.
-- Test over real sockets with real processes: both protocol eras; no session header; initialise on one process and call on another; a call with no handshake; bad Host and Origin rejected; oversized body rejected; GET refused; port in use exits 1 with a clear message; SIGTERM during a search exits 0 after it finishes; a running `refresh` gives the retry message; a non-loopback bind without `--allowed-host` refused.
+- Set the event loop's default executor to at least twice the search limit in threads, so that a small machine can serve the configured limit. Pass the search limit as the rerank cap too.
+
+Shutdown, following the Shutdown order below:
+
+- Await `uvicorn.Server.serve()` from the hub's own coroutine instead of calling `Server.run()`. Set `timeout_graceful_shutdown` from the shutdown wait.
+- uvicorn replaces signal handlers while it serves, so override `Server.handle_exit` in a small subclass: start the deadline, tell the search limit to refuse and turn away searches, then call the original.
+- Before loading models, install SIGTERM and SIGINT handlers that record the signal and set `should_exit` on the server once it exists. They also absorb the signal that uvicorn re-raises.
+- After `serve()` returns, drain the search limit and close the index within what is left of the deadline.
+- If either fails, or a new signal arrives, log it, call `_run_atexit_bounded`, and `os._exit(0)` before `asyncio.run` can join the worker threads.
+
+Dependencies:
+
+- Declare `uvicorn` and `starlette` as direct dependencies with published floors, raise the `mcp` floor to 2.2, and remove the `starlette` constraint and its comment.
+- In the same commit, update `tests/unit/test_audit_sync.py`. Two of its tests pin the `mcp>=2.0` range and the `starlette` constraint. Move those floors, and the new `uvicorn` one, into the test of published metadata.
+- Add `tests/unit/test_http_transport.py` to the `windows-smoke` list in `ci.yml`.
+
+Tests over real sockets with real processes (POSIX only):
+
+- Both protocol eras complete a search; no session header is sent; a client that initialised on one process can call another; a call with no handshake works.
+- Exact status codes, in both eras where the SDK has separate code: 421 for an unlisted Host, 403 for an unlisted Origin, 413 for an oversized body, 202 for a notification. GET returns 405 for 2026-07-28 and an open event stream for 2025-11-25.
+- Accepted requests too: a listed host with and without a port, and a proxied request that keeps the public Host.
+- Clients that disconnect while their search waits and while it runs: every slot comes back.
+- A search containing a marker string: the marker appears nowhere in the captured output.
+- Port in use exits 1 with a clear message; a running `refresh` gives the retry message.
+- Shutdown: SIGTERM and SIGINT during a search exit 0 after it finishes; a queued search gets the retry answer; a search that outlasts the wait still lets the process exit 0 on time; a second Ctrl-C exits at once; SIGTERM before the port listens exits 0. A small launcher script in `tests/integration/` wraps the retriever so that a test can hold a search open and release it.
+
+Unit tests, with a stub server and no index, so that they also run on Windows:
+
+- Host and Origin rules, bind rules, the no-authentication warning, invalid settings, HTTP options without `--transport http`, and `start` accepting the same options as `serve`.
 
 ### Phase 4: Measure it and update the docs
 
-**Impl files:** `justfile, AGENTS.md, CHANGELOG.md, docs/cli.md, docs/troubleshooting.md, docs/smoke-test.md, docs/CONTRIBUTING.md, docs/security/threat-model.md`
-**Test files:** `tests/benchmarks/test_http_load.py`
+**Impl files:** `justfile, AGENTS.md, CHANGELOG.md, docs/cli.md, docs/troubleshooting.md, docs/smoke-test.md, docs/CONTRIBUTING.md, docs/security/threat-model.md, src/pipecat_context_hub/shared/config.py, config.toml.example, docs/configuration.md`
+**Test files:** `tests/benchmarks/test_http_load.py, tests/unit/test_config.py`
 **Test command:** `uv run pytest tests/ -q`
 **Validation cmd:** `just benchmark-http-load`
-**Goal:** The numbers in Context can be reproduced by anyone with a built index.
+**Goal:** Anyone with a built index can measure the finished server, and the defaults follow from those measurements.
 
-- Add an opt-in benchmark that starts `serve --transport http` and runs 1, 4, 16, and 100 clients for at least 20 seconds each. Report searches per second, p50, p95, retry answers, peak RSS, and `tools/list` p95.
-- Run it with a search wait long enough to queue everything, then with the 5-second default. Record both under Findings, and change the default if most agents would be turned away at 16 clients.
-- Add the HTTP boundary to the threat model: no authentication, DNS rebinding, request size, slow clients, and what the index reveals.
-- Re-check each AGENTS.md accepted risk that relies on stdio only, and update its wording. `starlette` and `python-multipart` are now reachable.
+- Before starting, merge `main` into this branch once PR #173 (the `orjson` audit ignores) has landed. It edits four of the same files, and this branch's PR fails CI without it.
+- Add an opt-in benchmark that starts `serve --transport http` and runs 1, 4, 16, and 100 clients for at least 20 seconds each, in two mixes: single-concept searches, and one five-concept search in every four.
+- Report searches per second, p50, p95, peak RSS, and p95 for `tools/list` and `get_hub_status`. Count results, retry answers, and every other outcome, and fail if the last count is not zero.
+- Run it with a search wait long enough to queue everything, then with the default. Record both under Findings. Change the search limit or wait if most agents would be turned away at 16 clients or if memory passes 3 GB. If a default changes, update `config.py`, `config.toml.example`, `docs/configuration.md`, and `test_config.py` together.
+- Add the HTTP boundary to the threat model: no authentication, DNS rebinding, request size, slow clients, event streams left open by older clients, searches that continue after a disconnect, and what the index reveals.
+- Re-check each AGENTS.md accepted risk that relies on stdio only, and update its wording. `starlette` is now reachable. `python-multipart` is installed but never called, because the SDK parses forms only in its authentication routes; revisit that if authentication is added.
 - Leave tool output unchanged, and note in the threat model that `get_hub_status` returns the index path.
 - Add HTTP items to `docs/smoke-test.md`, and run the live checks when the PR opens.
 
@@ -119,41 +175,78 @@ These are four-second runs on a busy 16-core M4 Max. The scripts were lost, so P
 ### Files to Modify
 
 - `src/pipecat_context_hub/services/onnx_backend.py` - `_BATCH_SIZE` (line 77), session options (306), cross-encoder loop (388)
-- `src/pipecat_context_hub/server/main.py` - `create_server`, the gate at the start of `call_tool`
+- `src/pipecat_context_hub/services/index/store.py` - synchronous search methods
+- `src/pipecat_context_hub/services/index/reopening.py` - `vector_search`, `keyword_search`, `close`
+- `src/pipecat_context_hub/services/retrieval/cross_encoder.py` - rerank cap
+- `src/pipecat_context_hub/server/main.py` - `create_server`, the gate at the start of `call_tool`, `check_deprecation`
 - `src/pipecat_context_hub/server/tools/get_hub_status.py` - synchronous index reads
-- `src/pipecat_context_hub/services/index/reopening.py` - `close`
 - `src/pipecat_context_hub/cli.py` - `serve`, `start`
 - `src/pipecat_context_hub/shared/config.py`, `shared/env_loading.py` - settings and allowed keys
 - `pyproject.toml`, `uv.lock` - direct dependencies and floors
+- `tests/unit/test_audit_sync.py` - dependency floors
+- `.github/workflows/ci.yml` - Windows test list
+- `justfile` - two benchmark recipes
 
 ### New Files to Create
 
-- `src/pipecat_context_hub/server/http_transport.py` - app construction, bind checks, uvicorn lifecycle
+- `src/pipecat_context_hub/server/http_transport.py` - app construction, bind and host rules, uvicorn lifecycle, shutdown
 - `src/pipecat_context_hub/server/search_limit.py` - the search limit
 - `tests/unit/test_search_limit.py`, `tests/unit/test_reopening_drain.py`, `tests/unit/test_http_transport.py`
-- `tests/integration/test_http_transport.py`
-- `tests/benchmarks/test_http_load.py`
+- `tests/integration/test_http_transport.py`, and the launcher script it uses
+- `tests/benchmarks/test_rerank_settings.py`, `tests/benchmarks/test_http_load.py`
+
+### Host and Origin rules
+
+The SDK compares each header with a list, either exactly or, for an entry ending in `:*`, by host with any port.
+
+| Setting | Hosts allowed | Origins allowed |
+|---|---|---|
+| Loopback bind | `127.0.0.1`, `localhost`, `[::1]`, and the bind address, with or without a port | the same hosts over `http`, with or without a port |
+| `--allowed-host hub.example.com` | `hub.example.com`, with or without a port | the same host over `http` and `https`, with or without a port |
+| `--allowed-host hub.example.com:8443` | `hub.example.com:8443` only | the same host and port over `http` and `https` |
+
+- `--allowed-host` adds to the loopback entries on a loopback bind. On any other bind, only the listed hosts are allowed.
+- Values are lower-cased. IPv6 addresses need brackets. A scheme, path, `*`, or empty value is invalid.
+- Requests without an Origin header are accepted, as the SDK does; coding agents do not send one.
+
+### Shutdown order
+
+One deadline, set when the signal arrives, covers every step. The default of 8 seconds fits inside the 10 seconds that common supervisors allow before SIGKILL.
+
+1. uvicorn stops accepting connections. The search limit refuses new searches and turns waiting ones away.
+2. uvicorn waits for open requests, up to `timeout_graceful_shutdown`, then cancels them. Shielded searches keep running.
+3. `SearchLimit.drain(remaining)` waits for whole searches.
+4. `close(remaining)` waits for other index reads, then closes the index.
+5. All done: return normally and exit 0. Otherwise: log, run the bounded `atexit` step, and `os._exit(0)`.
+
+Step 1 runs from `handle_exit`, when the signal arrives. If it ran after `serve()` returned, waiting searches would use up the deadline.
 
 ### Architecture Decisions
 
 - **Use the SDK's HTTP app.** It already handles both protocol eras, sessionless requests, and Host/Origin checks. Writing our own route would mean tracking the spec ourselves.
+- **Accept the SDK's answer to GET.** It refuses GET for 2026-07-28 and opens an idle event stream for 2025-11-25. The older spec allows either, and changing it would override the SDK. In a probe, an open stream did not delay shutdown.
 - **Limit searches in the tool dispatcher, not with uvicorn's `limit_concurrency`.** That setting would also refuse `tools/list` and returns a bare 503, which gives an agent nothing to act on.
-- **Leave stdio unlimited.** One client owns the process, and a new retry answer would change existing behaviour. It still gains the lower memory use from Phase 1.
-- **Keep SQLite, Chroma, and the reranker model.** Index lookups take about 26 ms of a 320 ms search.
-- **Keep one process.** Four processes on the test laptop gave no more throughput than one, because they shared the same cores.
+- **One slot per tool call, plus a cap on reranks.** A five-concept call runs five searches, and reranking is the part that uses the memory and CPU. A slot per concept could admit half a call, and shutdown needs to track whole calls.
+- **Accept that an abandoned search still runs.** The SDK does not report disconnects in JSON mode. The cost is bounded: the search keeps its slot until it finishes, and one still waiting gives up after the search wait.
+- **Leave stdio unlimited.** One client owns the process, and a new retry answer would change existing behaviour.
+- **Apply the reranker settings to every transport.** They cut stdio's memory too, and one code path is easier to test. Phase 1 checks the latency first.
+- **Keep SQLite, Chroma, and the reranker model.** In the spike, index lookups took about 26 ms of a 320 ms search.
+- **Keep one process.** In the spike, four processes gave no more throughput than one, because they shared the same cores.
 
 ### Dependencies
 
 - `mcp>=2.2,<3.0` (locked 2.2.0)
 - `uvicorn` (locked 0.41.0) and `starlette` (locked 1.3.1), now direct. Set the floors no lower than the first releases without known advisories, and check them with `pip-audit`.
-- The CI dependency audit has failed on `main` since 2026-12-12 because of three `orjson` advisories (#134). This branch's PR cannot go green until that is resolved separately.
+- PR #173 must merge before this branch's PR opens. Until then the dependency audit fails on `main` because of three `orjson` advisories (#134).
 
 ### Integration Seams
 
 | Seam | Writer (task) | Caller (task) | Contract |
 |------|---------------|---------------|----------|
-| Search limit | Phase 2, `SearchLimit` | Phase 3, `serve` | `None` means unlimited; a slot is held until the worker thread ends |
-| Index drain | Phase 2, `close(wait_secs)` | Phase 3, shutdown | New calls refused at once; returns `False` without closing if a call is still running |
+| Search limit | Phase 2, `SearchLimit` | Phase 3, `serve` | `None` means unlimited; a slot is held until the search's last worker thread ends |
+| Search drain | Phase 2, `SearchLimit.stop()` and `drain(wait_secs)` | Phase 3, shutdown | `stop()` refuses new and waiting searches at once and is safe to call from a signal handler; `drain` returns `False` if a whole search is still running |
+| Index close | Phase 2, `close(wait_secs)` | Phase 3, shutdown | `None` closes at once. A number, including 0, never closes under a running read; it returns `False` instead |
+| Rerank cap | Phase 2, `CrossEncoderReranker` | Phase 3, `serve` | `None` means unlimited; waiting uses no thread |
 | Tool server | existing `create_server` | Phase 3, HTTP app | No per-connection state in handlers |
 | Settings | Phase 3, `ServerConfig` | Phase 4, benchmark | Limits can be set through the environment |
 
@@ -165,10 +258,14 @@ graph LR
     C -->|stdio| S[Existing stdio transport]
     U -->|"Host, Origin, size checks"| T[create_server dispatcher]
     S --> T
+    T -->|gate, status, metadata| X[Short-work threads]
+    X --> I[ReopeningIndexStore]
     T -->|search tools, HTTP only| L[SearchLimit]
     L --> R[HybridRetriever]
-    T -->|other tools| I[ReopeningIndexStore]
-    R --> M[Embedding model and reranker]
+    T -->|search tools, stdio| R
+    T -->|"get_doc, get_example"| R
+    R --> M[Embedding model]
+    R -->|"capped over HTTP"| K[Reranker]
     R --> I
     F[refresh process] -->|refresh lock and generation| I
 ```
@@ -178,19 +275,20 @@ sequenceDiagram
     participant C as Client
     participant H as HTTP app
     participant D as Dispatcher
+    participant X as Short-work threads
     participant L as SearchLimit
-    participant W as Worker threads
+    participant W as Search threads
     C->>H: POST tools/call
     H->>D: call_tool
-    D->>W: check the index is available
-    W-->>D: ready
+    D->>X: check the index is available
+    X-->>D: ready
     D->>L: wait for a slot
-    alt slot free within 5 s
-        L->>W: embed, look up, rerank
+    alt slot free within the search wait
+        L->>W: embed, look up, rerank (capped)
         W-->>L: result, slot released
         L-->>D: result
         D-->>C: 200 JSON result
-    else still full
+    else still full, or shutting down
         L-->>D: busy
         D-->>C: 200 JSON tool error with retry advice
     end
@@ -200,18 +298,18 @@ sequenceDiagram
 |------|---------|----------------|-------------------|---------------|
 | 1 | `serve --transport http` | Settings, models, open index | Kept for the life of the process | Port is listening |
 | 2 | POST arrives | One request and its headers | Dropped with the response; no session | Response sent |
-| 3 | Search admitted | One slot, one index user | Released when the worker thread ends | Worker thread ends |
+| 3 | Search admitted | One slot; an index user for each read | Slot released when the search's last thread ends; index user when each read ends | Search ends |
 | 4 | `refresh` starts | Refresh lock held | Calls get retry advice; index reopens afterwards | Next call after `refresh` |
-| 5 | SIGTERM or Ctrl-C | Shutdown flag | Index closed after running calls finish | Process exits |
+| 5 | SIGTERM or Ctrl-C | Deadline | Index closed if running calls finish in time; left alone if not | Process exits |
 
 ## Testing Notes
 
 ### Test Approach
 
-- Unit tests for the limit, drain, settings, and bind rules, using events rather than sleeps to control timing.
+- Unit tests for the limits, drain, settings, and host rules, using events rather than sleeps to control timing.
 - Integration tests with real processes and sockets, using the seeded index from `test_mcp_v2_compat.py`.
-- The existing stdio contract and lifetime tests run unchanged as the regression check.
-- Windows: Ctrl-C and SIGTERM differ, so mark signal tests POSIX only and check that startup and requests work in Windows CI.
+- The existing stdio contract and lifetime tests run unchanged as the regression check, in both Phase 2 and Phase 3.
+- Windows cannot open the persisted index, so it runs only the unit tests that need no index.
 
 ### Test Results
 
@@ -223,16 +321,18 @@ sequenceDiagram
 
 ## Acceptance Criteria
 
-- `serve` with no options passes every existing stdio test unmodified.
+- `serve` with no options passes every existing stdio test unmodified, and the Phase 1 benchmark keeps stdio within its latency bound.
 - A 2026-07-28 client and a 2025-11-25 client both complete a search over HTTP, and a client that initialised on one process gets answers from another.
-- With 100 clients, no more than 8 searches run at once, peak RSS stays under 3 GB on the test laptop, and every request gets a result or retry advice.
-- `tools/list` p95 stays under 100 ms while searches are saturated.
-- SIGTERM during a search returns that search's result, closes the index, and exits 0.
-- Requests with an unlisted Host or Origin are rejected.
+- No more than 8 searches and 8 reranks run at once (unit tests in Phase 2).
+- With 100 clients in either mix, peak RSS stays under 3 GB on the test laptop, and every request gets a result or retry advice (HTTP benchmark).
+- p95 for `tools/list` and `get_hub_status` stays under 100 ms while searches are saturated (HTTP benchmark).
+- SIGTERM during a search returns that search's result, closes the index, and exits 0. A search that never finishes cannot hold the process past the shutdown wait plus the bounded `atexit` step.
+- Unlisted Hosts get 421, unlisted Origins get 403, and every form of `--allowed-host` accepts the requests its table row describes.
 - `ruff`, `mypy`, and the full test suite pass, and the live smoke checks have been run.
 - Documentation and accepted risks match the new transport.
 
-<!-- reviewed: YYYY-MM-DD @ <hash> -->
+<!-- reviewed: 2026-12-27 @ 55c88a2867861c5ccef101a61bdba2dfc6dd29dd -->
+
 <!-- /review-plan writes the marker line above. Everything below is the workspace: edits here do NOT invalidate the marker. -->
 
 ## Progress
@@ -244,7 +344,7 @@ sequenceDiagram
 
 ## Findings
 
-- (append findings here as work proceeds)
+- 2026-12-26: `/review-plan` ran five lenses and a contradiction pass (1 Critical, 23 Important, 9 Minor). All were accepted and are reflected above; none were waived.
 
 ## Promoted Decisions
 
