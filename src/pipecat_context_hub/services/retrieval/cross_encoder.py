@@ -13,6 +13,7 @@ import contextvars
 import logging
 import math
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -59,7 +60,14 @@ class CrossEncoderReranker:
         self._model: _CrossEncoderModel | None = None  # Lazy-loaded CrossEncoder instance
         self._available = enabled  # False if model fails to load
         self._lock = threading.Lock()
-        self._permits = None if max_concurrent is None else asyncio.Semaphore(max_concurrent)
+        self._permits: asyncio.Semaphore | None = None
+        self._threads: ThreadPoolExecutor | None = None
+        if max_concurrent is not None:
+            self._permits = asyncio.Semaphore(max_concurrent)
+            # ONNX Runtime keeps working memory for every thread that has run
+            # the model: 8 reranks at once took 4.1 GB spread over the event
+            # loop's 88 threads and 1.9 GB on 8 threads of their own.
+            self._threads = ThreadPoolExecutor(max_concurrent, thread_name_prefix="rerank")
 
     @property
     def enabled(self) -> bool:
@@ -130,7 +138,7 @@ class CrossEncoderReranker:
         await permits.acquire()
         try:
             scoring = asyncio.get_running_loop().run_in_executor(
-                None, contextvars.copy_context().run, self._score, candidates, query
+                self._threads, contextvars.copy_context().run, self._score, candidates, query
             )
         except BaseException:
             permits.release()

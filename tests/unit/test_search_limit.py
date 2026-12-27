@@ -380,6 +380,25 @@ class TestRerankCap:
             scores.gate.release.set()
         await asyncio.wait_for(asyncio.gather(*tasks), WAIT)
 
+    async def test_capped_reranks_stay_on_as_many_threads(self) -> None:
+        """ONNX Runtime keeps memory for every thread that has run the model."""
+        reranker = CrossEncoderReranker(enabled=True, max_concurrent=2)
+        used: set[int] = set()
+
+        def score(candidates: list[IndexResult], query: str) -> list[IndexResult]:
+            used.add(threading.get_ident())
+            time.sleep(0.005)
+            return candidates
+
+        reranker._score = score  # type: ignore[method-assign]
+        # Other work has already started more threads in the default pool.
+        barrier = threading.Barrier(4)
+        await asyncio.gather(*(asyncio.to_thread(barrier.wait, WAIT) for _ in range(4)))
+
+        await asyncio.gather(*(reranker.rerank([_make_result("a")], "q") for _ in range(24)))
+
+        assert len(used) == 2
+
     async def test_cancelled_caller_keeps_the_permit_until_the_thread_ends(self) -> None:
         reranker, scores = _reranker(1)
         candidates = [_make_result("a")]
