@@ -6616,6 +6616,13 @@ class TestPrewarmModels:
         assert any("Embedding model pre-warmed" in m for m in messages)
         assert any("Cross-encoder pre-warmed" in m for m in messages)
 
+    def test_a_stop_request_during_one_load_skips_the_next(self, monkeypatch) -> None:
+        monkeypatch.delenv("PIPECAT_HUB_WARMUP", raising=False)
+        embed, ce = MagicMock(), MagicMock()
+        _prewarm_models(embed, ce, stopping=lambda: embed.embed_query.called)
+        embed.embed_query.assert_called_once_with("warmup")
+        ce.ensure_model.assert_not_called()
+
     def test_no_cross_encoder_skips_ce_silently(self, monkeypatch, caplog) -> None:
         monkeypatch.delenv("PIPECAT_HUB_WARMUP", raising=False)
         embed = MagicMock()
@@ -7280,3 +7287,196 @@ class TestEnvProvenanceCarrier:
         assert result.exit_code == 0, result.output
         assert calls == ["cwd", "global"]
         assert isinstance(seen["obj"]["env_provenance"], dict)
+
+
+@pytest.fixture
+def stubbed_serve(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, MagicMock]]:
+    """`serve` with no models, index, sockets or transport: what it wires up."""
+    import inspect
+    import signal
+
+    from pipecat_context_hub.server import http_transport
+
+    stubs = {
+        "create_server": MagicMock(),
+        "serve_stdio": MagicMock(),
+        "embedding": MagicMock(),
+        "reranker": MagicMock(),
+        "index": MagicMock(),
+        "retriever": MagicMock(),
+    }
+    stubs["index"].return_value.get_index_stats.return_value = {"total": 1}
+    for target, name in (
+        ("server.main.create_server", "create_server"),
+        ("server.transport.serve_stdio", "serve_stdio"),
+        ("services.embedding.EmbeddingService", "embedding"),
+        ("services.retrieval.cross_encoder.CrossEncoderReranker", "reranker"),
+        ("services.index.reopening.ReopeningIndexStore", "index"),
+        ("services.retrieval.hybrid.HybridRetriever", "retriever"),
+    ):
+        monkeypatch.setattr(f"pipecat_context_hub.{target}", stubs[name])
+    monkeypatch.setattr(
+        "pipecat_context_hub.shared.reranker.probe_reranker",
+        lambda config: ("stub-reranker", None, None),
+    )
+    real_serve_http = http_transport.serve_http
+    stubs["serve_http"] = (
+        AsyncMock() if inspect.iscoroutinefunction(real_serve_http) else MagicMock()
+    )
+    stubs["bind_sockets"] = MagicMock(return_value=[MagicMock()])
+    for name in ("serve_http", "bind_sockets"):
+        monkeypatch.setattr(http_transport, name, stubs[name])
+        # Also wherever `cli` may have imported it by name.
+        monkeypatch.setattr(cli_module, name, stubs[name], raising=False)
+
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    yield stubs
+    for sig, handler in saved.items():
+        signal.signal(sig, handler)
+
+
+class TestServeTransportOptions:
+    @pytest.mark.parametrize("command", ["serve", "start"])
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["--host", "127.0.0.1"],
+            ["--port", "8000"],
+            ["--allowed-host", "hub.example.com"],
+            ["--transport", "stdio", "--port", "9000"],
+        ],
+    )
+    def test_http_options_need_the_http_transport(
+        self,
+        stubbed_serve: dict[str, MagicMock],
+        caplog: pytest.LogCaptureFixture,
+        command: str,
+        args: list[str],
+    ) -> None:
+        result = CliRunner().invoke(main, [command, *args])
+
+        assert result.exit_code == 1, result.output
+        assert "--transport http" in result.stderr + caplog.text
+        stubbed_serve["embedding"].assert_not_called()
+        stubbed_serve["serve_stdio"].assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("args", "mentioned"),
+        [
+            (["--allowed-host", "http://hub.example.com"], "allowed-host"),
+            (["--allowed-host", "*"], "allowed-host"),
+            (["--host", "0.0.0.0"], "--allowed-host"),
+            (["--host", "::"], "--allowed-host"),
+        ],
+    )
+    def test_refused_binds_exit_before_models_load(
+        self,
+        stubbed_serve: dict[str, MagicMock],
+        caplog: pytest.LogCaptureFixture,
+        args: list[str],
+        mentioned: str,
+    ) -> None:
+        result = CliRunner().invoke(main, ["serve", "--transport", "http", *args])
+
+        assert result.exit_code == 1, result.output
+        assert mentioned in result.stderr + caplog.text
+        stubbed_serve["embedding"].assert_not_called()
+        stubbed_serve["bind_sockets"].assert_not_called()
+        stubbed_serve["serve_http"].assert_not_called()
+
+    def test_port_that_cannot_be_bound_exits_before_models_load(
+        self, stubbed_serve: dict[str, MagicMock], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        stubbed_serve["bind_sockets"].side_effect = OSError(98, "Address already in use")
+
+        result = CliRunner().invoke(main, ["serve", "--transport", "http", "--port", "8123"])
+
+        assert result.exit_code == 1, result.output
+        assert "8123" in result.stderr + caplog.text
+        stubbed_serve["embedding"].assert_not_called()
+        stubbed_serve["serve_http"].assert_not_called()
+
+    @pytest.mark.parametrize("port", ["0", "65536", "http"])
+    def test_port_out_of_range_is_a_usage_error(
+        self, stubbed_serve: dict[str, MagicMock], port: str
+    ) -> None:
+        result = CliRunner().invoke(main, ["serve", "--transport", "http", "--port", port])
+
+        assert result.exit_code == 2
+        stubbed_serve["embedding"].assert_not_called()
+
+    def test_http_limits_searches_and_skips_the_watchdogs(
+        self, stubbed_serve: dict[str, MagicMock]
+    ) -> None:
+        result = CliRunner().invoke(main, ["serve", "--transport", "http"])
+
+        assert result.exit_code == 0, result.output
+        server_kwargs = stubbed_serve["create_server"].call_args.kwargs
+        limit = server_kwargs["search_limit"]
+        assert (limit._max_running, limit._max_wait_secs) == (8, 5.0)
+        assert server_kwargs.get("idle_tracker") is None
+        assert stubbed_serve["reranker"].call_args.kwargs["max_concurrent"] == 8
+        stubbed_serve["serve_stdio"].assert_not_called()
+        stubbed_serve["bind_sockets"].assert_called_once_with("127.0.0.1", 8000)
+        served = stubbed_serve["serve_http"].call_args
+        assert served.kwargs["sockets"] == stubbed_serve["bind_sockets"].return_value
+        assert served.kwargs["search_limit"] is limit
+        assert served.kwargs["shutdown_wait_secs"] == 8.0
+        for sock in stubbed_serve["bind_sockets"].return_value:
+            sock.close.assert_called()
+
+    def test_http_limits_come_from_the_environment(
+        self, stubbed_serve: dict[str, MagicMock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PIPECAT_HUB_MAX_CONCURRENT_SEARCHES", "3")
+        monkeypatch.setenv("PIPECAT_HUB_SEARCH_WAIT_SECS", "1.5")
+        monkeypatch.setenv("PIPECAT_HUB_SHUTDOWN_WAIT_SECS", "0")
+
+        result = CliRunner().invoke(main, ["serve", "--transport", "http"])
+
+        assert result.exit_code == 0, result.output
+        limit = stubbed_serve["create_server"].call_args.kwargs["search_limit"]
+        assert (limit._max_running, limit._max_wait_secs) == (3, 1.5)
+        assert stubbed_serve["reranker"].call_args.kwargs["max_concurrent"] == 3
+        assert stubbed_serve["serve_http"].call_args.kwargs["shutdown_wait_secs"] == 0.0
+
+    def test_sockets_are_closed_when_startup_fails(
+        self, stubbed_serve: dict[str, MagicMock]
+    ) -> None:
+        stubbed_serve["create_server"].side_effect = RuntimeError("startup failed")
+
+        result = CliRunner().invoke(main, ["serve", "--transport", "http"])
+
+        assert result.exit_code != 0
+        for sock in stubbed_serve["bind_sockets"].return_value:
+            sock.close.assert_called()
+
+    @pytest.mark.parametrize("args", [[], ["serve"], ["serve", "--transport", "stdio"], ["start"]])
+    def test_stdio_is_unlimited_and_keeps_its_watchdogs(
+        self, stubbed_serve: dict[str, MagicMock], args: list[str]
+    ) -> None:
+        result = CliRunner().invoke(main, args)
+
+        assert result.exit_code == 0, result.output
+        server_kwargs = stubbed_serve["create_server"].call_args.kwargs
+        assert server_kwargs.get("search_limit") is None
+        assert server_kwargs["idle_tracker"] is not None
+        assert stubbed_serve["reranker"].call_args.kwargs.get("max_concurrent") is None
+        stubbed_serve["serve_stdio"].assert_called_once()
+        stubbed_serve["serve_http"].assert_not_called()
+        stubbed_serve["bind_sockets"].assert_not_called()
+
+    def test_start_takes_the_same_options_as_serve(self) -> None:
+        def options(name: str) -> list[tuple[Any, ...]]:
+            return [
+                (p.name, tuple(p.opts), str(p.type), p.multiple, p.default)
+                for p in main.commands[name].params
+            ]
+
+        assert options("start") == options("serve")
+        assert {opts[0] for _, opts, *_ in options("serve")} == {
+            "--transport",
+            "--host",
+            "--port",
+            "--allowed-host",
+        }

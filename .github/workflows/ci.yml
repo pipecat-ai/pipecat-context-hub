@@ -129,6 +129,7 @@ jobs:
           tests/unit/test_corpus_hint.py
           tests/unit/test_check_repo_catalog.py
           tests/unit/test_curate_repo_catalog.py
+          tests/unit/test_http_transport.py
 
   security:
     name: Security

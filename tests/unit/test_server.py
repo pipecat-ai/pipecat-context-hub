@@ -1097,10 +1097,10 @@ class TestVersionConsistency:
         declared = next(
             dependency for dependency in project["dependencies"] if dependency.startswith("mcp")
         )
-        assert declared == "mcp>=2.0,<3.0"
+        assert declared == "mcp>=2.2,<3.0"
 
         locked = next(package for package in lock["package"] if package["name"] == "mcp")
-        assert locked["version"] in SpecifierSet(">=2.0,<3.0")
+        assert locked["version"] in SpecifierSet(">=2.2,<3.0")
 
     def test_server_version_matches_pyproject(self):
         """_SERVER_VERSION in server/main.py must match pyproject.toml [project].version."""

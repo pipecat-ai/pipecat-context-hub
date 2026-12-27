@@ -42,6 +42,11 @@ class SearchLimit:
         self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
+    def max_running(self) -> int:
+        """Slots in total."""
+        return self._max_running
+
+    @property
     def running(self) -> int:
         """Slots taken."""
         return self._running

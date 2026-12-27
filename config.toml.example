@@ -60,6 +60,17 @@
 # parent-death watchdog. Floored at 0.1s when non-zero; 0 disables it.
 # PIPECAT_HUB_PARENT_WATCH_INTERVAL = 2.0
 
+# `serve --transport http` only. The transport, address and port are command
+# options, not settings. Searches (and reranks) running at once, at least 1:
+# PIPECAT_HUB_MAX_CONCURRENT_SEARCHES = 8
+
+# Seconds a search waits for a free slot before the client is asked to retry.
+# 0 does not wait.
+# PIPECAT_HUB_SEARCH_WAIT_SECS = 5
+
+# Seconds shutdown waits for running calls before exiting. 0 does not wait.
+# PIPECAT_HUB_SHUTDOWN_WAIT_SECS = 8
+
 # Pre-warm embedding + cross-encoder at `serve` boot so the first MCP query
 # doesn't pay the cold-start cost. Set to false to skip (faster boot,
 # slower first query).

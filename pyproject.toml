@@ -32,7 +32,12 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.0,<3.0",
-    "mcp>=2.0,<3.0",
+    "mcp>=2.2,<3.0",
+    # `serve --transport http`. uvicorn < 0.11.7: CVE-2020-7694/-7695; the floor
+    # is the MCP SDK's own.
+    "uvicorn>=0.31.1,<1.0",
+    # starlette < 1.3.1: CVE-2026-54283 and earlier advisories.
+    "starlette>=1.3.1,<2.0",
     "httpx>=0.27,<1.0",
     # These are transitive at runtime, but the floors must be published in
     # Requires-Dist so PyPI/uvx installs cannot resolve vulnerable versions.
@@ -109,18 +114,6 @@ pipecat-ai-context-hub = "pipecat_context_hub.cli:main"
 context-hub = "pipecat_context_hub.plugin:app"
 # Short alias, hidden from `pipecat --help` so the command is listed once.
 ch = "pipecat_context_hub.plugin:alias"
-
-[tool.uv]
-# Security floor for a transitive dependency the project does not import directly.
-# Keep it as a constraint because the floor is not part of published package
-# metadata; unlike certifi and opentelemetry-api, starlette is unreachable in the
-# hub's stdio-only runtime and should not become a direct install requirement.
-constraint-dependencies = [
-    # starlette < 1.0.1: Host-header validation bypass poisoning request.url.path
-    # (PYSEC-2026-161 / GHSA-86qp-5c8j-p5mr). Reached only via mcp / fastapi /
-    # sse-starlette; the hub speaks MCP over stdio and never serves HTTP itself.
-    "starlette>=1.0.1",
-]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pipecat_context_hub"]

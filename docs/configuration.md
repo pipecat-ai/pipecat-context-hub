@@ -17,6 +17,14 @@ Part of the [Pipecat Context Hub README](README.md). This file owns the `PIPECAT
 | `PIPECAT_HUB_IDLE_TIMEOUT_SECS` | `1800` | Idle backstop: exit `serve` if no MCP request arrives for this many seconds. **Auto-disabled** when `serve` has reliable client-death detection (direct-parent launch, or `uv run` with a resolvable grandparent) — it would otherwise reap a warm hub mid-session. Stays armed when detection is unavailable (Windows, parent-watch disabled, unresolved grandparent). Set an explicit value (incl. `0`) to override the auto-decision. |
 | `PIPECAT_HUB_PARENT_WATCH_INTERVAL` | `2.0` | Hidden tuning knob (primarily for tests): poll interval (seconds) for the parent-death watchdog. Floored at `0.1s` when non-zero. Set to `0` to disable the watchdog. |
 | `PIPECAT_HUB_WARMUP` | `1` | Pre-warm embedding + cross-encoder at `serve` boot so the first MCP query doesn't pay the cold-start cost on supported POSIX hosts. Set to `0` to skip (faster boot, slower first query). |
+| `PIPECAT_HUB_MAX_CONCURRENT_SEARCHES` | `8` | `serve --transport http` only: search calls running at once, and reranks running at once. At least `1` |
+| `PIPECAT_HUB_SEARCH_WAIT_SECS` | `5` | `serve --transport http` only: seconds a search waits for a free slot before the client is asked to retry. `0` does not wait |
+| `PIPECAT_HUB_SHUTDOWN_WAIT_SECS` | `8` | `serve --transport http` only: seconds shutdown waits for running calls, after SIGTERM or Ctrl-C, before exiting. `0` does not wait |
+
+The HTTP transport, address and port are set only by `serve` options (`--transport`,
+`--host`, `--port`, `--allowed-host`), so a config file cannot turn an agent's stdio
+server into an HTTP one. An invalid value of the three variables above is ignored
+with a warning.
 
 See [`.env.example`](../.env.example) for curated repo bundles (by topic and by
 vendor: NVIDIA, Google, AWS, other providers) you can copy into your `.env`, and [`config.toml.example`](../config.toml.example) for the

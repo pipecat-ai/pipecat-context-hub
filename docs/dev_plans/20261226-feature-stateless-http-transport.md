@@ -339,7 +339,7 @@ sequenceDiagram
 
 - [x] Phase 1: Bound the reranker's memory and CPU
 - [x] Phase 2: Make concurrent calls safe
-- [ ] Phase 3: Add the HTTP transport
+- [x] Phase 3: Add the HTTP transport
 - [ ] Phase 4: Measure it and update the docs
 
 ## Findings
@@ -362,6 +362,10 @@ sequenceDiagram
 - 2026-12-27, Phase 1, repeat runs: over three full runs on the same busy machine, batch 4 with the default threads changed the estimated single-search p50 by -19%, -21%, and -31%. Batch 4 with one thread gave +14%, +40%, and +9%. One run with a 0.05 s duration failed an assertion that was not captured, probably the 10% latency check, so do not shorten the runs.
 - 2026-12-27, Phase 2, additions to the plan: `services/retrieval/hybrid.py` now waits for every concept before it raises, because `asyncio.gather` returned at the first failure and would have freed the slot while other concepts still ran. stdio's final close first waits up to 5 seconds for a running index read, because the new short-work threads outlive the event loop. Breaking each of 15 guarantees in a scratch copy made a test fail every time.
 - 2026-12-27, Phase 2 review, for Phase 3: size the default thread pool for five-concept searches, not only for twice the search limit, or `get_doc` queues behind them. `close(0)` can also return `False` when another thread only holds the lock briefly, so shutdown should pass a small minimum wait. A short-work thread can wait for the index lock while a `refresh` runs, and neither `drain` nor `close` waits for it, so it must not be able to hold up the exit.
+- 2026-12-27, Phase 3, signals: `ShutdownSignals` keeps the handlers for the whole run and uvicorn's `capture_signals` is overridden, so uvicorn never raises a signal again. A repeat within 1 second of the first is ignored: under `uv run`, SIGTERM to the process group reached the hub twice (once directly, once forwarded by uv), which had skipped the clean shutdown.
+- 2026-12-27, Phase 3, additions to the plan: `--allowed-host HOST:443` (or `:80`) also accepts the host without the port, because clients leave out a default port. SDK and uvicorn request loggers keep an exception's type and frames but drop its message, which can hold query text. The SDK's `Terminating session: None` line, once per request, is silenced at INFO.
+- 2026-12-27, Phase 3, known limit: on Linux two processes can bind a port that neither listens on yet (from the kernel's bind rules, not run), so a second hub started while the first loads models fails only when it starts to listen. It exits 1 and says another server took the port.
+- 2026-12-27, Phase 3: a test fails for each of 17 guarantees broken one at a time in a scratch copy. The HTTP unit tests have not run on Windows yet; CI does that.
 
 ## Promoted Decisions
 

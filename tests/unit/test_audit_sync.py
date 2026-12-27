@@ -79,7 +79,7 @@ def test_project_declares_the_supported_mcp_major_range() -> None:
 
     mcp_requirements = [requirement for requirement in requirements if requirement.name == "mcp"]
 
-    assert mcp_requirements == [Requirement("mcp>=2.0,<3.0")]
+    assert mcp_requirements == [Requirement("mcp>=2.2,<3.0")]
 
 
 def test_lock_freezes_one_in_range_mcp_sdk_and_matching_types_package() -> None:
@@ -109,27 +109,24 @@ def test_lock_freezes_one_in_range_mcp_sdk_and_matching_types_package() -> None:
     assert "mcp" in root_dependency_names
 
 
-def test_lock_keeps_mcp_2x_transitives_and_security_floors() -> None:
-    project = _project_data()
-    constraints = project["tool"]["uv"]["constraint-dependencies"]
-    requirements = {Requirement(value).name: Requirement(value) for value in constraints}
-    expected_requirements = {
-        "starlette": Requirement("starlette>=1.0.1"),
-    }
-    assert requirements == expected_requirements
-
+def test_lock_keeps_mcp_2x_transitives() -> None:
     lock = _lock_data()
-    assert lock["manifest"]["constraints"] == [{"name": "starlette", "specifier": ">=1.0.1"}]
-
     packages_by_name = {package["name"]: package for package in lock["package"]}
-    for name, requirement in expected_requirements.items():
-        assert Version(packages_by_name[name]["version"]) in requirement.specifier
     assert {"httpcore2", "httpx2", "truststore"} <= packages_by_name.keys()
 
     mcp_dependencies = {
         dependency["name"] for dependency in packages_by_name["mcp"]["dependencies"]
     }
     assert {"httpx2", "mcp-types", "opentelemetry-api", "starlette"} <= mcp_dependencies
+
+
+def test_starlette_floor_is_published_rather_than_a_lock_constraint() -> None:
+    """``serve`` imports starlette, so the floor has to reach installs."""
+    uv_settings = _project_data()["tool"].get("uv", {})
+    constraints = [Requirement(v).name for v in uv_settings.get("constraint-dependencies", [])]
+    assert "starlette" not in constraints
+    lock_constraints = _lock_data().get("manifest", {}).get("constraints", [])
+    assert "starlette" not in [constraint["name"] for constraint in lock_constraints]
 
 
 def test_published_metadata_carries_dependency_security_floors() -> None:
@@ -142,3 +139,6 @@ def test_published_metadata_carries_dependency_security_floors() -> None:
 
     assert requirements["certifi"] == Requirement("certifi>=2026.10.19")
     assert requirements["opentelemetry-api"] == Requirement("opentelemetry-api>=1.45.2")
+    assert requirements["mcp"] == Requirement("mcp>=2.2,<3.0")
+    assert requirements["starlette"] == Requirement("starlette>=1.3.1,<2.0")
+    assert requirements["uvicorn"] == Requirement("uvicorn>=0.31.1,<1.0")

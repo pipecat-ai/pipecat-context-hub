@@ -920,3 +920,78 @@ class TestBenchmarkEnvPassthroughParity:
             f"  allowlisted but never read (stale -> leaks into unrelated tests): "
             f"{sorted(set(_FIXTURE_PASSTHROUGH_KEYS) - read_vars)}"
         )
+
+
+_HTTP_LIMITS = [
+    (
+        "PIPECAT_HUB_MAX_CONCURRENT_SEARCHES",
+        "max_concurrent_searches",
+        "effective_max_concurrent_searches",
+    ),
+    ("PIPECAT_HUB_SEARCH_WAIT_SECS", "search_wait_secs", "effective_search_wait_secs"),
+    ("PIPECAT_HUB_SHUTDOWN_WAIT_SECS", "shutdown_wait_secs", "effective_shutdown_wait_secs"),
+]
+
+
+class TestServerConfigHttp:
+    def test_defaults(self):
+        config = ServerConfig()
+        assert (config.transport, config.host, config.port) == ("stdio", "127.0.0.1", 8000)
+        assert config.allowed_hosts == ()
+        assert config.effective_max_concurrent_searches == 8
+        assert config.effective_search_wait_secs == 5.0
+        assert config.effective_shutdown_wait_secs == 8.0
+
+    def test_http_round_trip(self):
+        config = ServerConfig(transport="http", allowed_hosts=("hub.example.com",), port=9000)
+        assert ServerConfig.model_validate(config.model_dump()) == config
+
+    @pytest.mark.parametrize(("env", "field", "effective"), _HTTP_LIMITS)
+    def test_environment_beats_field_beats_default(self, monkeypatch, env, field, effective):
+        assert getattr(ServerConfig.model_validate({field: 3}), effective) == 3
+        monkeypatch.setenv(env, "4")
+        assert getattr(ServerConfig.model_validate({field: 3}), effective) == 4
+
+    @pytest.mark.parametrize(("env", "field", "effective"), _HTTP_LIMITS)
+    @pytest.mark.parametrize("raw", ["abc", "nan", "inf", "-1"])
+    def test_invalid_value_warns_and_is_ignored(
+        self, monkeypatch, caplog, env, field, effective, raw
+    ):
+        monkeypatch.setenv(env, raw)
+
+        assert getattr(ServerConfig.model_validate({field: 3}), effective) == 3
+        assert env in caplog.text
+
+    @pytest.mark.parametrize("raw", ["0", "2.5"])
+    def test_search_limit_is_a_whole_number_of_at_least_one(self, monkeypatch, caplog, raw):
+        monkeypatch.setenv("PIPECAT_HUB_MAX_CONCURRENT_SEARCHES", raw)
+
+        assert ServerConfig().effective_max_concurrent_searches == 8
+        assert "PIPECAT_HUB_MAX_CONCURRENT_SEARCHES" in caplog.text
+
+    @pytest.mark.parametrize(("env", "field", "effective"), _HTTP_LIMITS[1:])
+    def test_zero_wait_means_do_not_wait(self, monkeypatch, env, field, effective):
+        monkeypatch.setenv(env, "0")
+        assert getattr(ServerConfig(), effective) == 0.0
+
+    def test_global_config_sets_the_limits_but_not_the_transport(self, tmp_path, monkeypatch):
+        config_file = tmp_path / "config.toml"
+        config_file.write_text(
+            'PIPECAT_HUB_MAX_CONCURRENT_SEARCHES = "2"\n'
+            'PIPECAT_HUB_SEARCH_WAIT_SECS = "1"\n'
+            'PIPECAT_HUB_SHUTDOWN_WAIT_SECS = "3"\n'
+            'PIPECAT_HUB_TRANSPORT = "http"\n'
+            'PIPECAT_HUB_HOST = "0.0.0.0"\n'
+            'PIPECAT_HUB_PORT = "9000"\n',
+            encoding="utf-8",
+        )
+        config_file.chmod(0o600)
+        monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
+
+        env_loading.load_global_config()
+        config = HubConfig().server
+
+        assert config.effective_max_concurrent_searches == 2
+        assert config.effective_search_wait_secs == 1.0
+        assert config.effective_shutdown_wait_secs == 3.0
+        assert (config.transport, config.host, config.port) == ("stdio", "127.0.0.1", 8000)
