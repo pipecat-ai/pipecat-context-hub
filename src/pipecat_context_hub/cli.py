@@ -970,34 +970,44 @@ def serve(
 
     config: HubConfig = ctx.obj["config"]
     logger = logging.getLogger(__name__)
-    settings = _resolve_http_settings(config.server, transport, host, port, allowed_hosts)
+    config = config.model_copy(
+        update={
+            "server": _resolve_http_settings(config.server, transport, host, port, allowed_hosts)
+        }
+    )
 
     # HTTP: claim the port and take over the signals before anything slow.
     signals: ShutdownSignals | None = None
     sockets: list[socket.socket] = []
-    if settings.transport == "http":
+    if config.server.transport == "http":
         from pipecat_context_hub.server.http_transport import (
             ShutdownSignals,
+            bind_error,
             bind_sockets,
-            is_loopback,
+            non_loopback_addresses,
         )
 
+        host, port = config.server.host, config.server.port
         try:
-            sockets = bind_sockets(settings.host, settings.port)
+            sockets = bind_sockets(host, port)
         except OSError as exc:
             raise click.ClickException(
-                f"Cannot listen on {settings.host!r} port {settings.port}: "
+                f"Cannot listen on {host!r} port {port}: "
                 f"{exc.strerror or exc}. Stop whatever uses the port, or pass another "
                 "--host or --port."
             ) from exc
         for sock in sockets:
             ctx.call_on_close(sock.close)
-        if not is_loopback(settings.host):
+        exposed = non_loopback_addresses(sockets)
+        problem = bind_error(host, config.server.allowed_hosts, exposed)
+        if problem:
+            raise click.ClickException(problem)
+        if exposed:
             logger.warning(
                 "Listening on a non-loopback address. The endpoint has no authentication: "
                 "anyone who can reach it can use this server."
             )
-        signals = ShutdownSignals()
+        signals = ShutdownSignals(config.server.effective_shutdown_wait_secs)
         signals.install()
         ctx.call_on_close(signals.uninstall)
 
@@ -1019,7 +1029,7 @@ def serve(
     from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
     from pipecat_context_hub.shared.tracking import IdleTracker
 
-    logger.info("Starting server with transport=%s", settings.transport)
+    logger.info("Starting server with transport=%s", config.server.transport)
     _log_serve_cwd()
     if _debug_probe_enabled():
         _write_serve_debug_probe()
@@ -1226,11 +1236,10 @@ def serve(
             serve_http(
                 server,
                 sockets=sockets,
-                security=build_transport_security(settings.host, settings.allowed_hosts),
+                security=build_transport_security(config.server.host, config.server.allowed_hosts),
                 search_limit=search_limit,
                 index_store=index_store,
                 signals=signals,
-                shutdown_wait_secs=config.server.effective_shutdown_wait_secs,
             )
             return
 

@@ -7323,7 +7323,9 @@ def stubbed_serve(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, MagicMo
     stubs["serve_http"] = (
         AsyncMock() if inspect.iscoroutinefunction(real_serve_http) else MagicMock()
     )
-    stubs["bind_sockets"] = MagicMock(return_value=[MagicMock()])
+    bound = MagicMock()
+    bound.getsockname.return_value = ("127.0.0.1", 8000)
+    stubs["bind_sockets"] = MagicMock(return_value=[bound])
     for name in ("serve_http", "bind_sockets"):
         monkeypatch.setattr(http_transport, name, stubs[name])
         # Also wherever `cli` may have imported it by name.
@@ -7421,7 +7423,7 @@ class TestServeTransportOptions:
         served = stubbed_serve["serve_http"].call_args
         assert served.kwargs["sockets"] == stubbed_serve["bind_sockets"].return_value
         assert served.kwargs["search_limit"] is limit
-        assert served.kwargs["shutdown_wait_secs"] == 8.0
+        assert served.kwargs["signals"].wait_secs == 8.0
         for sock in stubbed_serve["bind_sockets"].return_value:
             sock.close.assert_called()
 
@@ -7438,7 +7440,25 @@ class TestServeTransportOptions:
         limit = stubbed_serve["create_server"].call_args.kwargs["search_limit"]
         assert (limit._max_running, limit._max_wait_secs) == (3, 1.5)
         assert stubbed_serve["reranker"].call_args.kwargs["max_concurrent"] == 3
-        assert stubbed_serve["serve_http"].call_args.kwargs["shutdown_wait_secs"] == 0.0
+        assert stubbed_serve["serve_http"].call_args.kwargs["signals"].wait_secs == 0.0
+
+    @pytest.mark.parametrize("allowed", [False, True])
+    def test_localhost_that_is_a_network_address_is_not_loopback(
+        self, stubbed_serve: dict[str, MagicMock], caplog: pytest.LogCaptureFixture, allowed: bool
+    ) -> None:
+        (sock,) = stubbed_serve["bind_sockets"].return_value
+        sock.getsockname.return_value = ("192.168.1.20", 8000)
+        args = ["--allowed-host", "hub.example.com"] if allowed else []
+
+        result = CliRunner().invoke(
+            main, ["serve", "--transport", "http", "--host", "localhost", *args]
+        )
+
+        assert result.exit_code == (0 if allowed else 1), result.output
+        assert ("no authentication" in caplog.text) == allowed
+        assert ("192.168.1.20" in result.stderr) == (not allowed)
+        assert stubbed_serve["serve_http"].called == allowed
+        sock.close.assert_called()
 
     def test_sockets_are_closed_when_startup_fails(
         self, stubbed_serve: dict[str, MagicMock]

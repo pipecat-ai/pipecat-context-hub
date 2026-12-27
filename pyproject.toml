@@ -33,9 +33,12 @@ classifiers = [
 dependencies = [
     "pydantic>=2.0,<3.0",
     "mcp>=2.2,<3.0",
-    # `serve --transport http`. uvicorn < 0.11.7: CVE-2020-7694/-7695; the floor
-    # is the MCP SDK's own.
+    # `serve --transport http`. The uvicorn floor is the MCP SDK's own; the known
+    # advisories (CVE-2020-7694, CVE-2020-7695) were fixed long before, in 0.11.7.
     "uvicorn>=0.31.1,<1.0",
+    # uvicorn's HTTP parser, chosen because it limits header size.
+    # h11 < 0.16: CVE-2025-43859.
+    "h11>=0.16,<1.0",
     # starlette < 1.3.1: CVE-2026-54283 and earlier advisories.
     "starlette>=1.3.1,<2.0",
     "httpx>=0.27,<1.0",

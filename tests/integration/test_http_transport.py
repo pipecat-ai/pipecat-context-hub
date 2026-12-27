@@ -293,10 +293,10 @@ class Hub:
             + body
         )
 
-    def held_search_socket(self, name: str) -> socket.socket:
+    def held_search_socket(self, name: str, era: str = LEGACY) -> socket.socket:
         arguments = {"query": f"seed HOLD-{name}"}
         sock = self.raw_post(
-            _message(LEGACY, "tools/call", {"name": "search_docs", "arguments": arguments})
+            _message(era, "tools/call", {"name": "search_docs", "arguments": arguments}), era
         )
         self.wait_marker(f"started-{name}", timeout=30)
         return sock
@@ -480,6 +480,59 @@ def test_oversized_body_is_refused(shared_hub: Hub, era: str) -> None:
     assert b" 413 " in status_line
 
 
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/other"])
+@pytest.mark.parametrize(
+    "repeated",
+    [
+        "Host: 127.0.0.1\r\nHost: evil.example.com\r\n",
+        "Host: evil.example.com\r\nHost: 127.0.0.1\r\n",
+        "Host: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nOrigin: http://evil.example.com\r\n",
+        "Host: 127.0.0.1\r\nOrigin: http://evil.example.com\r\nOrigin: http://127.0.0.1\r\n",
+    ],
+)
+def test_repeated_host_or_origin_is_refused(shared_hub: Hub, path: str, repeated: str) -> None:
+    body = json.dumps(_message(LEGACY, "tools/list")).encode()
+    head = "".join(f"{k}: {v}\r\n" for k, v in _headers(LEGACY, "tools/list").items())
+    with shared_hub.open_request(
+        f"POST {path} HTTP/1.1\r\n{repeated}{head}Content-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    ) as sock:
+        assert b" 400 " in sock.recv(64).split(b"\r\n")[0]
+
+
+@pytest.mark.parametrize("era", ERAS)
+def test_a_body_just_under_the_limit_is_read(shared_hub: Hub, era: str) -> None:
+    """The header limit must not apply to the body."""
+    padding = "x" * (4 * 1024 * 1024 - 2048)
+
+    reply = shared_hub.request(era, "tools/list", {"padding": padding})
+
+    assert reply.status == 200, reply.body[:500]
+
+
+@pytest.mark.parametrize("era", ERAS)
+def test_pipelined_requests_are_all_answered(shared_hub: Hub, era: str) -> None:
+    head = "".join(f"{k}: {v}\r\n" for k, v in _headers(era, "tools/list").items())
+    raw = b""
+    for number in range(20):
+        body = json.dumps(_message(era, "tools/list") | {"id": f"request-{number}"}).encode()
+        raw += (
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}"
+            f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+    received = b""
+    with shared_hub.open_request(raw) as sock:
+        while received.count(b'"id":"request-') < 20:
+            chunk = sock.recv(65536)
+            assert chunk, "the connection closed early"
+            received += chunk
+
+    order = [received.index(f'"id":"request-{number}"'.encode()) for number in range(20)]
+    assert order == sorted(order)
+    assert received.count(b"HTTP/1.1 200 ") == 20
+
+
 def test_query_text_is_not_logged(shared_hub: Hub) -> None:
     marker = "zebrafinch7319"
     for era in ERAS:
@@ -548,16 +601,46 @@ def test_port_in_use_is_refused_before_models_load(start_hub: HubFactory) -> Non
 # -- Search slots ------------------------------------------------------------
 
 
-def test_disconnected_clients_give_their_slots_back(start_hub: HubFactory) -> None:
+@pytest.mark.parametrize("era", ERAS)
+def test_a_client_that_leaves_the_queue(start_hub: HubFactory, era: str) -> None:
+    """A disconnect cancels a request of the new protocol, but not of the old one."""
+    hub = start_hub(
+        env={
+            "PIPECAT_HUB_MAX_CONCURRENT_SEARCHES": "1",
+            "PIPECAT_HUB_SEARCH_WAIT_SECS": "60",
+        }
+    ).wait_ready()
+    running = hub.held_search("running")
+    arguments = {"query": "seed HOLD-queued"}
+    queued = hub.raw_post(
+        _message(era, "tools/call", {"name": "search_docs", "arguments": arguments}), era
+    )
+    time.sleep(0.5)
+    queued.close()
+    time.sleep(0.5)
+
+    hub.release("running")
+    assert not running.result().is_error
+    if era == LEGACY:
+        hub.wait_marker("started-queued", timeout=30)
+        hub.release("queued")
+
+    assert not hub.search().is_error
+    assert hub.marker("started-queued") == (era == LEGACY)
+    assert "Traceback" not in hub.log()
+
+
+@pytest.mark.parametrize("era", ERAS)
+def test_disconnected_clients_give_their_slots_back(start_hub: HubFactory, era: str) -> None:
     hub = start_hub(
         env={
             "PIPECAT_HUB_MAX_CONCURRENT_SEARCHES": "1",
             "PIPECAT_HUB_SEARCH_WAIT_SECS": "3",
         }
     ).wait_ready()
-    running = hub.held_search_socket("running")
+    running = hub.held_search_socket("running", era)
     waiting = hub.raw_post(
-        _message(LEGACY, "tools/call", {"name": "search_docs", "arguments": {"query": "seed"}})
+        _message(era, "tools/call", {"name": "search_docs", "arguments": {"query": "seed"}}), era
     )
     time.sleep(0.5)
     waiting.close()
@@ -577,6 +660,7 @@ def test_disconnected_clients_give_their_slots_back(start_hub: HubFactory) -> No
     for _ in range(3):
         reply = hub.search()
         assert not reply.is_error, reply.text
+    assert "Traceback" not in hub.log()
 
 
 # -- Shutdown ----------------------------------------------------------------
@@ -723,8 +807,8 @@ def test_open_event_stream_does_not_delay_shutdown(start_hub: HubFactory) -> Non
     assert "True" in hub.closes(), hub.log()
 
 
-def _loading_hub(start_hub: HubFactory) -> Hub:
-    hub = start_hub(env={"PIPECAT_HUB_WARMUP": "1", "HUB_TEST_HOLD_WARMUP": "1"})
+def _loading_hub(start_hub: HubFactory, **env: str) -> Hub:
+    hub = start_hub(env={"PIPECAT_HUB_WARMUP": "1", "HUB_TEST_HOLD_WARMUP": "1", **env})
     hub.wait_marker("warmup-started")
     return hub
 
@@ -743,6 +827,17 @@ def test_signal_while_models_load_exits_without_listening(
     hub.exits_cleanly(30)
     assert not hub.marker("listening"), hub.log()
     assert "True" in hub.closes(), hub.log()
+
+
+def test_loading_that_outlasts_the_wait_does_not_hold_the_process(start_hub: HubFactory) -> None:
+    hub = _loading_hub(start_hub, PIPECAT_HUB_SHUTDOWN_WAIT_SECS="2")
+
+    started = time.monotonic()
+    hub.process.send_signal(signal.SIGTERM)
+
+    hub.exits_cleanly(10)
+    assert 1.5 < time.monotonic() - started < 5
+    assert not hub.marker("listening"), hub.log()
 
 
 def test_second_signal_while_models_load_exits_at_once(start_hub: HubFactory) -> None:

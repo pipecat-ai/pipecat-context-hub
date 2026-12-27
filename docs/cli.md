@@ -59,7 +59,9 @@ The last three apply to HTTP only: giving one without `--transport http` exits 1
 
 `localhost`, `127.0.0.0/8` and `::1` are loopback addresses. Any other `--host`,
 including `0.0.0.0` and `::`, needs at least one `--allowed-host`, or `serve`
-exits 1; it also logs a warning that there is no authentication.
+exits 1; it also logs a warning that there is no authentication. The rule follows
+the addresses the name resolves to, so a `localhost` that the machine maps to a
+network address is treated like any other network address.
 
 `Host` and `Origin` headers are always checked, against DNS rebinding. This does
 not limit who can connect, because a client outside a browser can send any
@@ -70,26 +72,34 @@ header.
 - On any other address, only the `--allowed-host` values are accepted.
 - `--allowed-host HOST` accepts that host with any port. `HOST:PORT` accepts that
   port only; with `:443` or `:80` it also accepts the host without a port.
-  Upper and lower case are the same.
+  Upper and lower case are the same, `:08000` means `:8000`, and an IPv6 address
+  can be written in any form.
 - An IPv6 address needs brackets. A scheme, a path, `*` or an empty value exits 1.
 - An unlisted `Host` gets 421 and an unlisted `Origin` gets 403. A request with
-  no `Origin` is accepted.
+  no `Origin` is accepted. One that repeats `Host` or `Origin` gets 400.
 
 The server keeps no sessions and serves both MCP 2026-07-28 and older,
 handshake-based clients. A request is a POST answered with JSON. GET gets 405
 from a 2026-07-28 client and an idle event stream from an older one. A request
-body over 4 MiB gets 413.
+body over 4 MiB gets 413, and headers over 64 KiB get 400.
+
+If a 2026-07-28 client disconnects before its answer, the call is cancelled, as
+that protocol asks: a search still waiting for a slot never starts, and a running
+one keeps its slot until its current work ends. For an older client a disconnect
+cancels nothing.
 
 The four search tools (`search_docs`, `search_examples`, `search_api`,
 `get_code_snippet`) share a limited number of slots. A search that finds none
 free waits, then returns a tool error asking the agent to retry. While a
-`refresh` runs, every tool call returns the refresh retry message. The limit and
-the waits are [settings](configuration.md).
+`refresh` runs, every tool call returns the refresh retry message. A search that
+a finished `refresh` overtakes also asks to retry, so that no answer mixes the old
+index with the new one. The limit and the waits are [settings](configuration.md).
 
 SIGTERM or Ctrl-C stops new connections, turns away searches still waiting for a
-slot, lets running calls finish within the shutdown wait, closes the index and
-exits 0. If a call outlasts the wait, the process exits 0 without closing the
-index under it. A second signal more than a second after the first exits at once;
+slot, lets running calls finish, closes the index and exits 0. All of this fits in
+the shutdown wait, counted from the signal: when it runs out, the process exits 0
+at most about a second later, whatever it is doing, even still loading models, and
+leaves the index open if it could not close it. A second signal more than a second after the first exits at once;
 one that comes sooner is ignored, because launchers such as `uv run` can deliver
 one stop request twice.
 

@@ -142,3 +142,4 @@ def test_published_metadata_carries_dependency_security_floors() -> None:
     assert requirements["mcp"] == Requirement("mcp>=2.2,<3.0")
     assert requirements["starlette"] == Requirement("starlette>=1.3.1,<2.0")
     assert requirements["uvicorn"] == Requirement("uvicorn>=0.31.1,<1.0")
+    assert requirements["h11"] == Requirement("h11>=0.16,<1.0")

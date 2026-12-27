@@ -394,6 +394,35 @@ sequenceDiagram
   - `get_hub_status` and `tools/list` reached a p95 of 0.4 to 0.8 seconds with 100 clients, because the benchmark's clients started, timed out, and retried in the same instant. They now start over 5 seconds and vary the pause. A real burst of 100 requests at once would still see that delay.
   - The benchmark also left out searches that finished after their step, which hid the longest waits. It now counts them.
 - 2026-12-27, Phase 4: `get_hub_status` counted the whole index twice per call (0.4 s). The counts are now kept until the next refresh.
+- 2026-12-27, review round 1, decisions. 17 findings were fixed, none were turned down:
+  - Shutdown has one deadline, counted from the first signal, and it now holds in every state, model loading and a stuck index close included. A thread of its own waits for the signals and ends the process, because the main thread runs signal handlers only between Python instructions. After the deadline, only the exit hooks get up to 1 second more. With a wait of 0 the process exits at once and may leave the index open.
+  - A disconnect cancels a request of MCP 2026-07-28 or later, which that protocol asks for and the SDK does only for streamed responses. A search still in the queue never starts; a running one keeps its slot until its threads end. Older protocols say a disconnect is not a cancellation, so nothing changes for them. For new clients this replaces the trade-off above, "Accept that an abandoned search still runs".
+  - All index reads of one search, for every concept and every `get_code_snippet` step, come from one opened index. A search that a finished `refresh` overtakes fails with the existing retry message. It holds no index handle between reads, so it does not delay the reopen. Search latency did not change (one concept p50 185 ms against 196 ms before, five concepts 427 ms against 426 ms, real index).
+  - uvicorn uses its h11 parser with a limit of 64 KiB on unfinished headers, because httptools has no limit: 32 MiB of headers took 1.6 GB of memory, and now the connection is closed after the first few buffers. h11 is a direct dependency, from 0.16 for CVE-2025-43859.
+  - A request that repeats `Host` or `Origin` gets 400 on every path. The bound addresses, not the name, decide whether `--allowed-host` is needed. Exception messages are dropped for every logger of the SDK, uvicorn, and asyncio, not for a list of module names.
+  - 28 guarantees broken one at a time in a scratch copy each made a test fail. Not tested here: Windows (CI runs the unit tests there), and a native call that never lets another Python thread run, which would hold up the exit.
+- 2026-12-27, review round 1, load benchmark repeated once after these fixes, with the settings of the Phase 4 table (load average 4 to 18, against 20 to 60 then, so the rows are faster mostly for that reason). No request failed.
+
+  | Search wait | Mix | Clients | Searches/s | p50 ms | p95 ms | Retry answers | `tools/list` p95 ms | `get_hub_status` p95 ms | Peak RSS MB |
+  |---|---|---|---|---|---|---|---|---|---|
+  | 600 s | single | 1 | 2.4 | 299 | 378 | 0% | 3 | 2 | 905 |
+  | 600 s | single | 4 | 7.9 | 451 | 527 | 0% | 4 | 4 | 1295 |
+  | 600 s | single | 16 | 10.8 | 1353 | 1569 | 0% | 6 | 9 | 1623 |
+  | 600 s | single | 100 | 11.2 | 8704 | 9397 | 0% | 5 | 19 | 1667 |
+  | 600 s | five-concept, one in four | 1 | 2.2 | 310 | 799 | 0% | 3 | 8 | 1552 |
+  | 600 s | five-concept, one in four | 4 | 3.9 | 836 | 1223 | 0% | 5 | 9 | 1871 |
+  | 600 s | five-concept, one in four | 16 | 3.5 | 4325 | 4772 | 0% | 12 | 27 | 1944 |
+  | 600 s | five-concept, one in four | 100 | 3.2 | 21195 | 28825 | 0% | 15 | 37 | 1954 |
+  | 5 s (default) | single | 1 | 3.5 | 250 | 406 | 0% | 9 | 8 | 902 |
+  | 5 s (default) | single | 4 | 5.1 | 664 | 799 | 0% | 7 | 19 | 1267 |
+  | 5 s (default) | single | 16 | 6.6 | 2240 | 2460 | 0% | 13 | 27 | 1559 |
+  | 5 s (default) | single | 100 | 7.0 | 5949 | 6362 | 50.0% | 19 | 34 | 1574 |
+  | 5 s (default) | five-concept, one in four | 1 | 2.4 | 349 | 948 | 0% | 7 | 5 | 1459 |
+  | 5 s (default) | five-concept, one in four | 4 | 3.5 | 953 | 1335 | 0% | 6 | 9 | 1761 |
+  | 5 s (default) | five-concept, one in four | 16 | 4.0 | 3642 | 3941 | 0% | 10 | 23 | 1891 |
+  | 5 s (default) | five-concept, one in four | 100 | 3.6 | 6613 | 7873 | 68.5% | 11 | 14 | 1958 |
+
+  h11 made no visible difference to search speed or memory (peaks within about 7% of the Phase 4 ones, mostly lower). Its cost shows only without a search: `tools/list` against a stub server fell from about 4,600 to 3,800 requests per second, p50 1.7 to 2.0 ms.
 
 ## Promoted Decisions
 

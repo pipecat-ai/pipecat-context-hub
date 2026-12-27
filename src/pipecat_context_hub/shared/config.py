@@ -341,7 +341,8 @@ class ServerConfig(BaseModel):
     shutdown_wait_secs: float = Field(
         default=_DEFAULT_SHUTDOWN_WAIT_SECS,
         description=(
-            "HTTP only: how long shutdown waits for running calls. "
+            "HTTP only: how long after a stop signal the process may still run, "
+            "for calls to finish and the index to close. "
             "Override via PIPECAT_HUB_SHUTDOWN_WAIT_SECS. 0 does not wait."
         ),
     )

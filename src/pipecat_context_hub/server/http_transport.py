@@ -6,6 +6,7 @@ Importing this module loads no models and opens no index.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import errno
 import ipaddress
@@ -20,18 +21,22 @@ import time
 import traceback
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from types import FrameType
-from typing import TYPE_CHECKING, Any
+from types import FrameType, TracebackType
+from typing import TYPE_CHECKING, Any, NoReturn
 
+import anyio
 import uvicorn
 from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
+from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+from starlette.responses import PlainTextResponse
 
 from pipecat_context_hub.server.transport import _run_atexit_bounded
-from pipecat_context_hub.shared.terminal import echo
+from pipecat_context_hub.services.retrieval.decompose import MAX_CONCEPTS
 
 if TYPE_CHECKING:
-    from starlette.types import ASGIApp, Receive, Scope, Send
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from pipecat_context_hub.server.search_limit import SearchLimit
     from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
@@ -43,13 +48,12 @@ MCP_PATH = "/mcp"
 _LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
 
 _BRACKETED_HOST = re.compile(r"\[(?P<address>[0-9a-f:.]+)\](?::(?P<port>[0-9]{1,5}))?")
-_NAMED_HOST = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?(?::(?P<port>[0-9]{1,5}))?")
+_NAMED_HOST = re.compile(r"(?P<name>[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?)(?::(?P<port>[0-9]{1,5}))?")
 
-# close(0) also fails when another thread holds the lock only briefly.
-_MIN_CLOSE_WAIT_SECS = 0.25
-# Closing Chroma itself can hang, past the wait close() was given.
-_CLOSE_HANG_SECS = 1.0
+# Kept back from running calls, so that the index can still be closed after them.
+_CLOSE_SECS = 0.25
 _ATEXIT_TIMEOUT_SECS = 1.0
+_INDEX_LEFT_OPEN = "Shutdown: index left open, the shutdown wait ran out."
 
 # One stop request can arrive twice: `uv run` forwards a signal that a supervisor
 # also sent to the whole process group (up to 0.2 s apart when measured).
@@ -60,48 +64,55 @@ _REPEAT_SIGNAL_SECS = 1.0
 # just as the server closes it.
 _KEEP_ALIVE_SECS = 75
 
+# A request's headers, and what else the parser may hold before it has a whole
+# event. The Host, Origin and body checks all run only after the headers end.
+_MAX_HEADER_BYTES = 64 * 1024
+
 # The port a client leaves out of Host and Origin, by scheme.
 _DEFAULT_PORT_SCHEMES = {"80": "http", "443": "https"}
 
-# Loggers of the MCP SDK and uvicorn that log a request's exception. Its text
-# can hold the query.
-_REQUEST_LOGGERS = (
-    "mcp.server._streamable_http_modern",
-    "mcp.server.runner",
-    "mcp.server.streamable_http",
-    "mcp.server.streamable_http_manager",
-    "mcp.shared.direct_dispatcher",
-    "mcp.shared.jsonrpc_dispatcher",
-    "uvicorn.error",
-)
+# Top-level loggers that log a request's exception. Its text can hold the query.
+_REQUEST_LOGGERS = ("mcp", "uvicorn")
 
 
 # -- bind and header rules -----------------------------------------------------
 
 
 def parse_allowed_host(value: str) -> str:
-    """Return *value* (``HOST[:PORT]``) lower-cased, or raise ``ValueError``.
+    """Return *value* (``HOST[:PORT]``) as clients send it, or raise ``ValueError``.
 
-    An IPv6 address needs brackets. A scheme, a path, ``*`` and an empty value
-    are invalid.
+    That is in lower case, with the port in plain decimal and an IPv6 address in
+    its short form. An IPv6 address needs brackets. A scheme, a path, ``*`` and
+    an empty value are invalid.
     """
     text = value.lower()
-    match = _BRACKETED_HOST.fullmatch(text) or _NAMED_HOST.fullmatch(text)
-    valid = match is not None
-    if match is not None:
-        if "address" in match.re.groupindex:
-            try:
-                ipaddress.IPv6Address(match["address"])
-            except ValueError:
-                valid = False
-        if match["port"] is not None and not 0 < int(match["port"]) <= 65535:
-            valid = False
-    if not valid:
+    try:
+        if match := _BRACKETED_HOST.fullmatch(text):
+            name = f"[{_short_ipv6(match['address'])}]"
+        elif match := _NAMED_HOST.fullmatch(text):
+            name = match["name"]
+        else:
+            raise ValueError
+        if match["port"] is None:
+            return name
+        port = int(match["port"])
+        if not 0 < port <= 65535:
+            raise ValueError
+    except ValueError:
         raise ValueError(
             f"Invalid --allowed-host {value!r}: use HOST or HOST:PORT, with brackets "
             "around an IPv6 address, and no scheme, path or '*'."
-        )
-    return text
+        ) from None
+    return f"{name}:{port}"
+
+
+def _short_ipv6(text: str) -> str:
+    address = ipaddress.IPv6Address(text)
+    if address.ipv4_mapped is None:
+        return str(address)
+    # Python 3.13 writes ::ffff:192.0.2.1, but browsers send ::ffff:c000:201.
+    high, low = divmod(int(address.ipv4_mapped), 0x10000)
+    return f"::ffff:{high:x}:{low:x}"
 
 
 def is_loopback(host: str) -> bool:
@@ -117,12 +128,23 @@ def is_loopback(host: str) -> bool:
     return address == ipaddress.IPv6Address("::1")
 
 
-def bind_error(host: str, allowed_hosts: Sequence[str]) -> str | None:
-    """Why ``serve`` must not bind *host*, or ``None`` if it may."""
-    if is_loopback(host) or allowed_hosts:
+def non_loopback_addresses(sockets: Sequence[socket.socket]) -> list[str]:
+    """The addresses *sockets* are bound to that other machines may reach."""
+    addresses = [str(sock.getsockname()[0]) for sock in sockets]
+    return [address for address in addresses if not is_loopback(address)]
+
+
+def bind_error(host: str, allowed_hosts: Sequence[str], exposed: Sequence[str] = ()) -> str | None:
+    """Why ``serve`` must not listen on *host*, or ``None`` if it may.
+
+    Asked again once *host* is bound, with its :func:`non_loopback_addresses`:
+    even ``localhost`` is whatever the machine's name lookup says.
+    """
+    if allowed_hosts or (is_loopback(host) and not exposed):
         return None
+    where = f"{host!r} ({', '.join(exposed)})" if exposed else repr(host)
     return (
-        f"Refusing to listen on {host!r}: it is not a loopback address, so name the "
+        f"Refusing to listen on {where}: it is not a loopback address, so name the "
         "host clients will use with --allowed-host HOST[:PORT], or bind 127.0.0.1."
     )
 
@@ -158,16 +180,22 @@ def build_transport_security(host: str, allowed_hosts: Sequence[str]) -> Transpo
     )
 
 
-def fold_host_case(app: ASGIApp) -> ASGIApp:
-    """*app*, given ``Host`` and ``Origin`` in lower case.
+def check_host_headers(app: ASGIApp) -> ASGIApp:
+    """*app*, given one ``Host`` and at most one ``Origin``, in lower case.
 
-    Host names ignore case, but the SDK compares these headers exactly with the
-    lower-case lists of :func:`build_transport_security`, and some clients (curl
-    among them) send the name as the user typed it.
+    The SDK reads only the first of repeated headers, so a second could carry a
+    value it would refuse. It also compares them exactly with the lower-case
+    lists of :func:`build_transport_security`, but host names ignore case, and
+    some clients (curl among them) send the name as the user typed it.
     """
 
-    async def folded(scope: Scope, receive: Receive, send: Send) -> None:
+    async def checked(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
+            names = [name for name, _ in scope["headers"]]
+            if names.count(b"host") > 1 or names.count(b"origin") > 1:
+                refusal = PlainTextResponse("Repeated Host or Origin header", status_code=400)
+                await refusal(scope, receive, send)
+                return
             headers = [
                 (name, value.lower() if name in (b"host", b"origin") else value)
                 for name, value in scope["headers"]
@@ -175,7 +203,76 @@ def fold_host_case(app: ASGIApp) -> ASGIApp:
             scope = {**scope, "headers": headers}
         await app(scope, receive, send)
 
-    return folded
+    return checked
+
+
+def _disconnect_cancels(scope: Scope) -> bool:
+    """Whether the SDK serves *scope* with MCP 2026-07-28 or later.
+
+    The rule by which its session manager picks the protocol.
+    """
+    if scope["type"] != "http":
+        return False
+    header = MCP_PROTOCOL_VERSION_HEADER.encode()
+    version = next((value for name, value in scope["headers"] if name == header), None)
+    return version is not None and version.decode("latin-1") not in HANDSHAKE_PROTOCOL_VERSIONS
+
+
+def cancel_on_disconnect(app: ASGIApp) -> ASGIApp:
+    """*app*, cancelled when the client of an MCP 2026-07-28 request goes away.
+
+    That protocol makes a disconnect a cancellation; earlier ones say it is not
+    one. The SDK notices it only on a response it streams, not on a JSON one.
+    """
+
+    async def watched(scope: Scope, receive: Receive, send: Send) -> None:
+        if not _disconnect_cancels(scope):
+            await app(scope, receive, send)
+            return
+        body_read = anyio.Event()
+        gone = anyio.Event()
+        answered = False
+        failure: Exception | None = None
+
+        def leave() -> None:
+            gone.set()
+            if not answered:
+                tasks.cancel_scope.cancel()
+
+        async def read() -> Message:
+            if body_read.is_set():  # `watch` reads from now on
+                await gone.wait()
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                leave()
+            elif not message.get("more_body", False):
+                body_read.set()
+            return message
+
+        async def write(message: Message) -> None:
+            nonlocal answered
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                answered = True
+            await send(message)
+
+        async def watch() -> None:
+            await body_read.wait()
+            while (await receive())["type"] != "http.disconnect":
+                pass
+            leave()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(watch)
+            try:
+                await app(scope, read, write)
+            except Exception as exc:  # raised below, not inside an ExceptionGroup
+                failure = exc
+            tasks.cancel_scope.cancel()
+        if failure is not None and (answered or not gone.is_set()):
+            raise failure
+
+    return watched
 
 
 def bind_sockets(host: str, port: int) -> list[socket.socket]:
@@ -228,139 +325,176 @@ def bind_sockets(host: str, port: int) -> list[socket.socket]:
 def default_pool_size(max_searches: int) -> int:
     """Threads for the loop's default executor.
 
-    A five-concept search can use 10 at once (five embeddings, then ten index
-    reads); the other 8 are for ``get_doc`` and ``get_example``.
+    A search reads the index twice for each of its concepts, all at once; the
+    other 8 threads are for ``get_doc`` and ``get_example``.
     """
-    return 10 * max_searches + 8
+    return 2 * MAX_CONCEPTS * max_searches + 8
 
 
 # -- shutdown ------------------------------------------------------------------
 
 
-def _exit_now(code: int) -> None:
-    """End the process without joining worker threads."""
+_exiting = threading.Lock()
+
+
+def _exit_now(code: int, warning: str | None = None) -> NoReturn:
+    """End the process without joining worker threads.
+
+    The first caller decides the exit code; any later one waits here for the end.
+    """
+    _exiting.acquire()
+    if warning is not None:
+        # Logged first in the time-limited step, because stderr can block.
+        atexit.register(logger.warning, warning)
     _run_atexit_bounded(_ATEXIT_TIMEOUT_SECS)
     os._exit(code)
 
 
-class ShutdownSignals:
-    """SIGTERM and SIGINT for the whole life of an HTTP server.
+def _ignore_signal(_sig: int, _frame: FrameType | None) -> None:
+    """Without a Python handler, Python does not write the wakeup descriptor."""
 
-    The first signal is recorded and passed on to the server; a later one exits
-    at once, unless it comes so soon that it is the same request twice. These handlers stay in place while uvicorn serves, so nothing is
-    captured and raised again afterwards.
+
+class ShutdownSignals:
+    """SIGTERM and SIGINT, and the one shutdown deadline of an HTTP server.
+
+    The first signal starts the deadline and asks the server to stop. At the
+    deadline, or at a later signal, the process exits, whatever it is doing;
+    a signal that comes very soon is the same request twice.
+
+    A thread does all this. The main thread runs signal handlers only between
+    Python instructions, so a model load or an index open would hold them up.
     """
 
-    def __init__(self) -> None:
-        self._received_at: float | None = None
-        self._exiting = False
-        self._server: uvicorn.Server | None = None
+    def __init__(self, wait_secs: float) -> None:
+        self.wait_secs = min(wait_secs, threading.TIMEOUT_MAX)
+        self._deadline: float | None = None
+        self._exit_code = 0
+        self._on_stop: Callable[[], object] | None = None
         self._previous: dict[int, Any] = {}
+        self._previous_fd = -1
+        self._sender: socket.socket | None = None
 
     def install(self) -> None:
-        """Put the handlers in place. Main thread only."""
+        """Take over both signals. Main thread only."""
+        receiver, self._sender = socket.socketpair()
+        self._sender.setblocking(False)
+        threading.Thread(
+            target=self._watch, args=(receiver,), name="hub-shutdown", daemon=True
+        ).start()
+        self._previous_fd = self._claim_wakeup_fd(self._sender)
         for sig in (signal.SIGINT, signal.SIGTERM):
-            previous = signal.signal(sig, self._handle)
-            self._previous.setdefault(sig, previous)
+            self._previous[sig] = signal.signal(sig, _ignore_signal)
 
     def uninstall(self) -> None:
-        """Put back the handlers :meth:`install` replaced."""
+        """Put back what :meth:`install` replaced, and drop the deadline."""
         while self._previous:
             sig, previous = self._previous.popitem()
             signal.signal(sig, previous if previous is not None else signal.SIG_DFL)
+        if self._sender is not None:
+            signal.set_wakeup_fd(self._previous_fd)
+            self._sender.close()
+            self._sender = None
 
     @property
     def requested(self) -> bool:
-        """Whether a shutdown signal has arrived."""
-        return self._received_at is not None
+        """Whether shutdown has begun."""
+        return self._deadline is not None
 
-    @property
-    def received_at(self) -> float | None:
-        """``time.monotonic()`` of the first signal."""
-        return self._received_at
+    def remaining(self) -> float:
+        """Seconds until the process ends: all of the wait before shutdown begins."""
+        if self._deadline is None:
+            return self.wait_secs
+        return max(self._deadline - time.monotonic(), 0.0)
 
-    def attach(self, server: uvicorn.Server) -> None:
-        """Pass signals on to *server*, including one that already arrived."""
-        self._server = server
+    def attach(self, on_stop: Callable[[], object]) -> None:
+        """Call *on_stop* from the thread when shutdown begins, or now if it has.
+
+        A signal at this very moment can call it twice. Main thread only, with
+        the event loop running.
+        """
+        self._on_stop = on_stop
+        if self._sender is not None:
+            self._claim_wakeup_fd(self._sender)  # asyncio took it on Windows
         if self.requested:
-            server.handle_exit(signal.SIGTERM, None)
+            on_stop()
 
-    def _handle(self, sig: int, frame: FrameType | None) -> None:
-        if self._received_at is None:
-            self._received_at = time.monotonic()
-            if self._server is not None:
-                self._server.handle_exit(sig, frame)
-            return
-        if time.monotonic() - self._received_at < _REPEAT_SIGNAL_SECS:
-            return
-        if self._exiting:
-            os._exit(0)
-        self._exiting = True
-        # Not through logging: this handler may have interrupted a log call, or a
-        # write to stderr, which then raises rather than nests.
-        with contextlib.suppress(Exception):
-            echo("pipecat-context-hub: second signal, exiting without waiting.", err=True)
-        _exit_now(0)
+    def fail(self) -> None:
+        """Begin shutdown without a signal, and make a forced exit report failure."""
+        self._exit_code = 1
+        if self._sender is not None and not self.requested:
+            self._sender.send(bytes([signal.SIGTERM]))
+
+    @staticmethod
+    def _claim_wakeup_fd(sender: socket.socket) -> int:
+        return signal.set_wakeup_fd(sender.fileno(), warn_on_full_buffer=False)
+
+    def _watch(self, receiver: socket.socket) -> None:
+        began: float | None = None
+        warning = _INDEX_LEFT_OPEN
+        with receiver:
+            while True:
+                left = None if began is None else self.remaining()
+                if left == 0:
+                    break
+                receiver.settimeout(left)
+                try:
+                    received = receiver.recv(1)
+                except TimeoutError:
+                    continue
+                if not received:
+                    return
+                if received[0] not in (signal.SIGINT, signal.SIGTERM):
+                    continue
+                now = time.monotonic()
+                if began is None:
+                    began = now
+                    self._deadline = now + self.wait_secs
+                    if self._on_stop is not None:
+                        with contextlib.suppress(Exception):
+                            self._on_stop()
+                elif now - began >= _REPEAT_SIGNAL_SECS:
+                    warning = "Shutdown: second signal, exiting without waiting."
+                    break
+        _exit_now(self._exit_code, warning)
 
 
 class _HubServer(uvicorn.Server):
-    def __init__(self, config: uvicorn.Config, on_exit: Callable[[], None]) -> None:
-        super().__init__(config)
-        self._on_exit = on_exit
-
     @contextlib.contextmanager
     def capture_signals(self) -> Iterator[None]:
-        # ShutdownSignals keeps the handlers: uvicorn's own raise each captured
-        # signal again after serving, which would look like a second one.
-        yield
-
-    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
-        self._on_exit()
-        # sse-starlette patches the base method to end open event streams.
-        super().handle_exit(sig, frame)
+        yield  # ShutdownSignals keeps them
 
 
-class _WithoutExceptionText(logging.Filter):
-    """Keep an exception's type and frames, drop its message."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if record.exc_info and record.exc_info[0] is not None:
-            kind, _value, trace = record.exc_info
-            frames = "".join(traceback.format_tb(trace)).rstrip()
-            record.msg = f"{record.getMessage()} [{kind.__name__}]\n{frames}"
-            record.args = ()
-            record.exc_info = None
-            record.exc_text = None
-        return True
+def _without_message(kind: type[BaseException] | None, trace: TracebackType | None) -> str:
+    frames = "".join(traceback.format_tb(trace))
+    return f"Traceback (most recent call last):\n{frames}{kind.__name__ if kind else None}"
 
 
-_WITHOUT_EXCEPTION_TEXT = _WithoutExceptionText()
+def _drop_exception_messages() -> None:
+    """Log the SDK's and uvicorn's exceptions as a type and frames, with no message.
 
-
-async def _close_index(index_store: ReopeningIndexStore, wait_secs: float) -> bool:
-    """``index_store.close(wait_secs)`` in its own thread, so signals are seen.
-
-    Not the default executor, whose threads may all be busy.
+    Done where records are made, so it holds for every logger of theirs and
+    every handler, whenever either is added.
     """
-    loop = asyncio.get_running_loop()
-    result: asyncio.Future[bool] = loop.create_future()
+    make_record = logging.getLogRecordFactory()
 
-    def settle(closed: bool) -> None:
-        if not result.done():
-            result.set_result(closed)
+    def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+        record: logging.LogRecord = make_record(*args, **kwargs)
+        if record.exc_info and record.name.partition(".")[0] in _REQUEST_LOGGERS:
+            # Formatters append exc_text as it is, in place of the exception.
+            record.exc_text = _without_message(record.exc_info[0], record.exc_info[2])
+            record.exc_info = None
+        return record
 
-    def close() -> None:
-        closed = False
-        try:
-            closed = index_store.close(wait_secs)
-        except Exception as exc:
-            logger.warning("Closing the index failed: %s", type(exc).__name__)
-        with contextlib.suppress(RuntimeError):  # the loop has already gone
-            loop.call_soon_threadsafe(settle, closed)
+    logging.setLogRecordFactory(factory)
 
-    threading.Thread(target=close, name="hub-index-close", daemon=True).start()
-    done, _ = await asyncio.wait({result}, timeout=wait_secs + _CLOSE_HANG_SECS)
-    return bool(done) and result.result()
+
+def _log_loop_error(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+    """Replaces asyncio's report, which prints exception messages and task results."""
+    error = context.get("exception")
+    if error is None:
+        logger.error("asyncio: %s", context["message"])
+    else:
+        logger.error("asyncio: %s", _without_message(type(error), error.__traceback__))
 
 
 async def _serve(
@@ -371,12 +505,16 @@ async def _serve(
     search_limit: SearchLimit,
     index_store: ReopeningIndexStore,
     signals: ShutdownSignals,
-    shutdown_wait_secs: float,
-) -> None:
+) -> NoReturn:
     loop = asyncio.get_running_loop()
+    loop.set_exception_handler(_log_loop_error)
     loop.set_default_executor(
         ThreadPoolExecutor(max_workers=default_pool_size(search_limit.max_running))
     )
+
+    def calls_remaining() -> float:
+        return max(signals.remaining() - _CLOSE_SECS, 0.0)
+
     failed = False
     if not signals.requested:
         app = server.streamable_http_app(
@@ -386,65 +524,60 @@ async def _serve(
             transport_security=security,
         )
         config = uvicorn.Config(
-            fold_host_case(app),
+            check_host_headers(cancel_on_disconnect(app)),
+            # httptools, uvicorn's first choice, puts no limit on headers.
+            http="h11",
+            h11_max_incomplete_event_size=_MAX_HEADER_BYTES,
             # No log config: keep the hub's terminal-safe handlers.
             log_config=None,
             access_log=False,
             ws="none",
             lifespan="on",
             timeout_keep_alive=_KEEP_ALIVE_SECS,
-            # Typed as int; a fraction works.
-            timeout_graceful_shutdown=shutdown_wait_secs,  # type: ignore[arg-type]
+            # uvicorn types this as int, but only passes it to asyncio.wait_for,
+            # which takes a float.
+            timeout_graceful_shutdown=calls_remaining(),  # type: ignore[arg-type]
         )
+        http = _HubServer(config)
         stop = asyncio.Event()
 
-        def on_exit() -> None:
+        def stop_serving() -> None:
             search_limit.stop()
-            loop.call_soon_threadsafe(stop.set)
+            # sse-starlette patches this method to end open event streams.
+            http.handle_exit(signal.SIGTERM, None)
+            stop.set()
 
-        http = _HubServer(config, on_exit)
-        signals.attach(http)
+        signals.attach(lambda: loop.call_soon_threadsafe(stop_serving))
         serving = asyncio.create_task(http.serve(sockets=sockets), name="hub-http-serve")
         stopping = asyncio.create_task(stop.wait(), name="hub-http-stop")
         listening = asyncio.create_task(_log_when_listening(http, sockets))
         await asyncio.wait({serving, stopping}, return_when=asyncio.FIRST_COMPLETED)
         listening.cancel()
-        received_at = signals.received_at
-        if not serving.done() and received_at is not None:
-            # uvicorn waits for closing connections without a timeout.
-            remaining = received_at + shutdown_wait_secs - time.monotonic()
-            await asyncio.wait({serving}, timeout=max(remaining, 0.0))
+        # uvicorn also waits for closing connections, without a timeout.
+        await asyncio.wait({serving}, timeout=calls_remaining())
         error = serving.exception() if serving.done() else None
         if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
             logger.error("Another server took the port while this one was starting.")
         elif error is not None:
             logger.error("The HTTP server failed: %s: %s", type(error).__name__, error)
         failed = error is not None or not signals.requested
-        if failed and error is None:
-            logger.error("The HTTP server stopped before any shutdown signal.")
-
-    received_at = signals.received_at
-    deadline = (time.monotonic() if received_at is None else received_at) + shutdown_wait_secs
-
-    def remaining_secs() -> float:
-        return max(deadline - time.monotonic(), 0.0)
+        if failed:
+            if error is None:
+                logger.error("The HTTP server stopped before any shutdown signal.")
+            signals.fail()
 
     closed = False
     # A search between two index reads holds no index handle, so close only
     # once every search has ended.
-    if await search_limit.drain(remaining_secs()):
-        closed = await _close_index(index_store, max(remaining_secs(), _MIN_CLOSE_WAIT_SECS))
+    if await search_limit.drain(calls_remaining()):
+        # Blocks the loop, which has nothing left to do.
+        try:
+            closed = index_store.close(signals.remaining())
+        except Exception as exc:
+            logger.warning("Closing the index failed: %s", type(exc).__name__)
     if closed:
         logger.info("Shutdown: index closed.")
-    else:
-        logger.warning("Shutdown: index left open, a call was still running.")
-
-    for sock in sockets:
-        sock.close()
-    for handler in logging.getLogger().handlers:
-        with contextlib.suppress(Exception):
-            handler.flush()
-    _exit_now(1 if failed else 0)
+    _exit_now(1 if failed else 0, None if closed else _INDEX_LEFT_OPEN)
 
 
 async def _log_when_listening(http: uvicorn.Server, sockets: list[socket.socket]) -> None:
@@ -465,17 +598,15 @@ def serve_http(
     search_limit: SearchLimit,
     index_store: ReopeningIndexStore,
     signals: ShutdownSignals,
-    shutdown_wait_secs: float,
 ) -> None:
     """Serve *server* over stateless HTTP until a signal, then end the process.
 
-    One deadline, *shutdown_wait_secs* after the first signal, covers the open
-    requests, the running searches and the index close. The process then exits
-    with ``os._exit`` (0, or 1 if the HTTP server failed), because worker threads
-    can be stuck for minutes and returning would join them.
+    The deadline of *signals* covers the open requests, the running searches and
+    the index close. The process then exits with ``os._exit`` (0, or 1 if the
+    HTTP server failed), because worker threads can be stuck for minutes and
+    returning would join them.
     """
-    for name in _REQUEST_LOGGERS:
-        logging.getLogger(name).addFilter(_WITHOUT_EXCEPTION_TEXT)
+    _drop_exception_messages()
     # Its only INFO message is "Terminating session: None", once per request.
     noisy = logging.getLogger("mcp.server.streamable_http")
     if noisy.getEffectiveLevel() == logging.INFO:
@@ -488,6 +619,5 @@ def serve_http(
             search_limit=search_limit,
             index_store=index_store,
             signals=signals,
-            shutdown_wait_secs=shutdown_wait_secs,
         )
     )

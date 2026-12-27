@@ -207,25 +207,30 @@ Risks:
 - work that continues after its client has gone
 - disclosure through tool results: everything indexed, private repos included,
   and `get_hub_status`, which returns the names of the configured and indexed
-  repos and the index path (by default it holds the user's home directory and
-  so the account name)
+  repos and the full index path (by default `.pipecat-context-hub` in the user's
+  home directory, so the path shows where that is and usually the account name)
 
 Current controls:
 
 - binds `127.0.0.1` by default; a non-loopback address needs `--allowed-host`
-  and logs a warning
-- `Host` and `Origin` are checked on every request (421 and 403), which covers
-  DNS rebinding. A request with no `Origin` is accepted
+  and logs a warning. The addresses actually bound decide, not the name
+- `Host` and `Origin` are checked on every request to `/mcp` (421 and 403), which
+  covers DNS rebinding. A request with no `Origin` is accepted. A request to any
+  path that repeats either header is refused with 400. Other paths answer 404, or
+  307 for `/mcp/`, without that check, because they reach no tool and no data
 - the transport, address and port are command options only, so a config file
   cannot turn a stdio server into an HTTP one
-- request bodies over 4 MiB are refused with 413 (the SDK's limit)
+- a connection's unfinished headers may take 64 KiB, then it is closed; request
+  bodies over 4 MiB are refused with 413 (the SDK's limit)
 - searches and reranks running at once are capped; a search that gets no slot
   in time is turned away
 - a search keeps its slot until its threads end, so a disconnect cannot start
-  more work than the cap. The abandoned search still runs to the end
-- one shutdown deadline, and the index is not closed under a running read
+  more work than the cap. A disconnect cancels the call of an MCP 2026-07-28
+  client; an older client's abandoned search still runs to the end
+- one shutdown deadline, counted from the stop signal, that holds during startup
+  too; the index is not closed under a running read
 - uvicorn's access log is off, and exception messages, which can hold query
-  text, are removed from the SDK's and uvicorn's request logs
+  text, are removed from everything the SDK, uvicorn and asyncio log
 
 Not mitigated:
 

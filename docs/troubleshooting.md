@@ -166,7 +166,10 @@ The options and limits are in [the command-line guide](cli.md#serving-over-http)
 - **`Another server took the port while this one was starting.`** — two hubs
   were started on one port at about the same time. Keep one.
 - **`Refusing to listen on '…'`** — the address is not a loopback one. Add
-  `--allowed-host`, or bind `127.0.0.1`.
+  `--allowed-host`, or bind `127.0.0.1`. For `localhost`, the message shows the
+  network address that this machine's name lookup gives.
+- **A client gets 400** — the request repeats its `Host` or `Origin` header, its
+  headers are over 64 KiB, or it is not valid HTTP or MCP.
 - **A client gets 421** — its `Host` header is not listed. Pass the host name the
   client uses (behind a proxy, the public one) with `--allowed-host`.
 - **A client gets 403** — the request has an `Origin` header that is not listed,
@@ -176,10 +179,12 @@ The options and limits are in [the command-line guide](cli.md#serving-over-http)
   settings in [configuration.md](configuration.md).
 - **A client stops connecting after `install`** — `install` replaced its HTTP
   entry with a stdio one. Add the URL again.
-- **Ctrl-C does not stop it at once** — it is waiting for running calls, for at
-  most the shutdown wait. Press Ctrl-C again after a second to exit now.
-- **`Shutdown: index left open, a call was still running.`** — a call outlasted
-  the shutdown wait, so the process exited without closing the index under it.
+- **Ctrl-C does not stop it at once** — it is waiting for running calls or for
+  models to load, for at most the shutdown wait. Press Ctrl-C again after a second
+  to exit now.
+- **`Shutdown: index left open, the shutdown wait ran out.`** — a call, the
+  startup or the index close outlasted the shutdown wait, so the process exited
+  without closing the index. The server only reads the index, so nothing is lost.
 
 ## Windows
 

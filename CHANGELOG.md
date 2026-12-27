@@ -16,11 +16,13 @@ This changelog retains repository and Context Hub package history.
 - **`serve --transport http`** serves MCP over stateless HTTP at `/mcp`, so one process can serve
   many clients, for both MCP 2026-07-28 and older handshake-based clients. It listens on
   `127.0.0.1:8000` by default, always checks `Host` and `Origin`, needs `--allowed-host` for a
-  non-loopback address, limits how many searches run at once, and has **no authentication or TLS**.
+  non-loopback address, limits the size of requests and how many searches run at once, and has
+  **no authentication or TLS**.
   stdio stays the default, with the same commands and tool output. On every transport, the reranker
-  now works in smaller batches to use less memory, index reads no longer block the event loop, and
-  `get_hub_status` no longer counts the whole index on every call.
-  `uvicorn` and `starlette` are now direct dependencies, and the `mcp` floor is 2.2. See
+  now works in smaller batches to use less memory, index reads no longer block the event loop,
+  `get_hub_status` no longer counts the whole index on every call, and a search during which a
+  `refresh` finishes asks the agent to retry instead of mixing two indexes.
+  `uvicorn`, `starlette` and `h11` are now direct dependencies, and the `mcp` floor is 2.2. See
   "Serving over HTTP" in `docs/cli.md`.
 
 ### Security

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import signal
 import socket
 import subprocess
@@ -17,16 +19,20 @@ from mcp.server.transport_security import (
 )
 from starlette.requests import Request
 
+from pipecat_context_hub.server import http_transport
 from pipecat_context_hub.server.http_transport import (
     ShutdownSignals,
     bind_error,
     bind_sockets,
     build_transport_security,
+    cancel_on_disconnect,
+    check_host_headers,
     default_pool_size,
-    fold_host_case,
     is_loopback,
+    non_loopback_addresses,
     parse_allowed_host,
 )
+from pipecat_context_hub.services.retrieval.decompose import MAX_CONCEPTS
 
 
 def test_import_loads_no_models_and_no_index() -> None:
@@ -53,6 +59,12 @@ def test_import_loads_no_models_and_no_index() -> None:
         ("192.168.1.20", "192.168.1.20"),
         ("[2001:DB8::1]", "[2001:db8::1]"),
         ("[::1]:8443", "[::1]:8443"),
+        # What clients send: a plain port and the short form of an IPv6 address.
+        ("hub.example.com:08443", "hub.example.com:8443"),
+        ("[2001:0db8:0:0:0:0:0:1]:08000", "[2001:db8::1]:8000"),
+        ("[2001:db8:0:0:1:0:0:1]", "[2001:db8::1:0:0:1]"),
+        ("[::ffff:192.0.2.1]", "[::ffff:c000:201]"),
+        ("[0:0:0:0:0:ffff:c000:0201]:443", "[::ffff:c000:201]:443"),
     ],
 )
 def test_parse_allowed_host_accepts(value: str, normalised: str) -> None:
@@ -72,6 +84,10 @@ def test_parse_allowed_host_accepts(value: str, normalised: str) -> None:
         "::1",
         "2001:db8::1",
         "hub.example.com:abc",
+        "hub.example.com:0",
+        "hub.example.com:65536",
+        "[2001:db8::1::2]",
+        "[192.0.2.1]",
     ],
 )
 def test_parse_allowed_host_rejects(value: str) -> None:
@@ -94,6 +110,36 @@ def test_other_binds_need_an_allowed_host(host: str) -> None:
     assert message is not None
     assert "--allowed-host" in message
     assert bind_error(host, ["hub.example.com"]) is None
+
+
+class _Bound:
+    def __init__(self, address: str) -> None:
+        self._address = address
+
+    def getsockname(self) -> tuple[str, int]:
+        return self._address, 8000
+
+
+@pytest.mark.parametrize(
+    ("addresses", "exposed"),
+    [
+        (["127.0.0.1", "::1"], []),
+        (["192.168.1.20"], ["192.168.1.20"]),
+        (["127.0.0.1", "2001:db8::1"], ["2001:db8::1"]),
+    ],
+)
+def test_a_loopback_name_is_judged_by_the_addresses_it_bound(
+    addresses: list[str], exposed: list[str]
+) -> None:
+    bound = non_loopback_addresses([_Bound(address) for address in addresses])  # type: ignore[misc]
+    assert bound == exposed
+
+    message = bind_error("localhost", [], bound)
+
+    assert (message is None) == (not exposed)
+    if message is not None:
+        assert exposed[0] in message and "--allowed-host" in message
+    assert bind_error("localhost", ["hub.example.com"], bound) is None
 
 
 async def _status(settings: TransportSecuritySettings, host: str, origin: str | None = None) -> int:
@@ -223,14 +269,245 @@ async def test_host_and_origin_are_compared_without_case() -> None:
         (b"mcp-name", b"Keep-Case"),
     ]
     scope = {"type": "http", "method": "POST", "headers": headers}
-    await fold_host_case(app)(scope, None, None)  # type: ignore[arg-type]
-    await fold_host_case(app)({"type": "lifespan"}, None, None)  # type: ignore[arg-type]
+    await check_host_headers(app)(scope, None, None)  # type: ignore[arg-type]
+    await check_host_headers(app)({"type": "lifespan"}, None, None)  # type: ignore[arg-type]
 
     middleware = TransportSecurityMiddleware(settings)
     assert await middleware.validate_request(Request(seen[0]), is_post=True) is None
     assert (b"mcp-name", b"Keep-Case") in seen[0]["headers"]
     assert scope["headers"] is headers and headers[0] == (b"host", b"MyMac.local:8000")
     assert seen[1] == {"type": "lifespan"}
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/other"])
+@pytest.mark.parametrize(
+    ("hosts", "origins", "status"),
+    [
+        (["localhost"], [], 200),
+        (["localhost"], ["http://localhost"], 200),
+        ([], [], 200),  # the SDK refuses a missing Host itself
+        (["localhost"], ["http://localhost", "http://evil.example.com"], 400),
+        (["localhost"], ["http://evil.example.com", "http://localhost"], 400),
+        (["localhost"], ["http://localhost", "http://localhost"], 400),
+        (["localhost", "evil.example.com"], [], 400),
+        (["evil.example.com", "localhost"], [], 400),
+    ],
+)
+async def test_repeated_host_or_origin_is_refused(
+    path: str, hosts: list[str], origins: list[str], status: int
+) -> None:
+    statuses: list[int] = []
+
+    async def app(_scope: Any, _receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    async def send(message: Any) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+
+    headers = [(b"host", value.encode()) for value in hosts]
+    headers += [(b"origin", value.encode()) for value in origins]
+    scope = {"type": "http", "method": "POST", "path": path, "headers": headers}
+
+    await check_host_headers(app)(scope, None, send)  # type: ignore[arg-type]
+
+    assert statuses == [status]
+
+
+class _Client:
+    """The server's side of one request, whose client sends a body and may leave."""
+
+    def __init__(self, version: str | None, body_parts: int) -> None:
+        headers = [] if version is None else [(b"mcp-protocol-version", version.encode())]
+        self.scope: Any = {"type": "http", "method": "POST", "headers": headers}
+        self.sent: list[str] = []
+        self.left = asyncio.Event()
+        self._parts = body_parts
+        self._part = 0
+
+    async def receive(self) -> Any:
+        if self._part < self._parts:
+            self._part += 1
+            return {"type": "http.request", "body": b"x", "more_body": self._part < 2}
+        await self.left.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(self, message: Any) -> None:
+        self.sent.append(message["type"])
+
+
+_NOT_CANCELLED = [None, "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+_CANCELLED = ["2026-07-28", "2099-01-01"]
+
+
+class _App:
+    """Reads the body, works until told, then answers."""
+
+    def __init__(self) -> None:
+        self.working = asyncio.Event()
+        self.finish = asyncio.Event()
+        self.answered = asyncio.Event()
+        self.end = asyncio.Event()
+        self.outcome = "running"
+
+    async def __call__(self, _scope: Any, receive: Any, send: Any) -> None:
+        try:
+            while (message := await receive()).get("more_body"):
+                pass
+            if message["type"] == "http.disconnect":
+                raise RuntimeError("client left during the body")
+            self.working.set()
+            await self.finish.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"x"})
+            self.answered.set()
+            await self.end.wait()
+            self.outcome = "finished"
+        except asyncio.CancelledError:
+            self.outcome = "cancelled"
+            raise
+
+
+@pytest.mark.parametrize("leaves", ["never", "during the body", "while working", "once answered"])
+@pytest.mark.parametrize("version", [*_NOT_CANCELLED, *_CANCELLED])
+async def test_a_disconnect_cancels_only_what_the_new_protocol_says(
+    version: str | None, leaves: str
+) -> None:
+    cancels = version in _CANCELLED
+    client = _Client(version, body_parts=1 if leaves == "during the body" else 2)
+    app = _App()
+    before = asyncio.all_tasks()
+    request = asyncio.ensure_future(
+        cancel_on_disconnect(app)(client.scope, client.receive, client.send)
+    )
+
+    async def settle() -> None:
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    if leaves == "during the body":
+        client.left.set()
+        if cancels:
+            await asyncio.wait_for(request, 5)
+        else:
+            with pytest.raises(RuntimeError, match="during the body"):
+                await asyncio.wait_for(request, 5)
+        assert client.sent == []
+        assert asyncio.all_tasks() == before
+        return
+
+    await asyncio.wait_for(app.working.wait(), 5)
+    if leaves == "while working":
+        client.left.set()
+        await settle()
+    app.finish.set()
+    if leaves == "while working" and cancels:
+        await asyncio.wait_for(request, 5)
+        assert app.outcome == "cancelled"
+        assert client.sent == []
+    else:
+        await asyncio.wait_for(app.answered.wait(), 5)
+        if leaves == "once answered":
+            client.left.set()
+            await settle()
+        app.end.set()
+        await asyncio.wait_for(request, 5)
+        assert app.outcome == "finished"
+        assert client.sent == ["http.response.start", "http.response.body"]
+    assert asyncio.all_tasks() == before
+
+
+@pytest.mark.parametrize("version", ["2025-11-25", "2026-07-28"])
+async def test_the_disconnect_watch_passes_on_errors_and_cancellation(version: str) -> None:
+    async def failing(_scope: Any, receive: Any, _send: Any) -> None:
+        await receive()
+        raise RuntimeError("as raised")
+
+    client = _Client(version, body_parts=2)
+    with pytest.raises(RuntimeError, match="^as raised$"):
+        await cancel_on_disconnect(failing)(client.scope, client.receive, client.send)
+
+    app, client = _App(), _Client(version, body_parts=2)
+    request = asyncio.ensure_future(
+        cancel_on_disconnect(app)(client.scope, client.receive, client.send)
+    )
+    await asyncio.wait_for(app.working.wait(), 5)
+    request.cancel()  # as uvicorn does when its shutdown wait runs out
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(request, 5)
+    assert app.outcome == "cancelled"
+
+
+def _raise_with_marker() -> None:
+    # Joined here, because a logged frame shows its source line.
+    raise RuntimeError("-".join(["MARKER", "TEXT"]))
+
+
+@pytest.mark.parametrize("handler_added", ["before", "after"])
+@pytest.mark.parametrize(
+    ("name", "redacted"),
+    [
+        ("mcp.server.runner", True),
+        ("mcp.shared.dispatcher", True),
+        ("mcp.a_module_a_later_sdk_adds", True),
+        ("uvicorn.error", True),
+        ("uvicorn", True),
+        ("mcpx", False),
+        ("pipecat_context_hub.server.main", False),
+    ],
+)
+def test_library_loggers_never_log_an_exception_message(
+    name: str, redacted: bool, handler_added: str
+) -> None:
+    lines: list[str] = []
+
+    class Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            lines.append(self.format(record))
+
+    log, handler = logging.getLogger(name), Handler()
+    if handler_added == "before":
+        log.addHandler(handler)
+    http_transport._drop_exception_messages()
+    if handler_added == "after":
+        log.addHandler(handler)
+    try:
+        try:
+            _raise_with_marker()
+        except RuntimeError:
+            log.exception("handler for %r raised", "tools/call")
+    finally:
+        log.removeHandler(handler)
+
+    (line,) = lines
+    assert "handler for 'tools/call' raised" in line
+    assert "RuntimeError" in line and "in _raise_with_marker" in line
+    assert ("MARKER-TEXT" not in line) == redacted
+
+
+async def test_asyncio_reports_carry_no_exception_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Its own report holds the message twice: in the traceback and in the task's repr."""
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(http_transport._log_loop_error)
+    try:
+
+        async def fail() -> None:
+            _raise_with_marker()
+
+        asyncio.ensure_future(fail())  # never read, so asyncio reports it
+        await asyncio.sleep(0)
+        loop.call_soon(_raise_with_marker)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+
+    assert len(caplog.records) == 2
+    assert "RuntimeError" in caplog.text
+    assert "in _raise_with_marker" in caplog.text
+    assert "MARKER-TEXT" not in caplog.text
 
 
 def _holder(family: int, address: str) -> socket.socket:
@@ -294,26 +571,34 @@ def restore_signal_handlers() -> Iterator[None]:
 def test_shutdown_signals_record_the_first_signal(
     restore_signal_handlers: None, sig: signal.Signals
 ) -> None:
-    signals = ShutdownSignals()
+    before = signal.getsignal(sig)
+    signals = ShutdownSignals(60)
     signals.install()
-    assert not signals.requested
+    try:
+        assert not signals.requested
+        assert signals.remaining() == 60
 
-    signal.raise_signal(sig)
+        signal.raise_signal(sig)
 
-    assert signals.requested
+        deadline = time.monotonic() + 5
+        while not signals.requested and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert signals.requested
+        assert 50 < signals.remaining() < 60
+    finally:
+        signals.uninstall()
+    assert signal.getsignal(sig) is before
 
 
-@pytest.mark.parametrize(("searches", "threads"), [(1, 18), (8, 88), (20, 208)])
-def test_default_pool_holds_every_thread_of_five_concept_searches(
-    searches: int, threads: int
-) -> None:
-    assert default_pool_size(searches) == threads
+@pytest.mark.parametrize("searches", [1, 8, 20])
+def test_default_pool_holds_every_thread_of_the_widest_searches(searches: int) -> None:
+    assert default_pool_size(searches) == searches * MAX_CONCEPTS * 2 + 8
 
 
 # Runs `serve_http` around a server whose list_tools raises with request-like text
 # in the message, and an index that only records its close.
 _CHILD = """
-import logging, signal, sys, threading, time, urllib.request
+import hashlib, logging, signal, sys, threading, time, urllib.request
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 from mcp.server.lowlevel import Server
 from pipecat_context_hub.server import http_transport as t
@@ -328,31 +613,56 @@ class Store:
         return True
 
 port = int(sys.argv[1])
-store, signals, limit = Store(), t.ShutdownSignals(), SearchLimit(3, 1.0)
-signals.install()
+store, limit = Store(), SearchLimit(3, 1.0)
 
-def run(shutdown_wait_secs=5.0):
+def install(wait_secs=5.0):
+    global signals
+    signals = t.ShutdownSignals(wait_secs)
+    signals.install()
+
+def stop():
+    print(f"STOPPED-AT={time.time()}", file=sys.stderr, flush=True)
+    signal.raise_signal(signal.SIGTERM)
+
+def stop_when_listening():
+    def wait():
+        while True:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5)
+            except urllib.error.HTTPError:
+                break
+            except OSError:
+                time.sleep(0.05)
+        stop()
+    threading.Thread(target=wait, daemon=True).start()
+
+def native_call():
+    # No Python signal handler runs until it returns, as in a model load.
+    hashlib.pbkdf2_hmac("sha256", b"x", b"x", 400_000_000)
+
+def run():
     t.serve_http(
         Server("test", on_list_tools=list_tools),
         sockets=t.bind_sockets("127.0.0.1", port),
         security=t.build_transport_security("127.0.0.1", []),
         search_limit=limit, index_store=store, signals=signals,
-        shutdown_wait_secs=shutdown_wait_secs,
     )
 """
 
 
 def _run_child(script: str) -> tuple[int, str, float]:
+    """Its exit code, its log, and the seconds from its STOPPED-AT line to its end."""
     with _holder(socket.AF_INET, "127.0.0.1") as holder:
         port = holder.getsockname()[1]
-    started = time.monotonic()
     result = subprocess.run(
         [sys.executable, "-c", _CHILD + script, str(port)],
         capture_output=True,
         text=True,
         timeout=60,
     )
-    return result.returncode, result.stderr, time.monotonic() - started
+    _, found, rest = result.stderr.partition("STOPPED-AT=")
+    took = time.time() - float(rest.split("\n", 1)[0]) if found else 0.0
+    return result.returncode, result.stderr, took
 
 
 def test_a_server_that_cannot_start_closes_the_index_and_exits_1() -> None:
@@ -361,6 +671,7 @@ def test_a_server_that_cannot_start_closes_the_index_and_exits_1() -> None:
 async def startup(self, sockets=None):
     raise OSError("no listening today")
 t.uvicorn.Server.startup = startup
+install()
 run()
 """
     )
@@ -377,6 +688,7 @@ import errno
 async def startup(self, sockets=None):
     raise OSError(errno.EADDRINUSE, "in use")
 t.uvicorn.Server.startup = startup
+install()
 run()
 """
     )
@@ -385,21 +697,123 @@ run()
     assert "Another server took the port" in log
 
 
-def test_an_index_close_that_hangs_does_not_hold_the_process() -> None:
+# What may follow the deadline: the exit hooks, and time for a busy machine to end
+# the process. The states below would each last 45 seconds.
+_EXIT_SECS = http_transport._ATEXIT_TIMEOUT_SECS + 4.0
+
+# The server's states when the stop signal comes, each stuck there for good.
+_STUCK = {
+    "in a native call before serving": """
+threading.Timer(0.3, stop).start()
+native_call()
+""",
+    "starting to listen": """
+import asyncio
+async def startup(self, sockets=None):
+    stop()
+    await asyncio.sleep(45)
+t.uvicorn.Server.startup = startup
+run()
+""",
+    "blocking the event loop": """
+import asyncio
+async def startup(self, sockets=None):
+    threading.Timer(0.3, stop).start()
+    native_call()
+t.uvicorn.Server.startup = startup
+run()
+""",
+    "in a search": """
+import asyncio
+stop_when_listening()
+drain = limit.drain
+async def drain_with_a_search(wait_secs):
+    limit._tasks.add(asyncio.ensure_future(asyncio.sleep(45)))
+    return await drain(wait_secs)
+limit.drain = drain_with_a_search
+run()
+""",
+    "closing the index": """
+Store.close = lambda self, wait_secs=None: time.sleep(45)
+stop_when_listening()
+run()
+""",
+    "closing the index in a native call": """
+Store.close = lambda self, wait_secs=None: native_call()
+stop_when_listening()
+run()
+""",
+    "in an exit hook": """
+import atexit
+atexit.register(time.sleep, 45)
+stop_when_listening()
+run()
+""",
+}
+
+
+@pytest.mark.parametrize("wait_secs", [0.0, 1.5])
+@pytest.mark.parametrize("state", _STUCK)
+def test_the_process_ends_by_the_deadline_in_every_state(state: str, wait_secs: float) -> None:
+    code, log, took = _run_child(f"install({wait_secs})\n" + _STUCK[state])
+
+    assert code == 0, log
+    assert "STOPPED-AT" in log
+    assert took < wait_secs + _EXIT_SECS, log
+    if state != "in an exit hook":
+        assert took >= wait_secs - http_transport._CLOSE_SECS, (
+            "running calls did not get the whole wait"
+        )
+        reported = "index left open" in log
+        assert reported or (state == "starting to listen" and "index closed" in log), log
+
+
+@pytest.mark.parametrize("before_serving", [False, True])
+def test_the_index_is_closed_when_there_is_time(before_serving: bool) -> None:
+    code, log, took = _run_child(
+        "install(20.0)\n" + ("stop()" if before_serving else "stop_when_listening()") + "\nrun()\n"
+    )
+
+    assert code == 0, log
+    assert log.count("CLOSE") == 1, log
+    assert "index closed" in log
+    assert took < 10
+
+
+def test_a_failed_server_exits_1_by_the_deadline_too() -> None:
     code, log, took = _run_child(
         """
+async def startup(self, sockets=None):
+    print(f"STOPPED-AT={time.time()}", file=sys.stderr, flush=True)
+    raise OSError("no listening today")
+t.uvicorn.Server.startup = startup
 Store.close = lambda self, wait_secs=None: time.sleep(45)
-signal.raise_signal(signal.SIGINT)
-run(shutdown_wait_secs=0.0)
+install(1.0)
+run()
+"""
+    )
+
+    assert code == 1, log
+    assert "index left open" in log
+    assert took < 1.0 + _EXIT_SECS
+
+
+def test_a_second_signal_ends_a_native_call() -> None:
+    code, log, took = _run_child(
+        """
+install(40.0)
+threading.Timer(0.1, signal.raise_signal, [signal.SIGTERM]).start()
+threading.Timer(1.5, stop).start()
+native_call()
 """
     )
 
     assert code == 0, log
-    assert "index left open" in log
-    assert took < 30
+    assert "second signal" in log
+    assert took < _EXIT_SECS
 
 
-def test_a_uvicorn_shutdown_that_hangs_does_not_hold_the_process() -> None:
+def test_a_uvicorn_shutdown_that_hangs_still_leaves_time_to_close_the_index() -> None:
     """uvicorn's last step waits for closing connections without a timeout."""
     code, log, took = _run_child(
         """
@@ -408,19 +822,62 @@ async def shutdown(self, sockets=None):
     print("HANGING", file=sys.stderr, flush=True)
     await asyncio.sleep(45)
 t.uvicorn.Server.shutdown = shutdown
-def stop():
-    while signals._server is None or not signals._server.started:
-        time.sleep(0.01)
-    signal.raise_signal(signal.SIGINT)
-threading.Thread(target=stop, daemon=True).start()
-run(shutdown_wait_secs=0.5)
+close = Store.close
+def slow_close(self, wait_secs=None):
+    time.sleep(0.1)
+    return close(self, wait_secs)
+Store.close = slow_close
+install(2.0)
+stop_when_listening()
+run()
 """
     )
 
     assert code == 0, log
     assert "HANGING" in log
     assert "index closed" in log
-    assert took < 30
+    assert took < 2.0 + _EXIT_SECS
+
+
+# Sends *chunk* until 8 MiB or until the server closes the connection.
+_FLOOD = """
+import socket
+def flood():
+    while True:
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=20)
+            break
+        except OSError:
+            time.sleep(0.05)
+    sent, reply = 0, b""
+    try:
+        sock.sendall(b"POST /mcp HTTP/1.1\\r\\nHost: localhost\\r\\n" + first)
+        while sent < 8 * 2**20:
+            sock.sendall(chunk)
+            sent += len(chunk)
+    except OSError:
+        pass
+    print(f"SENT={sent}", file=sys.stderr, flush=True)
+    signal.raise_signal(signal.SIGTERM)
+threading.Thread(target=flood, daemon=True).start()
+install(0.5)
+run()
+"""
+
+
+@pytest.mark.parametrize(
+    ("first", "chunk"),
+    [(b"", b"a: b\r\n" * 2000), (b"X: ", b"A" * 16384)],
+    ids=["many headers", "one long header"],
+)
+def test_headers_that_never_end_are_cut_off(first: bytes, chunk: bytes) -> None:
+    """One such connection took 12.5 GB of the server's memory in 5 seconds."""
+    code, log, _ = _run_child(f"first, chunk = {first!r}, {chunk!r}\n" + _FLOOD)
+
+    assert code == 0, log
+    sent = int(log.partition("SENT=")[2].split("\n", 1)[0])
+    # What the kernel's socket buffers take is sent too.
+    assert sent < 8 * 2**20, "the server read every header"
 
 
 @pytest.mark.parametrize("era", ["2025-11-25", "2026-07-28"])
@@ -456,6 +913,7 @@ def post():
     except urllib.error.HTTPError:
         pass
     signal.raise_signal(signal.SIGINT)
+install()
 threading.Thread(target=post, daemon=True).start()
 run()
 """
@@ -477,6 +935,7 @@ def record(self, executor):
     print("POOL", executor._max_workers, file=sys.stderr, flush=True)
     original(self, executor)
 asyncio.BaseEventLoop.set_default_executor = record
+install()
 signal.raise_signal(signal.SIGINT)
 run()
 """
