@@ -359,6 +359,7 @@ sequenceDiagram
   | 4 | 1 | 8 | 1226 | 1907 | 5.6 | 1442 | - | - |
 
 - 2026-12-27, Phase 1, change from the plan: the cross-encoder uses batch 4 but keeps the default thread count (at most 4) instead of 1. One thread raised the estimated single-search p50 by 13.6%, over the 10% limit, and the plan says to choose again from the table in that case. The batch size gives the memory saving on its own, and throughput at 8 reranks is nearly the same.
+- 2026-12-27, Phase 1, repeat runs: over three full runs on the same busy machine, batch 4 with the default threads changed the estimated single-search p50 by -19%, -21%, and -31%. Batch 4 with one thread gave +14%, +40%, and +9%. One run with a 0.05 s duration failed an assertion that was not captured, probably the 10% latency check, so do not shorten the runs.
 
 ## Promoted Decisions
 

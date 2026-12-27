@@ -4,9 +4,9 @@ Run with ``just benchmark-rerank``, or:
   PIPECAT_HUB_ENABLE_RERANK_BENCHMARK=1 \
     uv run pytest tests/benchmarks/test_rerank_settings.py -m benchmark -v -s
 
-Needs a built default index and cached model weights. Run it on an otherwise
-idle machine. ``PIPECAT_HUB_RERANK_BENCHMARK_SECS`` changes how long each
-process measures. At concurrency 1 a process always finishes whole passes over
+Needs a built default index and cached model weights, and fails without them.
+Run it on an otherwise idle machine. ``PIPECAT_HUB_RERANK_BENCHMARK_SECS``
+changes how long each process measures. At concurrency 1 a process always finishes whole passes over
 the queries, so that every setting is timed on the same ones.
 
 The parent collects the candidates that the reranker would be given, then runs
@@ -56,10 +56,19 @@ def _percentile(values: list[float], fraction: float) -> float:
 
 
 def _peak_rss_bytes() -> int:
+    """This process's own peak resident memory.
+
+    Linux keeps ``ru_maxrss`` across ``exec``, so a child would start from its
+    parent's peak there; ``VmHWM`` starts again with the new program.
+    """
+    if sys.platform == "linux":
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+        raise RuntimeError("/proc/self/status has no VmHWM line")
     import resource
 
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return int(peak) if sys.platform == "darwin" else int(peak) * 1024
+    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
 
 def _child(input_path: str, output_path: str) -> None:
@@ -242,17 +251,17 @@ def test_rerank_settings() -> None:
     config = HubConfig()
     for model_name in (config.embedding.model_name, config.reranker.cross_encoder_model):
         if not onnx_backend.is_model_cached(model_name):
-            pytest.skip(f"weights for {model_name} are not cached; run `refresh` first")
+            pytest.fail(f"weights for {model_name} are not cached; run `refresh` first")
     try:
         store = open_index_for_export(config.storage)
     except Exception as exc:
-        pytest.skip(f"local default index is not usable: {exc}")
+        pytest.fail(f"local default index is not usable: {exc}")
     try:
         queries, search_p50 = asyncio.run(_collect(config, store))
     finally:
         store.close()
     if len(queries) < _MIN_QUERIES:
-        pytest.skip(
+        pytest.fail(
             f"only {len(queries)} queries found {_CANDIDATES} candidates; "
             f"need {_MIN_QUERIES}. Run `refresh` first."
         )
