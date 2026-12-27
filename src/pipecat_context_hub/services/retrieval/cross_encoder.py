@@ -60,13 +60,12 @@ class CrossEncoderReranker:
         self._model: _CrossEncoderModel | None = None  # Lazy-loaded CrossEncoder instance
         self._available = enabled  # False if model fails to load
         self._lock = threading.Lock()
-        self._permits: asyncio.Semaphore | None = None
+        # The cap is the pool's size; ``None`` is the event loop's default pool.
+        # Threads of their own also save memory, because ONNX Runtime keeps
+        # working memory for every thread that has run the model: 8 reranks at
+        # once took 4.1 GB spread over the loop's 88 threads and 1.9 GB on 8.
         self._threads: ThreadPoolExecutor | None = None
         if max_concurrent is not None:
-            self._permits = asyncio.Semaphore(max_concurrent)
-            # ONNX Runtime keeps working memory for every thread that has run
-            # the model: 8 reranks at once took 4.1 GB spread over the event
-            # loop's 88 threads and 1.9 GB on 8 threads of their own.
             self._threads = ThreadPoolExecutor(max_concurrent, thread_name_prefix="rerank")
 
     @property
@@ -132,28 +131,9 @@ class CrossEncoderReranker:
         """Async cross-encoder reranking. Returns candidates unchanged if disabled."""
         if not self.enabled or not candidates:
             return candidates
-        if self._permits is None:
-            return await asyncio.to_thread(self._score, candidates, query)
-        permits = self._permits
-        await permits.acquire()
-        try:
-            scoring = asyncio.get_running_loop().run_in_executor(
-                self._threads, contextvars.copy_context().run, self._score, candidates, query
-            )
-        except BaseException:
-            permits.release()
-            raise
-
-        def finished(done: asyncio.Future[list[IndexResult]]) -> None:
-            permits.release()
-            if not done.cancelled():
-                done.exception()  # retrieved even if the caller is gone
-
-        scoring.add_done_callback(finished)
-        # asyncio.wait leaves the future running if the caller is cancelled, so
-        # the permit is held until the thread ends.
-        await asyncio.wait({scoring})
-        return scoring.result()
+        return await asyncio.get_running_loop().run_in_executor(
+            self._threads, contextvars.copy_context().run, self._score, candidates, query
+        )
 
     def ensure_model(self) -> None:
         """Pre-download the model (called during ``refresh`` CLI command).

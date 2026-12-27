@@ -399,7 +399,7 @@ class TestRerankCap:
 
         assert len(used) == 2
 
-    async def test_cancelled_caller_keeps_the_permit_until_the_thread_ends(self) -> None:
+    async def test_cancelled_caller_keeps_its_place_until_the_thread_ends(self) -> None:
         reranker, scores = _reranker(1)
         candidates = [_make_result("a")]
         first = asyncio.ensure_future(reranker.rerank(candidates, "q"))
@@ -416,6 +416,44 @@ class TestRerankCap:
         assert second is not None
         await asyncio.wait_for(second, WAIT)
         assert (scores.calls, scores.peak) == (2, 1)
+
+    async def test_queued_reranks_run_in_order_past_cancelled_and_failed_ones(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        reranker = CrossEncoderReranker(enabled=True, max_concurrent=1)
+        gate = Gate()
+        ran: list[str] = []
+
+        def score(candidates: list[IndexResult], query: str) -> list[IndexResult]:
+            ran.append(query)
+            if query == "first":
+                gate.block()
+            if query in ("first", "fails"):
+                raise RuntimeError(query)
+            return candidates
+
+        reranker._score = score  # type: ignore[method-assign]
+        candidates = [_make_result("a")]
+        calls = {
+            name: asyncio.ensure_future(reranker.rerank(candidates, name))
+            for name in ("first", "leaves", "fails", "last")
+        }
+        try:
+            await until(gate.entered.is_set)
+            # One running (it then fails with nobody to tell) and one queued.
+            calls["first"].cancel()
+            calls["leaves"].cancel()
+            await asyncio.wait({calls["first"], calls["leaves"]}, timeout=WAIT)
+        finally:
+            gate.release.set()
+
+        assert await asyncio.wait_for(calls["last"], WAIT) == candidates
+        with pytest.raises(RuntimeError, match="^fails$"):
+            await calls["fails"]
+        assert ran == ["first", "fails", "last"]
+        gc.collect()
+        await asyncio.sleep(0)
+        assert not caplog.records
 
     async def test_waiting_takes_no_thread(self) -> None:
         loop = asyncio.get_running_loop()
@@ -536,11 +574,14 @@ class TestEveryChildFinishes:
                 gate.block()
                 return [0.0]
 
-        class BatchedReader:
-            async def hybrid_search_many(self, queries: list[IndexQuery]) -> list[Any]:
-                raise AssertionError("an embedding failed")
+        class Reader:
+            async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
+                assert query.query_text == "beta", "this concept's embedding failed"
+                return []
 
-        retriever = HybridRetriever(BatchedReader(), Embedding())  # type: ignore[arg-type]
+            keyword_search = vector_search
+
+        retriever = HybridRetriever(Reader(), Embedding())  # type: ignore[arg-type]
         await _assert_waits_then_raises(
             retriever.search_docs(SearchDocsInput(query="alpha + beta")), gate.release.set
         )

@@ -320,10 +320,8 @@ class _OnnxSession:
         # four comes from the embedding model, measured on an 18-core M-series
         # (median, batch of 32): 1 thread 13.8ms, 2 threads 16.4ms, 4 threads
         # 9.5ms, all cores 10.2ms — while single-query latency is flat at
-        # ~0.85ms across all settings. Four is the knee, and it beats the
-        # sentence-transformers/torch backend it replaced (18.9ms for a batch
-        # of 64 vs 15.4ms here). Those figures say nothing about the
-        # cross-encoder, which passes its own thread count.
+        # ~0.85ms across all settings. Four is the knee. Those figures say
+        # nothing about the cross-encoder, which passes its own thread count.
         options = ort.SessionOptions()
         options.intra_op_num_threads = self.intra_op_threads
         self._session = ort.InferenceSession(
