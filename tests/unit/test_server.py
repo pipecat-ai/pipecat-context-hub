@@ -11,6 +11,7 @@ Tests cover:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -455,6 +456,8 @@ UNLIMITED_CALLS: list[tuple[str, dict[str, Any]]] = [
 class _ServingStub:
     """Just enough of a serving index for hub status and check_deprecation."""
 
+    one_state = staticmethod(contextlib.nullcontext)
+
     def __init__(self, data_dir: Any = "/tmp/hub") -> None:
         self.data_dir = data_dir
 
@@ -833,6 +836,7 @@ class TestGetHubStatusRerankerFields:
     def _stub_store(self) -> Any:
         class _Stub:
             data_dir = "/tmp/hub"
+            one_state = staticmethod(contextlib.nullcontext)
 
             def get_index_stats(self) -> dict[str, Any]:
                 return {"total": 0, "counts_by_type": {}, "commit_shas": []}
@@ -989,6 +993,7 @@ class TestGetHubStatusCoverageOverMcp:
     def _store(counts: Any) -> Any:
         class _Stub:
             data_dir = "/tmp/hub"
+            one_state = staticmethod(contextlib.nullcontext)
 
             def get_index_stats(self) -> dict[str, Any]:
                 return {"total": 0, "counts_by_type": {}, "commit_shas": []}

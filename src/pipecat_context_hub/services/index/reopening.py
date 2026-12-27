@@ -242,6 +242,13 @@ class ReopeningIndexStore:
     async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
         return await self.snapshot().keyword_search(query)
 
+    @contextmanager
+    def one_state(self) -> Iterator[None]:
+        # A read inside cannot reopen the index, because this use holds it, and
+        # the check at the end covers a refusal that the caller has swallowed.
+        with self._using():
+            yield
+
     def get_index_stats(self) -> dict[str, Any]:
         return self._counted("stats", lambda store: store.get_index_stats())
 

@@ -6,6 +6,7 @@ Concrete implementations are wired together during integration (T8).
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -77,6 +78,14 @@ class ServingIndex(IndexReader, Protocol):
     @property
     def data_dir(self) -> Path:
         """Path to the index data directory."""
+        ...
+
+    def one_state(self) -> AbstractContextManager[object]:
+        """Hold the index for several synchronous reads whose results are combined.
+
+        They all come from one state of it, or the block raises
+        ``IndexUnavailableError``. A search uses :meth:`snapshot` instead.
+        """
         ...
 
     def get_index_stats(self) -> dict[str, Any]:

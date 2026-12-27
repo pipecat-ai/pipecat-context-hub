@@ -7,6 +7,7 @@ to the VectorIndex and FTSIndex backends.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Iterable
 from pathlib import Path
@@ -286,6 +287,10 @@ class IndexStore:
     def set_metadata_batch(self, pairs: dict[str, str], *, delete_keys: Iterable[str] = ()) -> None:
         """Upsert and delete several metadata keys atomically in one commit."""
         self._fts.set_metadata_batch(pairs, delete_keys=delete_keys)
+
+    def one_state(self) -> contextlib.AbstractContextManager[None]:
+        """Nothing to hold: this store never replaces its index."""
+        return contextlib.nullcontext()
 
     def get_all_metadata(self) -> dict[str, str]:
         """Return all persistent index metadata as a dict."""

@@ -65,11 +65,12 @@ async def handle_get_hub_status(
     from pipecat_context_hub.server.main import _SERVER_VERSION
 
     def read_index() -> tuple[dict[str, Any], dict[str, str], frozenset[str] | None]:
-        return (
-            index_store.get_index_stats(),
-            index_store.get_all_metadata(),
-            indexed_repos(index_store),
-        )
+        with index_store.one_state():
+            return (
+                index_store.get_index_stats(),
+                index_store.get_all_metadata(),
+                indexed_repos(index_store),
+            )
 
     stats, metadata, indexed = await asyncio.get_running_loop().run_in_executor(
         executor, contextvars.copy_context().run, read_index
