@@ -428,6 +428,7 @@ def _invoke(ctx: click.Context, tool: str, args: dict[str, Any], *, needs_embedd
     """
     from pydantic import ValidationError
 
+    from pipecat_context_hub.server.dispatch import parse_arguments
     from pipecat_context_hub.shared.response_finish import finish_response, read_index_notes
 
     _quiet_query_logging(ctx)
@@ -438,16 +439,17 @@ def _invoke(ctx: click.Context, tool: str, args: dict[str, Any], *, needs_embedd
     # fields, exactly as an MCP client omitting them.
     cleaned = {k: v for k, v in args.items() if v is not None and v != () and v != []}
     with _query_runtime(config, needs_embeddings=needs_embeddings) as runtime:
-        # The same corpus hint and staleness footer the MCP door adds, from the
-        # one shared step (status excluded: it *is* the staleness report).
-        notes = read_index_notes(
-            runtime.index_store,
-            tool=tool,
-            args=cleaned,
-            configured_repos=runtime.configured_repos,
-            tainted_repos=runtime.tainted_repos,
-        )
         try:
+            request = parse_arguments(tool, cleaned)
+            # The same corpus hint and staleness footer the MCP door adds, from the
+            # one shared step (status excluded: it *is* the staleness report).
+            notes = read_index_notes(
+                runtime.index_store,
+                tool=tool,
+                request=request,
+                configured_repos=runtime.configured_repos,
+                tainted_repos=runtime.tainted_repos,
+            )
             result = _dispatch(tool, cleaned, runtime)
         except (ValidationError, ValueError) as exc:
             echo(f"Error: {exc}", err=True)

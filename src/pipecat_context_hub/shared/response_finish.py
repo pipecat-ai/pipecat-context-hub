@@ -11,9 +11,11 @@ typed under ``TYPE_CHECKING`` only.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Set
+from collections.abc import Set
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+from pydantic import BaseModel
 
 from pipecat_context_hub.shared.corpus_hint import attach_corpus_hint, corpus_hint
 from pipecat_context_hub.shared.staleness import annotate_response, staleness_info
@@ -37,7 +39,7 @@ def read_index_notes(
     index_store: ServingIndex,
     *,
     tool: str,
-    args: Mapping[str, Any],
+    request: BaseModel,
     configured_repos: Set[str],
     tainted_repos: Set[str],
 ) -> IndexNotes:
@@ -47,6 +49,9 @@ def read_index_notes(
     call, and notes read afterwards would describe the new index: results from
     the old one would then look fresh. Read first, the notes can only be too
     old, so at worst fresh results carry a note that no longer holds.
+
+    *request* is the parsed input, not the raw arguments, because the hint
+    searches its text and only the input model limits the length of that.
     """
     if tool in _UNFINISHED_TOOLS:
         return IndexNotes()
@@ -55,7 +60,7 @@ def read_index_notes(
         hint=corpus_hint(
             index_store,
             tool=tool,
-            args=args,
+            args=request.model_dump(),
             configured_repos=configured_repos,
             tainted_repos=tainted_repos,
         ),

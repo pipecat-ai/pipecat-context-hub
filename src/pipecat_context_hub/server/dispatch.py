@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
+
+from pydantic import BaseModel
 
 from pipecat_context_hub.shared.interfaces import Retriever
 from pipecat_context_hub.shared.types import (
@@ -31,10 +34,14 @@ class ToolDefinition:
 
     name: str
     description: str
-    input_schema: dict[str, Any]
+    input_model: type[BaseModel]
     handler: ToolHandler
     # Takes a SearchLimit slot over HTTP; the rest are cheap lookups.
     is_search: bool
+
+    @cached_property
+    def input_schema(self) -> dict[str, Any]:
+        return self.input_model.model_json_schema()
 
 
 async def _handle_check_deprecation_registry(
@@ -100,7 +107,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "references. Use for 'how do I...?' questions. Returns ranked doc hits with evidence. "
         f"Use `area` to narrow by docs path prefix, whole path segments (e.g. {SEARCH_DOCS_AREA_EXAMPLES}). "
         "For multiple topics, use ` + ` or ` & ` delimiters (e.g. 'TTS + STT').",
-        SearchDocsInput.model_json_schema(),
+        SearchDocsInput,
         _handle_search_docs,
         is_search=True,
     ),
@@ -110,7 +117,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "Use `doc_id` (from a search_docs result) or `path` for direct lookup. "
         f"{GET_DOC_PATH_RULE} "
         f"Use `section` to extract a specific heading. {GET_DOC_SECTION_NOTE}",
-        GetDocInput.model_json_schema(),
+        GetDocInput,
         _handle_get_doc,
         is_search=False,
     ),
@@ -124,7 +131,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "and annotate with `version_compatibility`. Use `version_filter='compatible_only'` "
         "to exclude results requiring a newer version. "
         "For multiple topics, use ` + ` or ` & ` delimiters (e.g. 'idle timeout + function calling').",
-        SearchExamplesInput.model_json_schema(),
+        SearchExamplesInput,
         _handle_search_examples,
         is_search=True,
     ),
@@ -132,7 +139,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "get_example",
         "Retrieve full source files for a specific Pipecat example. "
         "Use after search_examples to get complete runnable code.",
-        GetExampleInput.model_json_schema(),
+        GetExampleInput,
         _handle_get_example,
         is_search=False,
     ),
@@ -146,7 +153,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "Use `content_type='source'` with intent to search framework code instead of examples. "
         "Pass `pipecat_version` (e.g. '0.0.95') to score results for compatibility. "
         "For multiple topics, use ` + ` or ` & ` delimiters.",
-        GetCodeSnippetInput.model_json_schema(),
+        GetCodeSnippetInput,
         _handle_get_code_snippet,
         is_search=True,
     ),
@@ -160,7 +167,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "Pass `pipecat_version` (e.g. '0.0.95') to score results for compatibility. "
         "Use `version_filter='compatible_only'` to exclude results requiring a newer version. "
         "For multiple topics, use ` + ` or ` & ` delimiters (e.g. 'BaseTransport + WebSocketTransport').",
-        SearchApiInput.model_json_schema(),
+        SearchApiInput,
         _handle_search_api,
         is_search=True,
     ),
@@ -170,7 +177,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "Use when you see pipecat imports to verify they are current. "
         "Returns replacement path if deprecated. " + BARE_NAME_RULE + " "
         "E.g., check_deprecation(symbol='pipecat.services.grok.llm') → deprecated, use pipecat.services.xai.llm.",
-        CheckDeprecationInput.model_json_schema(),
+        CheckDeprecationInput,
         _handle_check_deprecation_registry,
         is_search=False,
     ),
@@ -184,7 +191,7 @@ HUB_STATUS_TOOL = ToolDefinition(
     "before answering questions. Keep `indexed_repos` and `configured_no_records` out of a "
     "public bug report or issue: they name every repo configured on this machine, which may "
     "include private ones.",
-    GetHubStatusInput.model_json_schema(),
+    GetHubStatusInput,
     _handle_hub_status_front_door_only,
     is_search=False,
 )
@@ -194,6 +201,19 @@ def iter_tool_definitions(*, include_hub_status: bool = False) -> Iterator[ToolD
     yield from _TOOL_DEFINITIONS
     if include_hub_status:
         yield HUB_STATUS_TOOL
+
+
+def parse_arguments(name: str, arguments: dict[str, Any]) -> BaseModel:
+    """*arguments* as the input model of tool *name*.
+
+    Both front doors do this before anything else looks at the arguments: a
+    client may send megabytes, and only the model limits their length. Raises
+    ``ValidationError``, or ``ValueError`` for an unknown tool.
+    """
+    for definition in iter_tool_definitions(include_hub_status=True):
+        if definition.name == name:
+            return definition.input_model.model_validate(arguments)
+    raise ValueError(f"Unknown tool: {name}")
 
 
 def get_tool_handler(name: str) -> ToolHandler | None:

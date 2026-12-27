@@ -14,7 +14,7 @@ from typing import Any, TypeVar
 
 from mcp import types
 from mcp.server.lowlevel import Server
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from pipecat_context_hub.server.tools.check_deprecation import (
     handle_check_deprecation,
@@ -29,6 +29,7 @@ from pipecat_context_hub.server.dispatch import (
     HUB_STATUS_TOOL_TUPLE,
     get_tool_handler,
     iter_tool_definitions,
+    parse_arguments,
 )
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError, Retriever, ServingIndex
 from pipecat_context_hub.shared.response_finish import (
@@ -340,7 +341,7 @@ def create_server(
             ]
         )
 
-    def read_notes(name: str, args: dict[str, Any]) -> IndexNotes:
+    def read_notes(name: str, request: BaseModel) -> IndexNotes:
         """``read_index_notes``, which the CLI door shares. Reads the index, so
         run it off the event loop. No notes without an *index_store*."""
         if index_store is None:
@@ -348,7 +349,7 @@ def create_server(
         return read_index_notes(
             index_store,
             tool=name,
-            args=args,
+            request=request,
             configured_repos=configured_repos,
             tainted_repos=tainted_repos,
         )
@@ -373,6 +374,8 @@ def create_server(
                         content=[types.TextContent(type="text", text=unavailable)],
                         is_error=True,
                     )
+
+            request = parse_arguments(name, args)
 
             # get_hub_status has a different dispatch signature (needs index_store)
             if name == "get_hub_status" and index_store is not None:
@@ -410,7 +413,7 @@ def create_server(
 
                 def load_deprecation_context() -> tuple[IndexNotes, Any, str | None]:
                     with lock:
-                        notes = read_notes(name, args)
+                        notes = read_notes(name, request)
                         dep_map = (
                             DeprecationMap.load(map_path)
                             if map_path is not None
@@ -436,7 +439,7 @@ def create_server(
                 raise ValueError(f"Unknown tool: {name}")
 
             async def answer() -> str:
-                notes = await asyncio.to_thread(read_notes, name, args)
+                notes = await asyncio.to_thread(read_notes, name, request)
                 result_json = await handler(args, retriever)
                 return await asyncio.to_thread(finish_response, result_json, notes)
 

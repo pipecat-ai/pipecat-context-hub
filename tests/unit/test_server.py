@@ -572,6 +572,15 @@ class TestSearchLimitDispatch:
         assert limit.running == 0
         assert tracker.begin.call_count == tracker.end.call_count == 2
 
+    @pytest.mark.parametrize(("name", "_args"), SEARCH_CALLS)
+    async def test_invalid_arguments_are_refused_without_a_slot(self, mock_retriever, name, _args):
+        limit = SearchLimit(1, 0)
+        limit.stop()
+        server = _server(mock_retriever, search_limit=limit)
+        result = await _answer(_call(server, name, {"query": "x" * 1001, "intent": "x" * 1001}))
+        assert result.is_error is True
+        assert "at most 1000 characters" in cast(types.TextContent, result.content[0]).text
+
     @pytest.mark.parametrize(("name", "args"), UNLIMITED_CALLS)
     async def test_fetches_are_not_limited(self, mock_retriever, name, args):
         limit = SearchLimit(1, 0)
@@ -1825,7 +1834,9 @@ class TestCorpusHintOverMcp:
 
     async def test_get_code_snippet_path_alone_never_hints(self):
         payload = await self._call(
-            self._store({}), "get_code_snippet", {"path": "src/acme/service.py"}
+            self._store({}),
+            "get_code_snippet",
+            {"path": "src/acme/service.py", "line_start": 1},
         )
         assert "corpus_hint" not in payload
 
