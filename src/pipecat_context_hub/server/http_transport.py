@@ -31,7 +31,7 @@ import uvicorn
 from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
-from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS
+from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS
 from starlette.responses import PlainTextResponse
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
@@ -224,7 +224,9 @@ def check_host_headers(app: ASGIApp) -> ASGIApp:
     A value that does not parse is refused here, as the SDK refuses one that is
     not listed: the SDK compares text, and ``localhost:*`` in its list matches
     anything that starts with ``localhost:``. It also reads only the first of
-    repeated headers, so a second could carry a value it would refuse.
+    repeated headers, so a second could carry a value it would refuse. A repeated
+    ``Origin`` is an invalid one (403, as MCP requires); a repeated ``Host`` gets
+    HTTP's 400.
     """
 
     async def checked(scope: Scope, receive: Receive, send: Send) -> None:
@@ -235,20 +237,19 @@ def check_host_headers(app: ASGIApp) -> ASGIApp:
         async def refuse(text: str, status: int) -> None:
             await PlainTextResponse(text, status_code=status)(scope, receive, send)
 
-        names = [name for name, _ in scope["headers"]]
-        if any(names.count(name) > 1 for name in _CHECKED_HEADERS):
-            await refuse("Repeated Host or Origin header", 400)
-            return
-        headers = dict(scope["headers"])
         canonical: dict[bytes, bytes] = {}
         for name, (label, parse, status) in _CHECKED_HEADERS.items():
-            value = headers.get(name, b"").decode("latin-1")
-            if not value:
+            values = [value.decode("latin-1") for n, value in scope["headers"] if n == name]
+            if name == b"host" and len(values) > 1:
+                await refuse("Repeated Host header", 400)
+                return
+            if values in ([], [""]):
                 continue  # the SDK treats an empty header like an absent one
             try:
+                (value,) = values  # fails for a second Origin
                 canonical[name] = parse(value).encode("latin-1")
             except ValueError:
-                logger.warning("Invalid %s header: %s", label, value)
+                logger.warning("Invalid %s header: %s", label, ", ".join(values))
                 await refuse(f"Invalid {label} header", status)
                 return
         await app(

@@ -215,9 +215,10 @@ Current controls:
 - binds `127.0.0.1` by default; a non-loopback address needs `--allowed-host`
   and logs a warning. The addresses actually bound decide, not the name
 - `Host` and `Origin` are checked on every request to `/mcp` (421 and 403), which
-  covers DNS rebinding. A request with no `Origin` is accepted. On every path, a
-  value that is not a valid host or origin gets the same refusal, and a request
-  that repeats either header gets 400. Other paths answer 404, or 307 for `/mcp/`,
+  covers DNS rebinding. A request with no `Origin` is accepted, and so is an empty
+  one, which browsers do not send. On every path, a value that is not a valid host
+  or origin gets the same refusal, as does a repeated `Origin`, and a repeated
+  `Host` gets 400. Other paths answer 404, or 307 for `/mcp/`,
   without looking the values up, because they reach no tool and no data
 - the transport, address and port are command options only, so a config file
   cannot turn a stdio server into an HTTP one

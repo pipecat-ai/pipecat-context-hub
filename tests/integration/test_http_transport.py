@@ -482,22 +482,30 @@ def test_oversized_body_is_refused(shared_hub: Hub, era: str) -> None:
 
 @pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/other"])
 @pytest.mark.parametrize(
-    "repeated",
+    ("repeated", "status"),
     [
-        "Host: 127.0.0.1\r\nHost: evil.example.com\r\n",
-        "Host: evil.example.com\r\nHost: 127.0.0.1\r\n",
-        "Host: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nOrigin: http://evil.example.com\r\n",
-        "Host: 127.0.0.1\r\nOrigin: http://evil.example.com\r\nOrigin: http://127.0.0.1\r\n",
+        ("Host: 127.0.0.1\r\nHost: evil.example.com\r\n", b" 400 "),
+        ("Host: evil.example.com\r\nHost: 127.0.0.1\r\n", b" 400 "),
+        (
+            "Host: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nOrigin: http://evil.example.com\r\n",
+            b" 403 ",
+        ),
+        (
+            "Host: 127.0.0.1\r\nOrigin: http://evil.example.com\r\nOrigin: http://127.0.0.1\r\n",
+            b" 403 ",
+        ),
     ],
 )
-def test_repeated_host_or_origin_is_refused(shared_hub: Hub, path: str, repeated: str) -> None:
+def test_repeated_host_or_origin_is_refused(
+    shared_hub: Hub, path: str, repeated: str, status: bytes
+) -> None:
     body = json.dumps(_message(LEGACY, "tools/list")).encode()
     head = "".join(f"{k}: {v}\r\n" for k, v in _headers(LEGACY, "tools/list").items())
     with shared_hub.open_request(
         f"POST {path} HTTP/1.1\r\n{repeated}{head}Content-Length: {len(body)}\r\n\r\n".encode()
         + body
     ) as sock:
-        assert b" 400 " in sock.recv(64).split(b"\r\n")[0]
+        assert status in sock.recv(64).split(b"\r\n")[0]
 
 
 @pytest.mark.parametrize("era", ERAS)

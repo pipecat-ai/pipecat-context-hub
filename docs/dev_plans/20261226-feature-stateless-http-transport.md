@@ -399,7 +399,7 @@ sequenceDiagram
   - A disconnect cancels a request of MCP 2026-07-28 or later, which that protocol asks for and the SDK does only for streamed responses. A search still in the queue never starts; a running one keeps its slot until its threads end. Older protocols say a disconnect is not a cancellation, so nothing changes for them. For new clients this replaces the trade-off above, "Accept that an abandoned search still runs".
   - All index reads of one search, for every concept and every `get_code_snippet` step, come from one opened index. A search that a finished `refresh` overtakes fails with the existing retry message. It holds no use of the index between reads, so it does not delay the reopen; it keeps the first handle only to notice one. Search latency did not change (one concept p50 185 ms against 196 ms before, five concepts 427 ms against 426 ms, real index).
   - uvicorn uses its h11 parser with a limit of 64 KiB on unfinished headers, because httptools has no limit: 32 MiB of headers took 1.6 GB of memory, and now the connection is closed after the first few buffers. h11 is a direct dependency, from 0.16 for CVE-2025-43859.
-  - A request that repeats `Host` or `Origin` gets 400 on every path. The bound addresses, not the name, decide whether `--allowed-host` is needed. Exception messages are dropped for every logger of the SDK, uvicorn, and asyncio, not for a list of module names.
+  - A request that repeats `Host` or `Origin` gets 400 on every path. The bound addresses, not the name, decide whether `--allowed-host` is needed. Exception messages are dropped for every logger under `mcp` and `uvicorn` (`_REQUEST_LOGGERS`) where log records are made, and for asyncio in the event loop's exception handler.
   - 28 guarantees broken one at a time in a scratch copy each made a test fail. Not tested here: Windows (CI runs the unit tests there), and a native call that never lets another Python thread run, which would hold up the exit.
 - 2026-12-27, review round 1, load benchmark repeated once after these fixes, with the settings of the Phase 4 table (load average 4 to 18, against 20 to 60 then, so the rows are faster mostly for that reason). No request failed.
 
@@ -444,6 +444,12 @@ sequenceDiagram
   - stdio no longer closes the index under a read that outlasts its 5 seconds. Python waits for that thread before it exits in either case; the forced close only made the read fail, and an index that was only read needs no close.
   - Refuted: that the SDK never parses forms. Its authentication routes do (`mcp/server/auth`), so the `python-multipart` entry in AGENTS.md stands.
   - Search latency did not change (real index, p50: one concept 121 ms against 120 ms before, five concepts 443 ms against 441 ms).
+- 2026-12-27, review round 4, decisions. 9 findings: 7 accepted (one with documentation only), 2 refuted.
+  - The three index reads of `get_hub_status` are one use of the index (`ServingIndex.one_state`), so the check at its end covers all of them. Each read had passed its own check, but a whole `refresh` fits between two of them, and the answer then gave old counts with the new timestamp. A `refresh` that begins during the last read now gives the retry message too; before, the answer left out the repos.
+  - No path closes the index under a running read. The stdio watchdog did; it now waits at most 0.5 seconds, less than the 1 second its forced exit allows for this step, and then leaves the index open. The "close now" mode of `ReopeningIndexStore.close` had no other user and is gone.
+  - A repeated `Origin` gets 403 with the SDK's text. This replaces the 400 of round 1: MCP requires 403 for any invalid `Origin` that is present. A repeated `Host` stays 400, as HTTP requires. `Host` is now judged first, so a bad `Host` with a repeated `Origin` gets the `Host` answer.
+  - An empty `Origin` is still accepted, as decided in round 3: the SDK treats it like an absent one, and browsers do not send it. The docs now say so.
+  - Refuted: that the SDK has no `Terminating session` message (it is in `mcp/server/streamable_http.py`), and that the threat model says other paths skip the header checks (the sentence before says that they do not).
 
 ## Promoted Decisions
 

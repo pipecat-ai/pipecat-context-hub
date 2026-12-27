@@ -77,7 +77,8 @@ header.
 - An IPv6 address needs brackets. A scheme, a path, `*` or an empty value exits 1.
 - An unlisted `Host` gets 421 and an unlisted `Origin` gets 403. So does one that
   is not a valid host or origin, such as `localhost:abc`. A request with
-  no `Origin` is accepted. One that repeats `Host` or `Origin` gets 400.
+  no `Origin`, or an empty one, is accepted. A repeated `Origin` gets 403 and a
+  repeated `Host` gets 400.
 
 The server keeps no sessions and serves both MCP 2026-07-28 and older,
 handshake-based clients. A request is a POST answered with JSON. GET gets 405
@@ -87,7 +88,7 @@ more than 64 KiB of headers that have not ended; somewhat longer headers can sti
 pass when their end arrives in the read that crosses that limit. A connection that
 sends more than 64 KiB after a request, while the request is being answered, is
 closed without the answer. After a request with `Connection: close`, anything that
-arrives later gets 400 and closes the connection.
+arrives later closes the connection, with a 400 if the answer has not started.
 
 If a 2026-07-28 client disconnects before its answer, the call is cancelled, as
 that protocol asks: a search still waiting for a slot never starts, and a running
@@ -97,10 +98,11 @@ cancels nothing.
 The four search tools (`search_docs`, `search_examples`, `search_api`,
 `get_code_snippet`) share a limited number of slots. A search that finds none
 free waits, then returns a tool error asking the agent to retry. While a
-`refresh` runs, every tool call returns the refresh retry message. A search during
-which a `refresh` starts or finishes also asks to retry, so that no answer mixes
-the old index with the new one. (The server cannot notice a `refresh` that warned
-it is `continuing without a lock`.) The limit and the waits are [settings](configuration.md).
+`refresh` runs, every new tool call returns the refresh retry message. A call that is
+still reading the index when a `refresh` starts also asks to retry, so that no
+answer mixes the old index with the new one. A search that has finished reading
+returns its results, all from the old index. (The server cannot notice a `refresh`
+that warned it is `continuing without a lock`.) The limit and the waits are [settings](configuration.md).
 
 SIGTERM or Ctrl-C stops new connections, turns away searches still waiting for a
 slot, lets running calls finish, closes the index and exits 0. All of this fits in

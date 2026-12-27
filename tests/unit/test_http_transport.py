@@ -462,31 +462,44 @@ async def test_an_absent_or_empty_origin_is_accepted_and_an_empty_host_is_not() 
     assert await _status(settings, "localhost", "") == 200
 
 
-@pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/other"])
-@pytest.mark.parametrize(
-    ("hosts", "origins", "status"),
-    [
-        (["localhost"], [], 200),
-        (["localhost"], ["http://localhost"], 200),
-        ([], [], 200),  # the SDK refuses a missing Host itself
-        (["localhost"], ["http://localhost", "http://evil.example.com"], 400),
-        (["localhost"], ["http://evil.example.com", "http://localhost"], 400),
-        (["localhost"], ["http://localhost", "http://localhost"], 400),
-        (["localhost", "evil.example.com"], [], 400),
-        (["evil.example.com", "localhost"], [], 400),
-    ],
-)
-async def test_repeated_host_or_origin_is_refused(
-    path: str, hosts: list[str], origins: list[str], status: int
-) -> None:
-    statuses: list[int] = []
+_HOSTS: dict[str, tuple[list[str], tuple[int, bytes] | None]] = {
+    "absent": ([], None),  # the SDK refuses this and the next itself
+    "empty": ([""], None),
+    "valid": (["localhost"], None),
+    "invalid": (["localhost:x"], (421, b"Invalid Host header")),
+    "repeated": (["localhost", "evil.example.com"], (400, b"Repeated Host header")),
+    "repeated the other way": (["evil.example.com", "localhost"], (400, b"Repeated Host header")),
+    "the same twice": (["localhost", "localhost"], (400, b"Repeated Host header")),
+}
+_BAD_ORIGIN = (403, b"Invalid Origin header")
+_ORIGINS: dict[str, tuple[list[str], tuple[int, bytes] | None]] = {
+    "absent": ([], None),
+    "empty": ([""], None),
+    "valid": (["http://localhost"], None),
+    "invalid": (["null"], _BAD_ORIGIN),
+    "repeated": (["http://localhost", "http://evil.example.com"], _BAD_ORIGIN),
+    "repeated the other way": (["http://evil.example.com", "http://localhost"], _BAD_ORIGIN),
+    "the same twice": (["http://localhost", "http://localhost"], _BAD_ORIGIN),
+    "empty twice": (["", ""], _BAD_ORIGIN),
+    "empty, then a value": (["", "http://evil.example.com"], _BAD_ORIGIN),
+}
 
-    async def app(_scope: Any, _receive: Any, send: Any) -> None:
-        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/other"])
+@pytest.mark.parametrize("host", _HOSTS)
+@pytest.mark.parametrize("origin", _ORIGINS)
+async def test_every_host_and_origin_gets_one_answer(path: str, host: str, origin: str) -> None:
+    """MCP asks for 403 for any invalid `Origin`; a repeated one used to get 400."""
+    hosts, bad_host = _HOSTS[host]
+    origins, bad_origin = _ORIGINS[origin]
+    passed: list[Any] = []
+    sent: list[Any] = []
+
+    async def app(scope: Any, _receive: Any, _send: Any) -> None:
+        passed.append(scope["headers"])
 
     async def send(message: Any) -> None:
-        if message["type"] == "http.response.start":
-            statuses.append(message["status"])
+        sent.append(message)
 
     headers = [(b"host", value.encode()) for value in hosts]
     headers += [(b"origin", value.encode()) for value in origins]
@@ -494,7 +507,12 @@ async def test_repeated_host_or_origin_is_refused(
 
     await check_host_headers(app)(scope, None, send)  # type: ignore[arg-type]
 
-    assert statuses == [status]
+    refusal = bad_host or bad_origin
+    if refusal is None:
+        assert (passed, sent) == ([headers], [])
+    else:
+        assert passed == []
+        assert (sent[0]["status"], sent[1]["body"]) == refusal
 
 
 class _Client:
