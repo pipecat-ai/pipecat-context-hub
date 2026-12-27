@@ -1,13 +1,13 @@
 # Task: Stateless HTTP transport for `serve`
 
-**Status**: In Progress
+**Status**: Complete
 **Component**: server (mcp sdk)
 **Plan format**: 2
 **Assigned to**: vr000m
 **Priority**: High
 **Branch**: feature/stateless-http-transport
 **Created**: 2026-12-26
-**Completed**: YYYY-MM-DD (fill when done)
+**Completed**: 2026-12-27
 **Review Gates**: full
 
 ## Objective
@@ -459,6 +459,7 @@ sequenceDiagram
   - The threat model's sentence about other paths, which round 4 defended, was true but was misread again. It is reworded: every path refuses a malformed or repeated value, and only `/mcp` compares the values with the allowed lists.
   - Accepted: the watchdog's wait can exceed 0.5 seconds when closing a retired index stalls, because the wait needs the lock that this close holds. The watchdog's own forced exit bounds it.
   - Accepted: status calls that arrive together right after a `refresh` can each count the index once. A count is short, and this happens only once per `refresh`.
+- 2026-12-27, live smoke run over HTTP after review round 5, on the real index (62,990 records, pipecat 1.18.0), read-only. The checklist items that need no `refresh` passed through the MCP SDK's client, except that item 35 still expected a replacement that pipecat has since deprecated (corrected). The same 166 calls gave identical answers over 2026-07-28 HTTP, 2025-11-25 HTTP and stdio. Items 63 to 66 passed, with Claude Code as the real client. Not covered: items that need a `refresh`, and a live corpus hint, because every vendor queried is indexed. Opening the index adds a row to Chroma's own `acquire_write` table; no other table changed.
 
 ## Promoted Decisions
 
