@@ -280,3 +280,35 @@ class TestClose:
         inner.keyword_search_sync.assert_not_called()
         assert await _close(store, None) is True
         inner.close.assert_called_once()
+
+
+@pytest.mark.parametrize("name", ["get_index_stats", "get_counts_by_repo"])
+def test_whole_table_counts_run_once_until_a_refresh(tmp_path: Path, name: str) -> None:
+    """get_hub_status took 0.4 s per call, holding the lock keyword searches need."""
+    stores = [MagicMock(), MagicMock()]
+    getattr(stores[0], name).return_value = {"a": 1, "nested": ["x"]}
+    getattr(stores[1], name).return_value = {"a": 2}
+    store = ReopeningIndexStore(tmp_path, MagicMock(side_effect=stores))
+
+    first = getattr(store, name)()
+    first["a"] = 99
+    first["nested"].append("caller's own copy")
+    assert getattr(store, name)() == {"a": 1, "nested": ["x"]}
+    getattr(stores[0], name).assert_called_once_with()
+
+    _simulate_refresh(tmp_path)
+
+    assert getattr(store, name)() == {"a": 2}
+    store.close()
+
+
+def test_a_failed_count_is_not_remembered(tmp_path: Path) -> None:
+    index = MagicMock()
+    index.get_counts_by_repo.side_effect = [RuntimeError("locked"), {"a": 1}]
+    store = ReopeningIndexStore(tmp_path, lambda: index)
+
+    with pytest.raises(RuntimeError):
+        store.get_counts_by_repo()
+
+    assert store.get_counts_by_repo() == {"a": 1}
+    assert store.close(0.5)

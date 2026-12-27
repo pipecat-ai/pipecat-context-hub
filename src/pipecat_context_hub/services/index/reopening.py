@@ -14,14 +14,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pipecat_context_hub.shared.index_lock import (
     REFRESH_IN_PROGRESS_MESSAGE,
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
     from pipecat_context_hub.shared.config import StorageConfig
 
 logger = logging.getLogger(__name__)
+
+_V = TypeVar("_V")
 
 REOPEN_PENDING_MESSAGE = (
     "The Pipecat context index was just rebuilt by a `refresh`, and the server is "
@@ -117,6 +120,9 @@ class _Handle:
     users: int = 0
     retired: bool = False
     closed: bool = False
+    # Results of whole-table counts, by name. Only a refresh changes them, and
+    # a refresh retires this handle before it writes.
+    counts: dict[str, Any] = field(default_factory=dict)
 
 
 class ReopeningIndexStore:
@@ -204,16 +210,14 @@ class ReopeningIndexStore:
         return await asyncio.to_thread(read)
 
     def get_index_stats(self) -> dict[str, Any]:
-        with self._using() as store:
-            return store.get_index_stats()
+        return self._counted("stats", lambda store: store.get_index_stats())
 
     def get_all_metadata(self) -> dict[str, str]:
         with self._using() as store:
             return store.get_all_metadata()
 
     def get_counts_by_repo(self) -> dict[str, int]:
-        with self._using() as store:
-            return store.get_counts_by_repo()
+        return self._counted("by_repo", lambda store: store.get_counts_by_repo())
 
     def close(self, wait_secs: float | None = None) -> bool:
         """Close the current store (shutdown) and report whether it was closed.
@@ -258,6 +262,21 @@ class ReopeningIndexStore:
             handle.store.close()
 
     # -- lifecycle ---------------------------------------------------------
+
+    def _counted(self, name: str, count: Callable[[IndexStore], dict[str, _V]]) -> dict[str, _V]:
+        """*count*, run once per open index.
+
+        It scans the whole table (0.2 s for 63,000 chunks) under the lock
+        that keyword searches need.
+        """
+        handle = self._acquire()
+        try:
+            if name not in handle.counts:
+                handle.counts[name] = count(handle.store)
+            result: dict[str, _V] = copy.deepcopy(handle.counts[name])
+            return result
+        finally:
+            self._release(handle)
 
     @contextmanager
     def _using(self) -> Iterator[IndexStore]:
