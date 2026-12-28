@@ -205,7 +205,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 ## Findings
 
 - **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
-- **Phase 2 result: every limit passed.** Measured on the code in 233b494 (after the fifth review round), with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+- **Phase 2 result: every limit passed.** Measured on the code in b9bb384 (during the seventh review round), with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
 
 | Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
 |---|---|---|---|---|---|
@@ -213,7 +213,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 | source python, before | 100 | 76% -> 73% (+0/-3) | 91% -> 91% (+0/-0) | 97% -> 97% (+0/-0) | 1% -> 1% |
 | code python, past | 100 | 16% -> 81% (+67/-2) | 36% -> 94% (+59/-1) | 53% -> 99% (+46/-0) | 42% -> 4% |
 | code python, before | 100 | 90% -> 88% (+0/-2) | 99% -> 99% (+0/-0) | 99% -> 99% (+0/-0) | 3% -> 3% |
-| source ts/js, past | 100 | 17% -> 93% (+76/-0) | 35% -> 99% (+64/-0) | 45% -> 99% (+54/-0) | 53% -> 6% |
+| source ts/js, past | 100 | 17% -> 93% (+76/-0) | 35% -> 99% (+64/-0) | 45% -> 99% (+54/-0) | 54% -> 6% |
 | source ts/js, before | 100 | 86% -> 84% (+0/-2) | 99% -> 98% (+0/-1) | 100% -> 100% (+0/-0) | 4% -> 4% |
 | code ts/js, past | 42 | 2% -> 81% (+33/-0) | 12% -> 93% (+34/-0) | 21% -> 100% (+33/-0) | 33% -> 5% |
 | code ts/js, before | 100 | 85% -> 85% (+0/-0) | 96% -> 96% (+0/-0) | 99% -> 99% (+0/-0) | 2% -> 2% |
@@ -226,7 +226,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 - **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
 - **Common words** alone moved 0% to 3% of windows.
-- **Cost:** `best_window` took 1.4 ms per search at p95, 2.7 ms for five concepts and 44 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 10.2 ms per pair before and 10.0 ms after, with 252 and 248 tokens.
+- **Cost:** `best_window` took 1.5 ms per search at p95, 3.4 ms for five concepts and 45 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 11.2 ms per pair before and 11.3 ms after, with 252 and 248 tokens.
 - **Load:** no slowdown seen. `benchmark-http-load` at 16 clients, two passes each:
 
   | Code | Searches/s | Searches/s, one in four with five concepts | Peak memory |
@@ -275,6 +275,13 @@ Found by the sixth review round and fixed in 64c42a9:
 - **Test.** The comparison with every fixed window counted words in the returned text, so a word cut by the window's edge could count as a match. It now counts whole words of the chunk.
 - **Results.** The summary said that no query before the cut moved up. That is true only for first place, and it now gives the top 5 too.
 
+Found by the seventh review round and fixed in 3f9d779 and b9bb384:
+
+- **Short chunks (corrects the plan above).** The plan says that the score of a chunk of 1,000 characters or fewer cannot change. Only the text sent for it cannot. The model pads each batch to its longest text, so another candidate's new window can move the last digits of the score (seen: 1.21220e-05, a change in the seventh digit).
+- **Sampled queries.** A dash on its own counted toward the six-word minimum. Four of the 942 queries were too short and were replaced. No other query changed rank.
+- **Reranker model (differs from the plan above).** The plan says the benchmark uses the configured model. It always measures the default one, because the test setup removes `PIPECAT_HUB_*` settings and the limits were set for that model. The report now names it.
+- **Docs.** `docs/reranking.md` did not say that words under three characters do not count.
+
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
@@ -285,10 +292,10 @@ Accepted, not fixed:
 
 ## Final Results
 
-Measured on 233b494 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 3abf501; only the label rule changed after it.
+Measured on b9bb384 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 3abf501; only the label rule changed after it.
 
 - Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
 - Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up to first. One entered the top 5 and one left it.
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
-- Cost: 1.4 ms per search at p95; model time did not change, and the load benchmark showed no slowdown.
+- Cost: 1.5 ms per search at p95; model time did not change, and the load benchmark showed no slowdown.
 - Every acceptance limit passed.
