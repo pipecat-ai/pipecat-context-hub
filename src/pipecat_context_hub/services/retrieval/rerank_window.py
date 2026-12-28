@@ -38,7 +38,9 @@ def _prefix(chunk: ChunkedRecord) -> str:
         separator = ""
     else:
         return ""
-    label = separator.join(part for part in parts if isinstance(part, str) and part)
+    # ``str``, because the vector index returns every value as text. ``split``,
+    # because a path can contain a line break.
+    label = " ".join(separator.join(str(part) for part in parts if part).split())
     return f"# {label}"[: _MAX_PREFIX_CHARS - 1] + "\n" if label else ""
 
 

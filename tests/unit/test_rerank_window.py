@@ -171,7 +171,8 @@ def test_every_offset_is_reachable(length: int, prefix_path: str | None) -> None
             {"module_path": "pipecat.a", "class_name": "", "method_name": "f"},
             "# pipecat.a.f\n",
         ),
-        ("source", {"module_path": None, "class_name": 3}, ""),
+        ("source", {"module_path": None, "class_name": 3}, "# 3\n"),
+        ("source", {}, ""),
         ("code", {}, "# src/bot.py\n"),
         ("doc", {"title": "Turns", "section": "Usage"}, "# src/bot.py\n"),
         ("doc", {}, "# src/bot.py\n"),
@@ -189,15 +190,16 @@ def test_prefix_names_the_chunk(
 
 
 @pytest.mark.parametrize("content_type", ["doc", "code", "source"])
+@pytest.mark.parametrize("class_name", ["B", "", None, 3])
 def test_window_is_the_same_from_either_index(
-    content_type: Literal["doc", "code", "source"], tmp_path: Path
+    content_type: Literal["doc", "code", "source"], class_name: Any, tmp_path: Path
 ) -> None:
     """The two indexes return different metadata for the same chunk."""
     metadata = {
         "title": "Turns",
         "section": "Usage",
         "module_path": "pipecat.a",
-        "class_name": "B",
+        "class_name": class_name,
         "method_name": "run",
     }
     chunk = _chunk(_with_word(3000, 1900), content_type, metadata=metadata)
@@ -216,6 +218,11 @@ def test_prefix_is_capped() -> None:
     text = best_window(_chunk(_with_word(3000, 1900), "code", path=_LONG_NAME), "zebra")
     assert text.index("\n") + 1 == 160
     assert len(text) == 1000
+
+
+def test_prefix_is_one_line() -> None:
+    text = best_window(_chunk(_with_word(3000, 1900), "code", path="src/a\n b.py"), "zebra")
+    assert text.startswith("# src/a b.py\n-")
 
 
 def test_prefix_words_do_not_win_a_window() -> None:
@@ -239,7 +246,7 @@ def test_part_of_a_word_never_counts(part: str, word: str) -> None:
 def test_part_of_a_word_does_not_hide_the_word() -> None:
     content = _with_word(3000, 995, "zebras")
     content = content[:1901] + "zebra" + content[1906:]
-    assert "zebra" in _whole_words(best_window(_chunk(content), "zebra"))
+    assert best_window(_chunk(content), "zebra") == content[1600:2600]
 
 
 @pytest.mark.parametrize("path", ["", _LONG_NAME])
