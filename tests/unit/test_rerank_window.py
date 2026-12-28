@@ -190,7 +190,7 @@ def test_prefix_names_the_chunk(
 
 
 @pytest.mark.parametrize("content_type", ["doc", "code", "source"])
-@pytest.mark.parametrize("class_name", ["B", "", None, 3])
+@pytest.mark.parametrize("class_name", ["B", "", " ", None, 3, 0, 0.0, True, False, [], {}, ["B"]])
 def test_window_is_the_same_from_either_index(
     content_type: Literal["doc", "code", "source"], class_name: Any, tmp_path: Path
 ) -> None:
