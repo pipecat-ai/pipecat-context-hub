@@ -139,6 +139,7 @@ _SOURCES: dict[str, tuple[str, tuple[str, ...], re.Pattern[str]]] = {
 }
 
 _Pairs = list[tuple[str, str]]
+_Choose = Callable[[ChunkedRecord, str], str]
 
 
 @dataclass
@@ -189,6 +190,8 @@ def _sample(
     chunks: list[ChunkedRecord], suffixes: tuple[str, ...], pattern: re.Pattern[str], past: bool
 ) -> list[_Row]:
     """Pick texts that occur once in one chunk, on one side of the cut."""
+    from pipecat_context_hub.services.retrieval.decompose import decompose_query
+
     rng = random.Random(_SEED)
     order = [c for c in chunks if len(c.content) > _CUT and c.path.endswith(suffixes)]
     rng.shuffle(order)
@@ -202,6 +205,8 @@ def _sample(
         ]
         rng.shuffle(texts)
         for text in texts:
+            if decompose_query(text) is not None:
+                continue  # it would run as several searches, not as this text
             if len(text.split()) >= _MIN_WORDS and everything.count(text) == 1:
                 rows.append(_Row(text, chunk.chunk_id, _name(chunk)))
                 break
@@ -254,9 +259,10 @@ class _Arms:
 
     def __init__(self, retriever: Any, model: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         from pipecat_context_hub.services.retrieval import cross_encoder
-        from pipecat_context_hub.services.retrieval.rerank_window import best_window
 
-        self._shipped: Callable[[ChunkedRecord, str], str] = best_window
+        # From the caller, not from ``rerank_window``: this arm must run what
+        # ships even if ``cross_encoder`` stops using that function.
+        self._shipped: _Choose = vars(cross_encoder)["best_window"]
         self._patch = lambda choose: monkeypatch.setattr(cross_encoder, "best_window", choose)
         self._retriever = retriever
         self._predict = model.predict
@@ -433,6 +439,7 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
     from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
     from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
     from pipecat_context_hub.shared.config import HubConfig
+    from pipecat_context_hub.shared.index_lock import refresh_generation
     from pipecat_context_hub.shared.model_loading import quiet_model_loading
 
     quiet_model_loading()
@@ -440,6 +447,7 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
     for model_name in (config.embedding.model_name, config.reranker.cross_encoder_model):
         if not onnx_backend.is_model_cached(model_name):
             pytest.fail(f"weights for {model_name} are not cached; run `refresh` first")
+    generation = refresh_generation(config.storage.data_dir)
     try:
         store = open_index_for_export(config.storage)
     except Exception as exc:
@@ -495,6 +503,8 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
         cost = _model_cost(model, sent)
         largest_ms = _largest_chunk_ms(chunks, handwritten[0].query)
         index_commit = store.get_metadata("repo:pipecat-ai/pipecat:commit_sha")
+        if refresh_generation(config.storage.data_dir) != generation:
+            pytest.fail("a refresh changed the index during the run; run the benchmark again")
     finally:
         store.close()
 

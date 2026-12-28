@@ -219,6 +219,9 @@ just benchmark-http-load
 # Rerank window: run after changing rerank_window.py or cross_encoder.py
 just benchmark-rerank-window
 
+# Rerank window: also write per-query ranks to a JSON report
+PIPECAT_HUB_RERANK_WINDOW_OUTPUT=window.json just benchmark-rerank-window
+
 # Reranker settings: change the seconds per setting (default 3; shorter runs are unreliable)
 PIPECAT_HUB_RERANK_BENCHMARK_SECS=10 just benchmark-rerank
 

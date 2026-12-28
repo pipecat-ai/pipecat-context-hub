@@ -94,7 +94,7 @@ just audit              # pip-audit + bandit
 just sbom               # generate CycloneDX SBOM
 just benchmark-stability  # opt-in refresh/serve/search stability benchmark
 just benchmark-rerank     # opt-in reranker batch size/thread comparison
-just benchmark-rerank-window  # opt-in: best-matching window vs first 1,000 characters; run after changing rerank_window.py
+just benchmark-rerank-window  # opt-in: best-matching window vs first 1,000 characters; run after changing rerank_window.py or cross_encoder.py
 just benchmark-http-load  # opt-in load test of `serve --transport http`
 just dashboard-refresh  # refresh index + rebuild all dashboard data
 just dashboard-build    # rebuild dashboard data without re-indexing
