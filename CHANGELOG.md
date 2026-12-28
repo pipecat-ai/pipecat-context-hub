@@ -32,8 +32,9 @@ This changelog retains repository and Context Hub package history.
   only the first 1,000 characters of each result, so a correct hit whose match came later was pushed
   down or out. It now also looks at later parts and scores the one that shares the most words with
   the query. In tests that searched for a comment or sentence past that point, the right result was
-  in the top 5 for 93% to 99% of queries, up from 12% to 36%. Paraphrased questions improved little, and
-  previews still show the start of a result. No re-index is needed.
+  in the top 5 for 93% to 99% of queries, up from 12% to 36%. About 1 in 70 queries
+  whose match is near the start moved from first place to second or third. Paraphrased questions
+  improved little, and previews still show the start of a result. No re-index is needed.
 
 ### Security
 - **Ignore three `orjson` pip-audit advisories** (`CVE-2026-111182`, `CVE-2026-111189`,

@@ -1,6 +1,6 @@
 # Task: Rerank the best-matching window of each chunk
 
-**Status**: In Progress
+**Status**: In Review
 **Component**: services/retrieval (reranker)
 **Plan format**: 2
 **Assigned to**: Claude
@@ -205,7 +205,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 ## Findings
 
 - **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
-- **Phase 2 result: every limit passed.** Measured on the code in 5d06796 (after the first review round; f0bacc6 gave the same figures within 2 points, apart from one resampled set), with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+- **Phase 2 result: every limit passed.** Measured on the code in 15e7b37 (after the second review round), with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
 
 | Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
 |---|---|---|---|---|---|
@@ -226,18 +226,23 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 - **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
 - **Common words** alone moved 0% to 3% of windows.
-- **Cost:** `best_window` took 1.4 ms per search at p95, 3.9 ms for five concepts and 34 ms for 20 candidates of 99,755 characters. Model time was 11.6 ms per pair before and 11.5 ms after, with 252 and 248 tokens.
+- **Cost:** `best_window` took 1.4 ms per search at p95, 3.9 ms for five concepts and 36 ms for 20 candidates of 99,755 characters. Model time was 11.0 ms per pair before and 10.9 ms after, with 252 and 248 tokens.
 - **Load (on f0bacc6):** `benchmark-http-load` at 16 clients gave 6.2 and 7.8 searches/s before (two passes) and 7.8 in both after; five-concept mixes gave 4.0 to 4.2 before and after. Peak memory was 1,909 MB before and 1,997 MB after. `benchmark-rerank` was not slower after; its "before" run shared the machine with other work, so its lower speed is not a gain.
-- **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the 2026-12-26 index. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10 to first. Repeated on 5d06796 with the same result.
+- **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the 2026-12-26 index. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10, with `low_confidence` true, to first, with `low_confidence` false. Repeated on 15e7b37 with the same result.
 
 ## Issues & Solutions
 
 Found by the first review round and fixed in 1129374 and 5d06796:
 
-- **Cut words.** A window edge could turn `watchdogs` into a match for `watchdog`, and a word longer than the 40-character overlap could be cut in both neighbouring windows. Only whole words count now, and a window that would start inside a query word starts at that word, so window starts are no longer exact multiples of 800.
+- **Cut words.** A window edge could turn `watchdogs` into a match for `watchdog`, and a word longer than the 40-character overlap could be cut in both neighbouring windows. Only whole words count now, and a query word that crosses a multiple of 800 adds a window that starts at that word.
 - **Docs label (differs from the plan above).** The plan labels docs windows with title and section. The vector index does not return those fields, so most docs windows had no label. They now use the page path, which both indexes return, without a re-index.
 - **Letters that lowercase to ASCII.** A query of Kelvin signs matched the ASCII word `kkk`. Words are now found before lowercasing.
 - **Benchmark.** It now runs the function that `cross_encoder` really uses, skips sampled text that would run as several searches, and fails if a refresh changes the index during the run.
+
+Found by the second review round and fixed in 531115a and 15e7b37:
+
+- **Lost windows.** The first version of the cut-word fix moved a window back to the cut word instead of adding one, so a window with more query words could be dropped. Both are scored now. No benchmark query changed rank.
+- **Benchmark timing.** Time that overlapping calls share counts once, and the largest-chunk timing uses the function that ships.
 
 Accepted, not fixed:
 
@@ -245,4 +250,10 @@ Accepted, not fixed:
 
 ## Final Results
 
-The reranker scores the part of a chunk that matches the query. For text past character 1,000 the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%, and every acceptance limit passed. The cost is 7 of 500 queries that slipped from first place to second or third; paraphrases gain little. The status above changes to `In Review` when the PR opens.
+Measured on 15e7b37 with pipecat 8ffe5512 indexed. The full table is under Findings.
+
+- Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
+- Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up.
+- Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
+- Cost: 1.4 ms per search at p95; model time did not change.
+- Every acceptance limit passed.
