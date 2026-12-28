@@ -142,6 +142,7 @@ def open_index_for_reading(storage: StorageConfig) -> IndexStore | PostgresServi
         index = open_postgres_reader(storage)
         try:
             index.open_now()
+            index.pin()
         except BaseException:
             index.close()
             raise

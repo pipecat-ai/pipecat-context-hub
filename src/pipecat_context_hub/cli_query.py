@@ -325,6 +325,22 @@ def _resolve_reranker(
 
 
 @contextlib.contextmanager
+def _exit_when_unavailable() -> Iterator[None]:
+    """Exit with the reason and its code when the index cannot be read, at the open or later.
+
+    An index in Postgres can go away between two reads of one command.
+    """
+    try:
+        yield
+    except RefreshInProgressError as exc:
+        _echo_stderr_warning(f"Error: {exc}")
+        raise SystemExit(EXIT_REFRESH_IN_PROGRESS) from exc
+    except IndexUnavailableError as exc:
+        _echo_stderr_warning(f"Error: {exc}")
+        raise SystemExit(EXIT_INDEX_UNREADY) from exc
+
+
+@contextlib.contextmanager
 def _query_runtime(config: HubConfig, *, needs_embeddings: bool) -> Iterator[_QueryRuntime]:
     """Open the index and build a retriever for a single tool dispatch.
 
@@ -338,15 +354,9 @@ def _query_runtime(config: HubConfig, *, needs_embeddings: bool) -> Iterator[_Qu
     from pipecat_context_hub.services.index.reopening import open_index_for_reading
     from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 
-    try:
+    with _exit_when_unavailable():
         # Same open-and-check as `serve`, so the two report the same problems.
         index_store = open_index_for_reading(config.storage)
-    except RefreshInProgressError as exc:
-        _echo_stderr_warning(f"Error: {exc}")
-        raise SystemExit(EXIT_REFRESH_IN_PROGRESS) from exc
-    except IndexUnavailableError as exc:
-        _echo_stderr_warning(f"Error: {exc}")
-        raise SystemExit(EXIT_INDEX_UNREADY) from exc
 
     try:
         embedding_svc = None
@@ -433,7 +443,10 @@ def _invoke(ctx: click.Context, tool: str, args: dict[str, Any], *, needs_embedd
     # Drop None/empty values so handler-side pydantic models see absent
     # fields, exactly as an MCP client omitting them.
     cleaned = {k: v for k, v in args.items() if v is not None and v != () and v != []}
-    with _query_runtime(config, needs_embeddings=needs_embeddings) as runtime:
+    with (
+        _exit_when_unavailable(),
+        _query_runtime(config, needs_embeddings=needs_embeddings) as runtime,
+    ):
         try:
             request = parse_arguments(tool, cleaned)
             # The same corpus hint and staleness footer the MCP door adds, from the

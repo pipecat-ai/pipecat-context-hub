@@ -22,12 +22,14 @@ import asyncio
 import contextlib
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -40,8 +42,8 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.services.index.vector import (
-    _apply_post_filters,
-    _build_where_clause,
+    EXACT_FILTER_KEYS,
+    POST_FILTER_KEYS,
     _metadata_to_record_fields,
     _record_to_metadata,
 )
@@ -52,6 +54,7 @@ from pipecat_context_hub.shared.interfaces import (
     FatalIndexError,
     IndexUnavailableError,
 )
+from pipecat_context_hub.shared.paths import redact_home_in_text
 from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult
 
 logger = logging.getLogger(__name__)
@@ -62,7 +65,7 @@ _Conn = psycopg.Connection[tuple[Any, ...]]
 
 # Bump when the tables of a build change shape: a build with another number is
 # neither read nor continued, and `refresh --reset-index` replaces it.
-_FORMAT = 1
+_FORMAT = 2
 # The one address a local hub reads and writes. A column rather than an
 # assumption, so that one database can later hold several versions.
 _ADDRESS = "local"
@@ -76,6 +79,12 @@ _KEEPALIVE = {
     "tcp_user_timeout": 20_000,  # milliseconds; for a query that is under way (Linux only)
 }
 _POOL_SIZE = 8
+# The longest that one read may run, unless the address, the role or the database sets
+# a limit of its own. Below the time that a call waits for a connection, so that slow
+# searches cannot make every other call fail.
+_READ_TIMEOUT_MS = 8000
+# How long the clean-up after a refresh waits for someone who still reads an old build.
+_DROP_WAIT_MS = 5000
 # A longer term cannot be a btree key (2,704 bytes at most), so it is hashed.
 _MAX_TERM_BYTES = 1000
 _BATCH = 1000
@@ -131,44 +140,69 @@ _BUILD_TABLES = (
         PRIMARY KEY (term, id) INCLUDE (tf))""",
 )
 _TABLES = ("chunk", "vec", "post")
-# Metadata that the vector half filters on in SQL (see `_build_where_clause`).
-_VECTOR_FILTER_KEYS = (
-    "repo",
-    "content_type",
-    "foundational_class",
-    "language",
-    "domain",
-    "execution_mode",
-    "method_name",
-    "chunk_type",
-    "is_dataclass",
-)
-_POST_FILTER_KEYS = ("path", "capability_tags", "class_name", "module_path", "yields", "calls")
+# How the vector half's post-filters match (`_apply_post_filters`): these are prefixes,
+# the others are members of a list.
+_PREFIX_FILTER_KEYS = ("path", "class_name", "module_path")
 _RECORD = sql.SQL(
     "c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path, c.commit_sha, "
     "c.indexed_at, c.metadata_json"
 )
 
 
-def _address_parts(url: str) -> dict[str, Any] | None:
-    """The parts of *url*, or None if it is not an address whose host, port and
-    database name are safe to show.
+# An address as a URL. Stricter than libpq, which accepts a password that is not
+# percent-encoded, stops reading it at its first special character, and takes the rest for
+# the host, the port, the database name or an option. Here the only "@" is the one that
+# ends the password, and nothing before it can end the password earlier.
+_URL = re.compile(
+    r"postgres(?:ql)?://"
+    r"(?:[^@/?#\[\]\s]*@)?"  # user and password
+    r"[^@/?#\s]*"  # hosts and ports
+    r"(?:/[^@/?#\s]*)?"  # database name
+    r"(?:\?[^@#\s]*)?"  # options
+)
+# The decoded values that are shown. The other form of an address, `key=value`, and the
+# options of a URL can set them to anything, a whole second address included.
+_HOST_NAME = re.compile(r"[\w.-]+")
+_SOCKET_DIR = re.compile(r"/[\w./+~-]*")
+_PORT = re.compile(r"[0-9]{1,5}")
+_DATABASE = re.compile(r"[\w.$ -]+")
 
-    An ``@`` or ``/`` that is not percent-encoded ends the password early, and
-    libpq then reads the rest of it as the host, the port or the database name.
+
+def _is_host(value: str) -> bool:
+    if ":" not in value:
+        return bool(_HOST_NAME.fullmatch(value) or _SOCKET_DIR.fullmatch(value))
+    address, _, zone = value.partition("%")
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return False
+    return not zone or bool(_HOST_NAME.fullmatch(zone))
+
+
+def _location(url: str) -> str | None:
+    """The host, port and database name of *url*, or None if it is refused.
+
+    The one place that decides whether an address is used at all, and the one source
+    of what is shown of it.
     """
+    is_url = url.startswith(("postgresql://", "postgres://"))
+    if is_url and not _URL.fullmatch(url):
+        return None
     try:
         info = conninfo_to_dict(url)
     except psycopg.Error:
         return None
+    hosts = str(info.get("host") or "").split(",")
     ports = str(info.get("port") or "").split(",")
-    if not all(port.isdecimal() for port in ports if port):
+    name = str(info.get("dbname") or "")
+    if not all(_is_host(host) for host in hosts if host):
         return None
-    if url.startswith(("postgresql://", "postgres://")):
-        authority, _, rest = url.partition("://")[2].partition("/")
-        if authority.count("@") > 1 or "@" in rest.partition("?")[0]:
-            return None
-    return info
+    if not all(_PORT.fullmatch(port) and int(port) < 65536 for port in ports if port):
+        return None
+    if name and not _DATABASE.fullmatch(name):
+        return None
+    shown = ",".join(f"[{host}]" if ":" in host else host for host in hosts)
+    return f"postgresql://{shown or 'localhost'}:{','.join(ports) or 5432}/{name}"
 
 
 def _connect_options(url: str) -> dict[str, Any]:
@@ -184,11 +218,7 @@ def _connect_options(url: str) -> dict[str, Any]:
 
 def describe_database(url: str) -> str:
     """*url* without the user name, password or options, for logs and status."""
-    info = _address_parts(url)
-    if info is None:
-        return "postgresql://(invalid address)"
-    host, port = info.get("host") or "localhost", info.get("port") or 5432
-    return f"postgresql://{host}:{port}/{info.get('dbname') or ''}"
+    return _location(url) or "postgresql://(invalid address)"
 
 
 class DatabaseLostError(FatalIndexError):
@@ -199,10 +229,25 @@ class DatabaseLostError(FatalIndexError):
     """
 
 
+def _log_reason(location: str, exc: Exception) -> None:
+    """Log what the database said. Only there: it can name the user, the server's IP
+    address and the password file, and an MCP client gets every message that is raised."""
+    logger.warning(
+        "The index database at %s reported: %s", location, redact_home_in_text(str(exc).strip())
+    )
+
+
 def _unavailable(location: str, exc: Exception) -> IndexUnavailableError:
-    # psycopg's connection errors name the host and user, never the password.
+    _log_reason(location, exc)
+    if isinstance(exc, PoolTimeout):
+        reason = f"no connection within {_CONNECT_TIMEOUT_SECS} seconds"
+    elif getattr(exc, "sqlstate", None):
+        reason = f"it answered with {type(exc).__name__}"
+    else:
+        reason = "the connection failed"
     return IndexUnavailableError(
-        f"The index database at {location} cannot be used right now: {str(exc).strip()}. "
+        f"The index database at {location} cannot be used right now: {reason}. "
+        "The log of the hub has the details. "
         "Check that it is running and that PIPECAT_HUB_DATABASE_URL is right, then retry."
     )
 
@@ -218,14 +263,16 @@ def _parse_url(storage: StorageConfig) -> tuple[str, str]:
     if storage.database_url is None:
         raise ValueError("no database URL is configured")
     url = storage.database_url.get_secret_value()
-    if _address_parts(url) is None:
+    location = _location(url)
+    if location is None:
         # Without the reason: the parser's message can quote the value.
         raise IndexUnavailableError(
             "PIPECAT_HUB_DATABASE_URL is not a valid Postgres address. "
-            "Expected postgresql://user:password@host:5432/database, with special "
-            "characters in the password percent-encoded (@ as %40, / as %2F)"
+            "Expected postgresql://user:password@host:5432/database, with special characters "
+            "percent-encoded (@ as %40, / as %2F), and in the database name only letters, "
+            "digits, spaces and . _ - $"
         )
-    return url, describe_database(url)
+    return url, location
 
 
 class _Tokenizer:
@@ -294,13 +341,51 @@ def _record(row: Sequence[Any]) -> ChunkedRecord:
 def _filter_sql(filters: dict[str, Any]) -> tuple[list[sql.SQL], list[Any]]:
     """The keyword half's filters: FTS5's clauses in Postgres spelling.
 
-    SQLite's LIKE ignores case, and a backslash is Postgres's default escape.
+    SQLite's LIKE ignores the case of ASCII letters only, as Postgres does under the "C"
+    collation, and a backslash is Postgres's default escape.
     """
     clauses, params = FTSIndex._build_filter_sql(filters)
     # The clauses are fixed templates; every value stays in *params*.
     return [
-        sql.SQL(c.replace("LIKE ? ESCAPE '\\'", "ILIKE %s").replace("?", "%s")) for c in clauses
+        sql.SQL(c.replace("LIKE ? ESCAPE '\\'", 'COLLATE "C" ILIKE %s').replace("?", "%s"))
+        for c in clauses
     ], params
+
+
+def _filter_values(record: ChunkedRecord) -> dict[str, Any]:
+    """What the vector half can filter *record* on, with the values Chroma's half compares."""
+    meta = _record_to_metadata(record)
+    returned = _metadata_to_record_fields(record.chunk_id, "", meta).metadata
+    values = {key: meta.get(key) for key in EXACT_FILTER_KEYS}
+    values |= {key: returned.get(key) for key in POST_FILTER_KEYS}
+    values["path"] = record.path
+    return {key: _json_text(value) for key, value in values.items() if value is not None}
+
+
+def _json_text(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_json_text(item) for item in value]
+    return _text(value) if isinstance(value, str) else value
+
+
+def _vector_filter_sql(filters: dict[str, Any]) -> tuple[sql.Composed, list[Any]]:
+    """The vector half's filters as a condition on ``filters`` (see :func:`_filter_values`).
+
+    All of them are in SQL, so that the nearest records are chosen among those that match.
+    """
+    equal = {key: _json_text(filters[key]) for key in EXACT_FILTER_KEYS if key in filters}
+    clauses, params = ["filters @> %s::jsonb"], []
+    for key in POST_FILTER_KEYS:
+        if key not in filters:
+            continue
+        value = filters[key]
+        if key in _PREFIX_FILTER_KEYS:
+            clauses.append("starts_with(coalesce(filters->>%s, ''), %s)")
+            params += [key, value]
+        elif members := value if isinstance(value, list) else [str(value)]:
+            equal[key] = _json_text(members)
+    # The clauses are fixed templates; every value stays in *params*.
+    return sql.SQL(" AND ").join(map(sql.SQL, clauses)), [json.dumps(equal), *params]
 
 
 class _BuildReader:
@@ -316,9 +401,13 @@ class _BuildReader:
         self.build = build
         #: Tells builds apart that have the same number, as when the database was made anew.
         self.version = (build, published_at)
-        self._run = run
+        self._execute = run
         self._tokenizer = tokenizer
         self._tables = _names(build)
+
+    def _run(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
+        # A search text or filter can hold NUL, which a stored text never does.
+        return self._execute(query, [_text(p) if isinstance(p, str) else p for p in params])
 
     def rows(self, query: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
         """Run *query*, in which ``{chunk}``, ``{vec}`` and ``{post}`` are this build's tables."""
@@ -330,20 +419,17 @@ class _BuildReader:
         if query.query_embedding is None:
             logger.warning("vector_search called without query_embedding")
             return []
-        post_filter = any(key in query.filters for key in _POST_FILTER_KEYS)
-        where = _build_where_clause(query.filters)
-        conditions = [] if where is None else where.get("$and", [where])
-        wanted = {key: test["$eq"] for item in conditions for key, test in item.items()}
+        where, params = _vector_filter_sql(query.filters)
         vector = _vector_literal(query.query_embedding)
-        rows = self.rows(
-            "WITH hit AS MATERIALIZED ("
-            " SELECT id, embedding <=> %s::vector AS distance FROM {vec}"
-            " WHERE filters @> %s::jsonb ORDER BY distance, id LIMIT %s)"
-            " SELECT c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path,"
-            " c.commit_sha, c.indexed_at, c.metadata_json, hit.distance"
-            " FROM hit JOIN {chunk} c USING (id) ORDER BY hit.distance, id",
-            # Three times as many when some are dropped afterwards, as in Chroma's half.
-            (vector, json.dumps(wanted), query.limit * (3 if post_filter else 1)),
+        rows = self._run(
+            sql.SQL(
+                "WITH hit AS MATERIALIZED ("
+                " SELECT id, embedding <=> %s::vector AS distance FROM {vec}"
+                " WHERE {where} ORDER BY distance, id LIMIT %s)"
+                " SELECT {record}, hit.distance"
+                " FROM hit JOIN {chunk} c USING (id) ORDER BY hit.distance, id"
+            ).format(where=where, record=_RECORD, **self._tables),
+            [vector, *params, query.limit],
         )
         results = []
         for row in rows:
@@ -353,9 +439,7 @@ class _BuildReader:
                 record.chunk_id, record.content, _record_to_metadata(record)
             )
             results.append(IndexResult(chunk=record, score=1.0 - row[9] / 2.0, match_type="vector"))
-        if post_filter:
-            results = _apply_post_filters(results, query.filters)
-        return results[: query.limit]
+        return results
 
     # -- keyword half ------------------------------------------------------
 
@@ -395,7 +479,8 @@ class _BuildReader:
         parts must follow each other, and it counts as one word.
         """
         words = [self._tokenizer.words(w.replace('"', "")) for w in query.query_text.split()]
-        phrases = [w for w in words if w]
+        # FTS5 adds the score of a word once for each time that the query has it.
+        phrases = Counter(tuple(w) for w in words if w)
         if not phrases:
             return []
         post, chunk = self._tables["post"], self._tables["chunk"]
@@ -411,17 +496,16 @@ class _BuildReader:
                 )
                 params.append(terms[0])
                 continue
+            # One join for each different term, however often the phrase repeats it.
+            tables = {term: sql.Identifier(f"p{j}") for j, term in enumerate(dict.fromkeys(terms))}
             joins = [
-                sql.SQL("JOIN {} {p} ON {p}.id = p0.id AND {p}.term = %s").format(
-                    post, p=sql.Identifier(f"p{j}")
-                )
-                for j in range(1, len(terms))
+                sql.SQL("JOIN {} {p} ON {p}.id = p0.id AND {p}.term = %s").format(post, p=table)
+                for table in list(tables.values())[1:]
             ]
             follows = [
-                sql.SQL("start + {} = ANY ({}.positions)").format(
-                    sql.Literal(j), sql.Identifier(f"p{j}")
-                )
-                for j in range(1, len(terms))
+                sql.SQL("start + {} = ANY ({}.positions)").format(sql.Literal(j), tables[term])
+                for j, term in enumerate(terms)
+                if j
             ]
             ctes.append(
                 sql.SQL(
@@ -429,7 +513,7 @@ class _BuildReader:
                     " unnest(p0.positions) AS start WHERE p0.term = %s AND {} GROUP BY p0.id)"
                 ).format(hit, post, sql.SQL(" ").join(joins), sql.SQL(" AND ").join(follows))
             )
-            params += [*terms[1:], terms[0]]
+            params += [*list(tables)[1:], terms[0]]
 
         hits = [sql.Identifier(f"hit{i}") for i in range(len(phrases))]
         ctes.append(
@@ -450,9 +534,10 @@ class _BuildReader:
         )
         score = sql.SQL(" + ").join(
             sql.SQL(
-                "weight.{} * {h}.tf * 2.2 / ({h}.tf + 1.2 * (0.25 + 0.75 * c.len / weight.len))"
-            ).format(sql.Identifier(f"idf{i}"), h=hit)
-            for i, hit in enumerate(hits)
+                "{} * (weight.{} * ({h}.tf * 2.2"
+                " / ({h}.tf + 1.2 * (0.25 + 0.75 * c.len / weight.len))))"
+            ).format(sql.Literal(count), sql.Identifier(f"idf{i}"), h=hit)
+            for i, (hit, count) in enumerate(zip(hits, phrases.values(), strict=True))
         )
         clauses, filter_params = _filter_sql(query.filters)
         ctes.append(
@@ -546,6 +631,16 @@ def _configure(conn: _Conn) -> None:
     conn.execute("SET join_collapse_limit = 1")
 
 
+def _configure_reader(conn: _Conn) -> None:
+    _configure(conn)
+    # A limit that the address, the role or the database sets is left as it is.
+    conn.execute(
+        "SELECT set_config('statement_timeout', %s, false)"
+        " WHERE current_setting('statement_timeout') = '0'",
+        (str(_READ_TIMEOUT_MS),),
+    )
+
+
 class PostgresIndexStore:
     """The writer that ``refresh`` uses, with ``IndexStore``'s methods.
 
@@ -562,7 +657,6 @@ class PostgresIndexStore:
         self._data_dir = storage.data_dir
         self._lock = threading.RLock()
         self._tokenizer = _Tokenizer()
-        self._published = False
         try:
             self._conn: _Conn = psycopg.connect(url, **_connect_options(url))
         except psycopg.Error as exc:
@@ -626,10 +720,13 @@ class PostgresIndexStore:
             else self._create(None if reset or live is None else live[0])
         )
         self._reader = _BuildReader(build_id, self._run, self._tokenizer)
+        self._count_records()
+        logger.info("Writing index build %d in %s", build_id, self.location)
+
+    def _count_records(self) -> None:
         self._next_id = int(self._reader.rows("SELECT coalesce(max(id), 0) + 1 FROM {chunk}")[0][0])
         #: As in ``IndexStore``: no skip marker may vouch for missing vectors.
         self.vector_empty = self.vector_count() == 0
-        logger.info("Writing index build %d in %s", build_id, self.location)
 
     def _create(self, source: int | None) -> int:
         conn = self._conn
@@ -740,16 +837,10 @@ class PostgresIndexStore:
             for record in records:
                 if record.embedding is None:
                     continue
-                meta = _record_to_metadata(record)
-                filters = {
-                    key: _text(value) if isinstance(value, str) else value
-                    for key in _VECTOR_FILTER_KEYS
-                    if (value := meta.get(key)) is not None
-                }
                 out.write_row(
                     (
                         ids[record.chunk_id],
-                        json.dumps(filters),
+                        json.dumps(_filter_values(record)),
                         _vector_literal(record.embedding),
                     )
                 )
@@ -840,15 +931,31 @@ class PostgresIndexStore:
                     " SET previous = live.build, build = excluded.build",
                     (_ADDRESS, build),
                 )
-            self._published = True
-            old = conn.execute(
-                "SELECT b.id FROM pipecat_hub.build b JOIN pipecat_hub.live l USING (address)"
-                " WHERE b.address = %s AND b.id <> l.build AND b.id IS DISTINCT FROM l.previous",
-                (_ADDRESS,),
-            ).fetchall()
-            for (old_build,) in old:
-                self._drop(old_build)
         logger.info("Published index build %d in %s", build, self.location)
+        self._drop_old_builds()
+
+    def _drop_old_builds(self) -> None:
+        """Drop every build but the live one and the one before it.
+
+        The new build is live by now, so a failure here must not fail the refresh.
+        The next one tries again.
+        """
+        with self._lock:
+            try:
+                self._conn.execute(f"SET lock_timeout = {_DROP_WAIT_MS:d}")
+                old = self._conn.execute(
+                    "SELECT b.id FROM pipecat_hub.build b JOIN pipecat_hub.live l USING (address)"
+                    " WHERE b.address = %s AND b.id <> l.build AND b.id IS DISTINCT FROM l.previous",
+                    (_ADDRESS,),
+                ).fetchall()
+                for (build,) in old:
+                    self._drop(build)
+            except psycopg.Error as exc:
+                logger.warning(
+                    "The new index is live, but an old one could not be deleted yet (%s). "
+                    "The next refresh tries again",
+                    str(exc).strip(),
+                )
 
     # -- reads of the build being written ----------------------------------
 
@@ -920,6 +1027,7 @@ class PostgresServingIndex:
         self._tokenizer = _Tokenizer()
         self._listeners: list[Callable[[], None]] = []
         self._seen: object = None
+        self._pinned: _BuildReader | None = None
         self._counts: dict[str, tuple[object, Any]] = {}
         self._lock = threading.Lock()
         self._held = threading.local()
@@ -934,7 +1042,7 @@ class PostgresServingIndex:
             # The pool retries at growing intervals and starts no other attempt
             # meanwhile. Give up early, so that the next call after an outage connects.
             reconnect_timeout=_CONNECT_TIMEOUT_SECS,
-            configure=_configure,
+            configure=_configure_reader,
             check=ConnectionPool.check_connection,
             kwargs=_connect_options(url),
         )
@@ -973,6 +1081,13 @@ class PostgresServingIndex:
             except Exception:
                 logger.warning("Index change listener failed", exc_info=True)
 
+    def pin(self) -> None:
+        """Read only the build that is live now, for as long as this index is open.
+
+        For a command or an export, whose reads together give one result.
+        """
+        self._pinned = self._live_reader()
+
     def unavailable_reason(self) -> str | None:
         """Gate run before every tool call: a message to answer with, or None."""
         try:
@@ -1002,6 +1117,14 @@ class PostgresServingIndex:
     def _run(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
         return self._with_connection(lambda conn: conn.execute(query, params).fetchall())
 
+    def _run_unlimited(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
+        def work(conn: _Conn) -> list[tuple[Any, ...]]:
+            with conn.transaction():
+                conn.execute("SET LOCAL statement_timeout = 0")
+                return conn.execute(query, params).fetchall()
+
+        return self._with_connection(work)
+
     def _with_connection(self, work: Callable[[_Conn], _T]) -> _T:
         if self._closed:
             raise IndexUnavailableError("The Pipecat context hub is shutting down.")
@@ -1015,17 +1138,23 @@ class PostgresServingIndex:
             ) from exc
         except psycopg.errors.InsufficientPrivilege as exc:
             # Each refresh creates new tables, so a grant on the old ones is not enough.
+            _log_reason(self.location, exc)
             raise IndexUnavailableError(
-                f"The database user may not read the index at {self.location}: "
-                f"{exc.diag.message_primary}. Grant it USAGE on the schema pipecat_hub and "
-                "SELECT on its tables, with default privileges for the tables of later "
-                "refreshes (docs/configuration.md)."
+                f"The database user may not read the index at {self.location}. "
+                "Grant it USAGE on the schema pipecat_hub and SELECT on its tables, with "
+                "default privileges for the tables of later refreshes (docs/configuration.md)."
             ) from exc
-        except (psycopg.OperationalError, psycopg.InterfaceError, PoolTimeout) as exc:
+        except psycopg.errors.QueryCanceled as exc:
+            _log_reason(self.location, exc)
+            raise IndexUnavailableError(
+                "The index database took too long to answer, so this call was stopped. "
+                "Retry it, a search with fewer or less common words."
+            ) from exc
+        except (psycopg.Error, PoolTimeout) as exc:
             raise _unavailable(self.location, exc) from exc
 
     def _live_reader(self) -> _BuildReader:
-        held: _BuildReader | None = getattr(self._held, "reader", None)
+        held: _BuildReader | None = getattr(self._held, "reader", None) or self._pinned
         if held is not None:
             return held
         live = self._with_connection(_live_build)
@@ -1078,5 +1207,9 @@ class PostgresServingIndex:
         return self._live_reader().vector_count()
 
     def get_vector_page(self, *, offset: int, limit: int, include: list[Any]) -> dict[str, Any]:
-        """Raw vector records, for export tools."""
-        return self._live_reader().vector_page(offset=offset, limit=limit, include=include)
+        """Raw vector records, for export tools. :meth:`pin` first, to read several pages.
+
+        A page is large and can take long to send, so no time limit applies.
+        """
+        reader = _BuildReader(self._live_reader().build, self._run_unlimited, self._tokenizer)
+        return reader.vector_page(offset=offset, limit=limit, include=include)

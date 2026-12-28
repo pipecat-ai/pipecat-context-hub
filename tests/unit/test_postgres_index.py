@@ -16,23 +16,33 @@ import asyncio
 import builtins
 import logging
 import os
+import re
 import sys
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 from click.testing import CliRunner
 from pydantic import SecretStr
 
-from pipecat_context_hub import cli
+from pipecat_context_hub import cli, cli_query
 from pipecat_context_hub.services.index import reopening
+from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.services.index.store import IndexStore
+from pipecat_context_hub.services.index.vector import EXACT_FILTER_KEYS, POST_FILTER_KEYS
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
 from pipecat_context_hub.shared.env_loading import load_env_layers
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
-from pipecat_context_hub.shared.index_lock import RefreshInProgressError
+from pipecat_context_hub.shared.index_lock import (
+    CLONES_LOCK,
+    REFRESH_LOCK,
+    SERVE_LOCK,
+    RefreshInProgressError,
+    lock_path,
+)
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult
 from tests.unit.test_config import _REPO_ROOT, _import_script
@@ -41,6 +51,7 @@ from tests.unit.test_index_store import _make_record, _random_embedding
 psycopg = pytest.importorskip("psycopg")
 
 from psycopg import conninfo, sql  # noqa: E402
+from psycopg_pool import PoolTimeout  # noqa: E402
 
 from pipecat_context_hub.services.index import postgres as pg  # noqa: E402
 
@@ -49,6 +60,32 @@ needs_server = pytest.mark.skipif(
     not _SERVER, reason="PIPECAT_HUB_TEST_DATABASE_URL is not set (needs Postgres with pgvector)"
 )
 _SECRET = "s3cret-pass"
+
+# Where a password can stand in an address, by name: the address, and what is shown of it.
+# None: such an address is never accepted.
+_PLACES: dict[str, tuple[str, str | None]] = {
+    "url": ("postgresql://u:{pw}@db:6000/hub", "postgresql://db:6000/hub"),
+    "url, encoded": ("postgresql://u:{quoted}@db:6000/hub", "postgresql://db:6000/hub"),
+    "url, no database": ("postgres://u:{pw}@db", "postgresql://db:5432/"),
+    "url, several hosts": ("postgresql://u:{pw}@a:1,b:2/hub", "postgresql://a,b:1,2/hub"),
+    "url, IPv6": ("postgresql://u:{quoted}@[::1]:6000/hub", "postgresql://[::1]:6000/hub"),
+    "url, IPv6, raw": ("postgresql://u:{pw}@[::1]:6000/hub", "postgresql://[::1]:6000/hub"),
+    "url, socket": ("postgresql://u:{quoted}@/hub?host=/run/pg", "postgresql:///run/pg:5432/hub"),
+    "url, socket, raw": ("postgresql://u:{pw}@/hub?host=/run/pg", "postgresql:///run/pg:5432/hub"),
+    "option": ("postgresql://db/hub?user=u&password={quoted}", "postgresql://db:5432/hub"),
+    "option, raw": ("postgresql://db/hub?user=u&password={pw}", "postgresql://db:5432/hub"),
+    "address as ?host=": ("postgresql:///hub?host=u:{pw}@db", None),
+    "address as ?host=, encoded": ("postgresql:///hub?host=u%3A{quoted}%40db", None),
+    "address as ?dbname=": ("postgresql://db/?dbname=postgresql://u:{pw}@db/hub", None),
+    "address as the path": ("postgresql://db/postgresql%3A%2F%2Fu%3A{quoted}%40db%2Fhub", None),
+    "keys": ("host=db port=6000 dbname=hub password={pw}", "postgresql://db:6000/hub"),
+    "keys, quoted": ("host=db dbname=hub password='{pw}'", "postgresql://db:5432/hub"),
+    "address as dbname": ("dbname=postgresql://u:{pw}@db/hub", None),
+    "address as dbname, quoted": ("host=db dbname='postgresql://u:{pw}@db/hub'", None),
+    "keys as dbname": ("dbname='host=db password={pw}'", None),
+    "address as host": ("dbname=hub host=u:{pw}@db", None),
+    "address as port": ("host=db port='6000 u:{pw}@db'", None),
+}
 
 
 @pytest.fixture(scope="module")
@@ -73,12 +110,16 @@ def storage(database: str, tmp_path: Path) -> StorageConfig:
 
 
 def _publish(
-    storage: StorageConfig, records: list[ChunkedRecord], *, reset: bool = False, **metadata: str
+    storage: StorageConfig,
+    records: list[ChunkedRecord],
+    metadata: Mapping[str, str] | None = None,
+    *,
+    reset: bool = False,
 ) -> None:
     store = pg.PostgresIndexStore(storage, reset=reset)
     try:
         asyncio.run(store.upsert(records))
-        store.set_metadata_batch(metadata)
+        store.set_metadata_batch(dict(metadata or {}))
         store.publish()
     finally:
         store.close()
@@ -125,7 +166,9 @@ def _corpus() -> list[ChunkedRecord]:
             "module_path": f"pipecat.services.mod_{i % 4}",
             "class_name": f"Mod{i % 4}Service",
             "method_name": "push_frame" if i % 5 else "run",
-            "domain": "backend",
+            "domain": "backend" if i % 4 else "frontend",
+            "foundational_class": f"07-interruptible_{i % 3}",
+            "execution_mode": "local" if i % 5 else "cloud",
             "is_dataclass": i % 4 == 0,
             "capability_tags": ["tts", "stt"] if i % 2 else ["llm"],
             "yields": ["Frame"] if i % 2 else [],
@@ -138,7 +181,7 @@ def _corpus() -> list[ChunkedRecord]:
                 content_type=("doc", "code", "source")[i % 3],
                 source_url=f"https://example.com/{i % 2}",
                 repo=None if i % 3 == 0 else f"org/repo_{i % 2}",
-                path=f"src/Mod_{i % 4}/file{i}.py",
+                path=f"src/Mod_{i % 4}/file{i}.py" if i < 10 else f"src/{'Éé'[i % 2]}cole/{i}.py",
                 embedding=_random_embedding(i),
                 metadata=metadata,
             )
@@ -152,14 +195,23 @@ _FILTERS: list[dict[str, Any]] = [
     {"repo": "org/repo_1"},
     {"content_type": "code"},
     {"language": "python", "chunk_type": "method"},
+    {"domain": "frontend"},
+    {"foundational_class": "07-interruptible_1"},
+    {"execution_mode": "cloud"},
     {"path": "src/mod_1"},  # LIKE ignores case, and "_" is not a wildcard
     {"path": "src/Mod%"},
+    {"path": "src/écol"},  # it ignores the case of ASCII letters only
+    {"path": "SRC/École"},
     {"module_path": "pipecat.services.mod_1"},
     {"class_name": "Mod1"},
     {"method_name": "push_frame"},
     {"capability_tags": ["tts"]},
+    {"capability_tags": ["stt", "tts"]},
+    {"capability_tags": "llm"},
+    {"capability_tags": []},
     {"yields": "Frame"},
     {"calls": "push_frame"},
+    {"calls": "push_frame", "path": "src/Mod_1", "language": "python"},
     {"is_dataclass": True},
 ]
 
@@ -194,6 +246,9 @@ class TestSameAnswersAsEmbedded:
         embedded, store = pair
         for text in (
             "frame",
+            "frame frame frame push",  # a repeated word counts each time
+            "push_frame push_frame frame push_frame",
+            "frames.frames.frames frame",  # a phrase that repeats a word
             "push_frame",  # one word that the tokenizer splits: a phrase
             "push frame",
             "running",
@@ -210,16 +265,69 @@ class TestSameAnswersAsEmbedded:
             self._assert_same(
                 _keyword(embedded, text, filters=filters), _keyword(store, text, filters=filters)
             )
-        for limit in (2, 20):
-            self._assert_same(
-                _vector(embedded, 3, filters=filters, limit=limit),
-                _vector(store, 3, filters=filters, limit=limit),
-            )
+        # Chroma filters some keys only after it took the nearest records, so its answer
+        # is complete only with a limit that takes them all.
+        nearest = _vector(embedded, 3, filters=filters, limit=20)
+        for limit in (1, 2, 20):
+            self._assert_same(nearest[:limit], _vector(store, 3, filters=filters, limit=limit))
         if filters:
             self._assert_same(
                 _keyword(embedded, "", filters=filters, filter_only=True, limit=4),
                 _keyword(store, "", filters=filters, filter_only=True, limit=4),
             )
+
+    def test_every_filter_is_compared(self) -> None:
+        """A filter that one half gains has to be in the table above."""
+        assert {key for filters in _FILTERS for key in filters} == {
+            *EXACT_FILTER_KEYS,
+            *POST_FILTER_KEYS,
+        }
+
+    def test_many_repeated_words(self, storage: StorageConfig) -> None:
+        """Each repeat was one more join of the same rows: a minute for one short query.
+
+        The score still counts every repeat, and the query names each word once.
+        """
+        embedded = FTSIndex(storage.data_dir / "f.db", create=True)
+        records = _corpus()
+        embedded.upsert(records)
+        _publish(storage, records)
+        index = pg.PostgresServingIndex(storage)
+        try:
+            for text in ("frame " * 150, "push_frame frame " * 50, "frames." * 140, "x.x " * 200):
+                query = IndexQuery(query_text=text)
+                self._assert_same(embedded.search(query), _keyword(index, text))
+            sent: list[str] = []
+
+            def run(query: Any, params: Any) -> Any:
+                sent.append(query.as_string())
+                return index._run(query, params)
+
+            reader = pg._BuildReader(index._live_reader().build, run, index._tokenizer)
+            reader.keyword_search(IndexQuery(query_text="a.a.b.a a.a.b.a b " * 20))
+            assert sent[0].count('."post_') == 3  # a and b of the phrase, and b
+        finally:
+            index.close()
+            embedded.close()
+
+    def test_filtered_vectors_are_the_nearest_that_match(self, storage: StorageConfig) -> None:
+        """The filter ran on the nearest 3 x limit records, and could leave none of them."""
+        records = [
+            _make_record(f"r{i}", embedding=[1.0, i / 100, *[0.0] * 382], path=f"{i // 10}/x.py")
+            for i in range(40)
+        ]
+        _publish(storage, records)
+        index = pg.PostgresServingIndex(storage)
+        try:
+            query = IndexQuery(
+                query_text="q",
+                query_embedding=records[0].embedding,
+                filters={"path": "3/"},
+                limit=2,
+            )
+            assert _ids(asyncio.run(index.vector_search(query))) == ["r30", "r31"]
+        finally:
+            index.close()
 
     def test_lookup_by_id_and_limit(self, pair: tuple[IndexStore, Any]) -> None:
         for query in (
@@ -291,7 +399,7 @@ class TestBuilds:
         assert "holds no index yet" in serving().unavailable_reason()
 
     def test_unpublished_writes_stay_invisible(self, storage: StorageConfig, serving: Any) -> None:
-        _publish(storage, [_make_record("old", "old text")], version="1")
+        _publish(storage, [_make_record("old", "old text")], {"version": "1"})
         index = serving()
         store = pg.PostgresIndexStore(storage)  # starts from a copy
         asyncio.run(store.upsert([_make_record("new", "new text")]))
@@ -397,7 +505,7 @@ class TestBuilds:
     ) -> None:
         _publish(storage, [_make_record("old", "text")])
         pg.PostgresIndexStore(storage).close()  # an unfinished build in the old format
-        monkeypatch.setattr(pg, "_FORMAT", 2)
+        monkeypatch.setattr(pg, "_FORMAT", pg._FORMAT + 1)
         assert "holds no index yet" in serving().unavailable_reason()
         store = pg.PostgresIndexStore(storage)
         assert store.vector_empty
@@ -471,6 +579,77 @@ class TestBuilds:
             assert parameters["tcp_user_timeout"] == "20000"
         assert server in {("30",), ("0",)}  # 0: a Unix socket, which has none
 
+    def test_a_long_read_is_stopped(
+        self, storage: StorageConfig, database: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Otherwise slow searches hold every connection of the pool."""
+        _publish(storage, [_make_record("old", "text")])
+        assert pg._READ_TIMEOUT_MS < pg._CONNECT_TIMEOUT_SECS * 1000
+        monkeypatch.setattr(pg, "_READ_TIMEOUT_MS", 50)
+        index = pg.PostgresServingIndex(storage)
+        try:
+            with pytest.raises(IndexUnavailableError, match="took too long"):
+                index._with_connection(lambda conn: conn.execute("SELECT pg_sleep(5)"))
+            assert _ids(_keyword(index, "text")) == ["old"]
+            # An export page has no limit, and does not lift the one of the other reads.
+            slow = sql.SQL("SELECT pg_sleep(0.2)").format()
+            index._run_unlimited(slow, [])
+            with pytest.raises(IndexUnavailableError, match="took too long"):
+                index._run(slow, [])
+        finally:
+            index.close()
+        own = conninfo.make_conninfo(database, options="-c statement_timeout=1234")
+        index = pg.PostgresServingIndex(storage.model_copy(update={"database_url": SecretStr(own)}))
+        try:
+            shown = index._with_connection(
+                lambda conn: conn.execute("SHOW statement_timeout").fetchone()
+            )
+            assert shown == ("1234ms",)
+        finally:
+            index.close()
+
+    @pytest.mark.parametrize("query", ["SELECT private_name FROM pg_class", "SELECT 1/0"])
+    def test_no_database_error_is_quoted_to_a_client(
+        self, storage: StorageConfig, query: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _publish(storage, [_make_record("old", "text")])
+        index = pg.PostgresServingIndex(storage)
+        try:
+            with pytest.raises(IndexUnavailableError) as failed:
+                index._with_connection(lambda conn: conn.execute(query.encode()))
+        finally:
+            index.close()
+        quoted = "private_name" if "private_name" in query else "division by zero"
+        assert quoted not in str(failed.value) and quoted in caplog.text
+
+    def test_failed_cleanup_leaves_the_refresh_successful(
+        self,
+        storage: StorageConfig,
+        database: str,
+        serving: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The new build is live before the old ones are dropped."""
+        monkeypatch.setattr(pg, "_DROP_WAIT_MS", 50)
+        for name in ("a", "b"):
+            _publish(storage, [_make_record(name, "text")])
+
+        def builds() -> int:
+            with psycopg.connect(database) as conn:
+                row = conn.execute("SELECT count(*) FROM pipecat_hub.build").fetchone()
+            assert row is not None
+            return int(row[0])
+
+        with psycopg.connect(database) as reader:  # a long read of the oldest build
+            reader.execute("SELECT count(*) FROM pipecat_hub.chunk_1")
+            _publish(storage, [_make_record("c", "text")])
+            assert "could not be deleted yet" in caplog.text
+            assert _ids(_keyword(serving(), "text")) == ["a", "b", "c"]
+            assert builds() == 3
+        _publish(storage, [_make_record("d", "text")])
+        assert builds() == 2
+
     def test_reader_without_rights(self, storage: StorageConfig, database: str) -> None:
         """A read-only user gets a reason, and the documented grants outlast a refresh."""
         _publish(storage, [_make_record("old", "text")])
@@ -533,6 +712,25 @@ class TestBuilds:
         assert page["embeddings"][0] == pytest.approx(records[1].embedding, abs=1e-6)
         assert page["metadatas"][0]["repo"] == "org/repo_1"
 
+    def test_an_export_reads_one_build(self, storage: StorageConfig) -> None:
+        """Its count and pages never mix two builds: it finishes on one, or it fails."""
+        _publish(storage, [_make_record(f"old{i}", "text") for i in range(4)])
+        index = reopening.open_index_for_reading(storage)
+        try:
+
+            def page(offset: int) -> list[str]:
+                ids: list[str] = index.get_vector_page(offset=offset, limit=2, include=[])["ids"]
+                return ids
+
+            assert (index.vector_count(), page(0)) == (4, ["old0", "old1"])
+            _publish(storage, [_make_record(f"new{i}", "text") for i in range(8)], reset=True)
+            assert (index.vector_count(), page(2)) == (4, ["old2", "old3"])
+            _publish(storage, [_make_record("newer", "text")])
+            with pytest.raises(IndexUnavailableError, match="replaced during this call"):
+                page(4)
+        finally:
+            index.close()
+
     def test_nul_and_repeated_ids(self, storage: StorageConfig) -> None:
         """Postgres text cannot hold NUL, and COPY refuses a repeated key."""
         _publish(
@@ -553,7 +751,7 @@ class TestBuilds:
         self, storage: StorageConfig, database: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """`status` reads Postgres while another refresh writes, and never shows a password."""
-        _publish(storage, [_make_record("old", "text")], last_refresh_at="2026-12-28T00:00:00")
+        _publish(storage, [_make_record("old", "text")], {"last_refresh_at": "2026-12-28T00:00:00"})
         monkeypatch.setenv("PIPECAT_HUB_DATABASE_URL", database)
         monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(storage.data_dir))
         writer = pg.PostgresIndexStore(storage)
@@ -566,6 +764,39 @@ class TestBuilds:
         assert pg.describe_database(database) in result.output
         password = conninfo.conninfo_to_dict(database).get("password")
         assert not password or f":{password}@" not in result.output
+
+    @pytest.mark.parametrize(
+        ("error", "code"),
+        [
+            (None, EXIT_INDEX_UNREADY),  # the real one, from a pool that closed
+            (IndexUnavailableError("gone"), EXIT_INDEX_UNREADY),
+            (RefreshInProgressError(), EXIT_REFRESH_IN_PROGRESS),
+        ],
+    )
+    def test_command_that_loses_the_database_says_so(
+        self,
+        storage: StorageConfig,
+        database: str,
+        monkeypatch: pytest.MonkeyPatch,
+        error: Exception | None,
+        code: int,
+    ) -> None:
+        """The index opened, and the database went away before the answer."""
+        _publish(storage, [_make_record("old", "text")])
+        monkeypatch.setenv("PIPECAT_HUB_DATABASE_URL", database)
+        monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(storage.data_dir))
+        dispatch = cli_query._dispatch
+
+        def lose(tool: str, args: dict[str, Any], runtime: Any) -> str:
+            if error is not None:
+                raise error
+            runtime.index_store._pool.close()
+            return dispatch(tool, args, runtime)
+
+        monkeypatch.setattr(cli_query, "_dispatch", lose)
+        result = CliRunner().invoke(cli.main, ["status"])
+        assert result.exit_code == code, result.output
+        assert "Error: " in result.stderr and result.stdout == ""
 
 
 # ---------------------------------------------------------------------------
@@ -595,20 +826,75 @@ class TestAddress:
             (f"postgresql://u:{_SECRET}@db:6000/hub?sslmode=require", "postgresql://db:6000/hub"),
             (f"host=db dbname=hub password={_SECRET}", "postgresql://db:5432/hub"),
             (f"nonsense {_SECRET}", "postgresql://(invalid address)"),
-            # Not percent-encoded, so that libpq reads the rest of the password as the
-            # host, the port or the database name.
-            (f"postgresql://u:x@{_SECRET}@db/hub", "postgresql://(invalid address)"),
-            (f"postgresql://u:x/{_SECRET}@db/hub", "postgresql://(invalid address)"),
-            (f"postgresql://u:12/{_SECRET}@db/hub", "postgresql://(invalid address)"),
-            (f"postgresql://u:{_SECRET}/x@db/hub", "postgresql://(invalid address)"),
-            # Encoded, or not in the password: fine.
-            (f"postgresql://u:%40%2F{_SECRET}@db/hub", "postgresql://db:5432/hub"),
-            ("postgresql:///hub?host=/run/pg&user=me@corp", "postgresql:///run/pg:5432/hub"),
+            ("postgresql:///hub?host=/run/pg&user=me%40corp", "postgresql:///run/pg:5432/hub"),
+            ("postgresql:///hub?host=/run/pg&user=me@corp", "postgresql://(invalid address)"),
+            ("postgresql://[fe80::1%25eth0]:1/hub", "postgresql://[fe80::1%eth0]:1/hub"),
+            ("postgresql://db/", "postgresql://db:5432/"),
+            ("postgresql://db:99999/hub", "postgresql://(invalid address)"),
+            # The password is `5432/s?application_name=x`.
+            (
+                "postgresql://hub:5432/s?application_name=x@localhost/hub",
+                "postgresql://(invalid address)",
+            ),
             ("postgresql://a:1,b:2/hub", "postgresql://a,b:1,2/hub"),
         ],
     )
     def test_description(self, url: str, shown: str) -> None:
         assert pg.describe_database(url) == shown
+
+    @pytest.mark.parametrize("place", sorted(_PLACES))
+    def test_no_password_is_shown(self, place: str, tmp_path: Path) -> None:
+        """Whatever the password holds and wherever it stands, an address is shown right
+        or refused."""
+        template, shown = _PLACES[place]
+        tried = accepted = 0
+        for special in ("", *"@/?#:&=%,;[]\\'\"+ |~\t", "://", "@[", "%40", "%2F", "@x/", "/x@"):
+            for before, after in (
+                (_SECRET, _SECRET),
+                ("12", _SECRET),
+                (_SECRET, "34"),
+                ("", _SECRET),
+            ):
+                password = f"{before}{special}{after}"
+                url = template.format(pw=password, quoted=quote(password, safe=""))
+                described = pg.describe_database(url)
+                tried += 1
+                assert described in (shown, "postgresql://(invalid address)"), url
+                accepted += described == shown
+                if described == shown:
+                    continue
+                storage = StorageConfig(data_dir=tmp_path, database_url=SecretStr(url))
+                with pytest.raises(IndexUnavailableError) as refused:
+                    pg.PostgresServingIndex(storage)
+                assert _SECRET not in str(refused.value)
+        if shown is None:
+            assert accepted == 0
+        elif "{quoted}" in template:
+            assert accepted == tried  # encoded, every password works
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            psycopg.OperationalError(
+                'connection to server at "10.1.2.3", port 5432 failed: FATAL: password '
+                'authentication failed for user "bob" password retrieved from file "/home/bob/.pgpass"'
+            ),
+            psycopg.errors.InvalidPassword('password authentication failed for user "bob"'),
+            psycopg.InterfaceError("10.1.2.3 bob .pgpass"),
+            psycopg.errors.UndefinedColumn("10.1.2.3 bob .pgpass"),
+            PoolTimeout("10.1.2.3 bob .pgpass"),
+        ],
+        ids=lambda error: type(error).__name__,
+    )
+    def test_what_the_driver_says_goes_to_the_log_only(
+        self, error: Exception, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An MCP client gets the text of every ``IndexUnavailableError``."""
+        text = str(pg._unavailable("postgresql://db:5432/hub", error))
+        assert "postgresql://db:5432/hub" in text and "log" in text
+        for private in ("10.1.2.3", "bob", ".pgpass"):
+            assert private not in text
+        assert "bob" in caplog.text
 
     def test_address_can_set_its_own_keepalives(self) -> None:
         options = pg._connect_options("postgresql://db/hub?keepalives_idle=5")
@@ -633,6 +919,10 @@ class TestAddress:
             result = CliRunner().invoke(cli.main, command)
             assert result.exit_code == EXIT_INDEX_UNREADY, (command, result.output)
             assert _SECRET not in result.output
+        # An index in the data dir keeps its readers, and does not warn of this server.
+        assert lock_path(tmp_path, CLONES_LOCK).exists()
+        assert not lock_path(tmp_path, REFRESH_LOCK).exists()
+        assert not lock_path(tmp_path, SERVE_LOCK).exists()
         with pytest.raises(IndexUnavailableError, match="PIPECAT_HUB_DATABASE_URL") as refused:
             reopening.open_serving_index(StorageConfig())
         assert _SECRET not in str(refused.value)
@@ -664,6 +954,30 @@ class TestAddress:
         storage = StorageConfig()
         assert storage.database_url is None
         assert storage.data_dir == tmp_path / "scratch"
+
+    def test_every_script_that_refreshes_stays_off_the_database(self) -> None:
+        """A data dir of its own does not isolate a `refresh` any more."""
+        runs = {
+            ".py": r'"pipecat-context-hub", "refresh"',
+            ".sh": r"(?m)^\s*uv run pipecat-context-hub refresh",
+        }
+        isolated = {
+            ".py": "env = scratch_env(|env=scratch_env(",
+            ".sh": 'export PIPECAT_HUB_DATABASE_URL="" PIPECAT_HUB_CONFIG_FILE=""',
+        }
+        found = set()
+        for folder in ("scripts", "dashboard", "tests/integration", "tests/benchmarks"):
+            for path in (_REPO_ROOT / folder).rglob("*"):
+                if path.suffix in runs:
+                    text = path.read_text(encoding="utf-8")
+                    if re.search(runs[path.suffix], text):
+                        found.add(path.name)
+                        assert any(way in text for way in isolated[path.suffix].split("|")), path
+        assert found >= {
+            "smoke_check_framework_version.py",
+            "test_chromadb_perf.py",
+            "test_no_telemetry_egress.sh",
+        }
 
     def test_missing_driver_says_what_to_install(self, tmp_path: Path, monkeypatch: Any) -> None:
         real = builtins.__import__
