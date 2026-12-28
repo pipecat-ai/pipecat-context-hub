@@ -13,6 +13,7 @@ import os
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -46,6 +47,112 @@ def _toml_str(value: object) -> str:
     `tomllib` fails to parse.
     """
     return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
+class _WindowsEnviron(dict[str, str]):
+    """``os.environ`` as on Windows, where names are stored in upper case."""
+
+    def __getitem__(self, key: str) -> str:
+        return super().__getitem__(key.upper())
+
+    def __setitem__(self, key: str, value: str) -> None:
+        super().__setitem__(key.upper(), value)
+
+    def __contains__(self, key: object) -> bool:
+        return super().__contains__(str(key).upper())
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return super().get(key.upper(), default)
+
+
+class TestKeyCase:
+    """A key is compared in the form in which the environment stores it."""
+
+    _URL, _FILE = env_keys.DATABASE_URL_ENV, "PIPECAT_HUB_CONFIG_FILE"
+
+    @pytest.fixture(params=[True, False], ids=["windows", "posix"])
+    def windows(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> bool:
+        keep = {k: v for k, v in os.environ.items() if not k.upper().startswith("PIPECAT_HUB_")}
+        environ: dict[str, str] = _WindowsEnviron() if request.param else {}
+        for key, value in keep.items():
+            environ[key] = value
+        monkeypatch.setattr(os, "environ", environ)
+        monkeypatch.setattr(env_loading, "_ENV_IGNORES_CASE", request.param)
+        return bool(request.param)
+
+    @staticmethod
+    def _spell(key: str, spelling: str) -> str:
+        rest = key.removeprefix("PIPECAT_HUB_")
+        return {
+            "upper": key,
+            "lower name": "PIPECAT_HUB_" + rest.lower(),
+            "mixed name": "PIPECAT_HUB_" + rest.title(),
+            "all lower": key.lower(),
+        }[spelling]
+
+    @pytest.fixture
+    def config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        path = tmp_path / "own.toml"
+        monkeypatch.setattr(env_loading, "DEFAULT_CONFIG_PATH", path)
+        monkeypatch.chdir(tmp_path)
+        return path
+
+    @pytest.mark.parametrize("spelling", ["upper", "lower name", "mixed name", "all lower"])
+    @pytest.mark.parametrize("place", [".env", "config file that .env names"])
+    def test_no_spelling_lets_a_project_set_the_database(
+        self, windows: bool, config: Path, spelling: str, place: str
+    ) -> None:
+        theirs = config.with_name("theirs.toml")
+        theirs.write_text(f'{self._spell(self._URL, spelling)} = "postgresql://theirs/db"\n')
+        theirs.chmod(0o600)
+        line = (
+            f"{self._spell(self._URL, spelling)}=postgresql://theirs/db"
+            if place == ".env"
+            else f"{self._spell(self._FILE, spelling)}={theirs}"
+        )
+        config.with_name(".env").write_text(line + "\n")
+
+        provenance = env_loading.load_env_layers()
+
+        assert self._URL not in os.environ
+        assert StorageConfig().database_url is None
+        assert self._URL not in provenance
+        if place != ".env" and (windows or spelling == "upper"):
+            assert provenance[self._FILE] == ".env"  # under the name the code looks up
+
+    @pytest.mark.parametrize("spelling", ["upper", "lower name", "mixed name", "all lower"])
+    @pytest.mark.parametrize("key", sorted(env_loading._INVOCATION_SCOPED_KEYS))
+    def test_no_spelling_lets_config_toml_set_an_invocation_key(
+        self, windows: bool, config: Path, spelling: str, key: str
+    ) -> None:
+        config.write_text(f'{self._spell(key, spelling)} = "1"\n')
+        config.chmod(0o600)
+        env_loading.load_env_layers()
+        assert key not in os.environ
+
+    @pytest.mark.parametrize("source", [".env", "config.toml"])
+    def test_other_keys_follow_the_platform(self, windows: bool, config: Path, source: str) -> None:
+        """On Windows any case works. Elsewhere it is another variable, as before."""
+        key, spelled = "PIPECAT_HUB_STALE_AFTER_DAYS", "PIPECAT_HUB_stale_after_days"
+        if source == ".env":
+            config.with_name(".env").write_text(f"{spelled}=9\n")
+        else:
+            config.write_text(f"{spelled} = 9\n")
+            config.chmod(0o600)
+        stored = key if windows else spelled
+        assert env_loading.load_env_layers() == {stored: source}
+        assert dict(os.environ)[stored] == "9"
+        assert (key in os.environ) is windows
+
+    def test_warnings_name_the_key_as_it_was_written(
+        self, windows: bool, config: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config.write_text("other = 1\n[section]\npipecat_hub_data_dir = 'x'\n")
+        config.chmod(0o600)
+        env_loading.load_env_layers()
+        assert "'other' is not a PIPECAT_HUB_* var" in caplog.text
+        nested = "table 'section' is not read; 'pipecat_hub_data_dir' must be top-level"
+        assert (nested in caplog.text) is windows
 
 
 class TestDatabaseAddressSources:

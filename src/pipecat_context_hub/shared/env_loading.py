@@ -166,6 +166,19 @@ _EXCLUSION_KEYS = frozenset(EXCLUSION_FOLDS)
 _SCALAR_TYPES = (str, int, float, bool)
 
 
+# Windows ignores the case of variable names, and ``os.environ`` upper-cases them there.
+_ENV_IGNORES_CASE = os.name == "nt"
+
+
+def _environment_key(name: str) -> str:
+    """*name* as ``os.environ`` stores it.
+
+    Both loaders compare only this form. Otherwise, on Windows, a differently cased key
+    would pass every check on its name and still set the variable.
+    """
+    return name.upper() if _ENV_IGNORES_CASE else name
+
+
 def _warn_project_database_url(source: str) -> None:
     """Say that the database address in *source* is not used. Never shows the address.
 
@@ -257,7 +270,7 @@ def load_cwd_dotenv() -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         key, _, value = line.partition("=")
-        key = key.strip()
+        key = _environment_key(key.strip())
         if not key:
             continue
         # Allowlist by prefix, not by key: a cwd `.env` is a shared, multi-tool
@@ -1147,7 +1160,8 @@ def load_global_config(*, chosen_by_project: bool = False) -> dict[str, str]:
         return applied
 
     loaded = 0
-    for key, value in data.items():
+    for name, value in data.items():
+        key = _environment_key(name)
         if not key.startswith(_ENV_PREFIX):
             if isinstance(value, dict):
                 # A TOML *table* header, not a stray scalar. Settings written
@@ -1156,16 +1170,16 @@ def load_global_config(*, chosen_by_project: bool = False) -> dict[str, str]:
                 # their settings went missing — so name the nested
                 # PIPECAT_HUB_* keys explicitly. This is a likely first-attempt
                 # TOML mistake (section headers are the format's idiom).
-                nested = sorted(k for k in value if k.startswith(_ENV_PREFIX))
+                nested = sorted(k for k in value if _environment_key(k).startswith(_ENV_PREFIX))
                 if nested:
                     _module_logger.warning(
                         "config.toml table %r is not read; %s must be top-level "
                         "key(s), not nested under a section header — skipping",
-                        key,
+                        name,
                         ", ".join(repr(k) for k in nested),
                     )
                     continue
-            _module_logger.warning("config.toml key %r is not a PIPECAT_HUB_* var; skipping", key)
+            _module_logger.warning("config.toml key %r is not a PIPECAT_HUB_* var; skipping", name)
             continue
         # Invocation-scoped first: these keys are deliberately absent from
         # `_KNOWN_KEYS`, so checking typos first would emit two contradictory
