@@ -222,7 +222,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 | handwritten | 27 | 7% -> 19% (+3/-0) | 26% -> 33% (+2/-0) | 41% -> 41% (+1/-1) | 15% -> 15% |
 | no answer (source, code, docs) | 36 | - | - | - | 100% -> 100% |
 
-- **Small top-1 cost on queries that already worked.** Over the five before-the-cut sets, 7 of 500 queries moved from first to second or third and none moved up. No single set shows a significant loss, but pooled they do (sign test p = 0.016), so the cost is real. Python `source` lost 3 points, exactly its limit.
+- **Small top-1 cost on queries that already worked.** Over the five before-the-cut sets, 7 of 500 queries moved from first to second or third and none moved up to first. In the top 5, one was gained and one lost. No single set shows a significant loss, but pooled they do (sign test p = 0.016), so the cost is real. Python `source` lost 3 points, exactly its limit.
 - **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
 - **Common words** alone moved 0% to 3% of windows.
@@ -270,6 +270,11 @@ Found by the fifth review round and fixed in da356bb and 233b494:
 - **Test.** The Japanese fallback case searched for text that the chunk did not contain. The text is now in the chunk.
 - **Sampled sets (differs from the plan above).** The plan asks for 100 queries in every set. The TypeScript/JavaScript `code` set past the cut accepts 40, and a `source` TypeScript/JavaScript set was added. Findings gives the reason.
 
+Found by the sixth review round and fixed in 64c42a9:
+
+- **Test.** The comparison with every fixed window counted words in the returned text, so a word cut by the window's edge could count as a match. It now counts whole words of the chunk.
+- **Results.** The summary said that no query before the cut moved up. That is true only for first place, and it now gives the top 5 too.
+
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
@@ -283,7 +288,7 @@ Accepted, not fixed:
 Measured on 233b494 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 3abf501; only the label rule changed after it.
 
 - Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
-- Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up.
+- Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up to first. One entered the top 5 and one left it.
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
 - Cost: 1.4 ms per search at p95; model time did not change, and the load benchmark showed no slowdown.
 - Every acceptance limit passed.
