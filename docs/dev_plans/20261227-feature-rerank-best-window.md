@@ -205,7 +205,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 ## Findings
 
 - **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
-- **Phase 2 result: every limit passed.** Measured on the code in 4ce0195 (after the fourth review round), with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+- **Phase 2 result: every limit passed.** Measured on the code in 233b494 (after the fifth review round), with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
 
 | Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
 |---|---|---|---|---|---|
@@ -226,7 +226,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 - **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
 - **Common words** alone moved 0% to 3% of windows.
-- **Cost:** `best_window` took 1.5 ms per search at p95, 2.8 ms for five concepts and 45 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 10.4 ms per pair before and 9.9 ms after, with 252 and 248 tokens.
+- **Cost:** `best_window` took 1.4 ms per search at p95, 2.7 ms for five concepts and 44 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 10.2 ms per pair before and 10.0 ms after, with 252 and 248 tokens.
 - **Load:** no slowdown seen. `benchmark-http-load` at 16 clients, two passes each:
 
   | Code | Searches/s | Searches/s, one in four with five concepts | Peak memory |
@@ -237,6 +237,8 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 
   The runs vary this much with other work on the machine, so the higher figures are not a gain. `benchmark-rerank` was not slower on f0bacc6 or 3abf501 either.
 - **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the 2026-12-26 index. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10, with `low_confidence` true, to first, with `low_confidence` false. Repeated on 4ce0195 with the same result.
+
+- **Mutation check:** passed on 233b494. With `content[:1000]` restored in `_score`, `test_scores_one_best_window_per_candidate` fails because the matching words are not in the scored text.
 
 ## Issues & Solutions
 
@@ -262,19 +264,26 @@ Found by the fourth review round and fixed in 929cd7a and ec6fd08:
 - **Label values (differs from the plan above).** The plan skips names that are not strings. The vector index stores every value but `None` as text, so the label now does the same and then drops empty text. Both indexes give the same label for every kind of value tested.
 - **Benchmark candidates.** Each arm searches for its own candidates, and with tied scores their order alone could move the target. The run now fails if the order differs.
 
+Found by the fifth review round and fixed in da356bb and 233b494:
+
+- **Benchmark scores.** The two arms shared scores for equal text. A batch's padding changes the last digits of a score, so a shared score could break a tie that the server keeps. Each arm now scores its own full batch. No query changed rank.
+- **Test.** The Japanese fallback case searched for text that the chunk did not contain. The text is now in the chunk.
+- **Sampled sets (differs from the plan above).** The plan asks for 100 queries in every set. The TypeScript/JavaScript `code` set past the cut accepts 40, and a `source` TypeScript/JavaScript set was added. Findings gives the reason.
+
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
 
+- **Names of other types.** A tuple as a name would give a different label in each index, because the keyword index returns it as a list. It cannot occur: the ingesters write only strings, and all 24,539 indexed `source` chunks hold a string or nothing.
 - **The model reads at most 512 tokens.** Text with very many punctuation marks can pass that within 1,000 characters, so the end of a window can be cut off. Checking would mean tokenizing every candidate, which the plan rules out ("Characters, not tokens"). In a sample of 6,061 windows of indexed chunks, 68 (1.1%) were over 480 tokens, 63 of them example code. The first 1,000 characters had the same limit before this change.
 - **An artificial chunk can pass 50 ms.** 20 chunks of 99,755 characters in which almost every word is a query word took about 100 ms. The limit is for the largest indexed chunk. The slowest indexed chunk found, queried with its own 60 most common words, takes about 45 ms for 20 candidates.
 
 ## Final Results
 
-Measured on 4ce0195 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 3abf501; only the label rule changed after it.
+Measured on 233b494 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 3abf501; only the label rule changed after it.
 
 - Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
 - Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up.
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
-- Cost: 1.5 ms per search at p95; model time did not change, and the load benchmark showed no slowdown.
+- Cost: 1.4 ms per search at p95; model time did not change, and the load benchmark showed no slowdown.
 - Every acceptance limit passed.
