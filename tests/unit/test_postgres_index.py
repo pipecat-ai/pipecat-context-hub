@@ -33,7 +33,14 @@ from pipecat_context_hub.services.index import reopening
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.index.vector import EXACT_FILTER_KEYS, POST_FILTER_KEYS
-from pipecat_context_hub.shared.config import HubConfig, StorageConfig
+from pipecat_context_hub.services.ingest.deprecation_map import (
+    REGISTRY_RELATIVE_PATH,
+    DeprecationEntry,
+    DeprecationMap,
+)
+from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
+from pipecat_context_hub.services.ingest.github_ingest import CloneResult, GitHubRepoIngester
+from pipecat_context_hub.shared.config import DEPRECATION_MAP_KEY, HubConfig, StorageConfig
 from pipecat_context_hub.shared.env_loading import load_env_layers
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.index_lock import (
@@ -800,6 +807,263 @@ class TestBuilds:
 
 
 # ---------------------------------------------------------------------------
+# An interrupted refresh
+# ---------------------------------------------------------------------------
+
+_FRAMEWORK = "pipecat-ai/pipecat"
+_OLD, _NEW = "aaaaaaa", "bbbbbbb"  # commits
+
+
+@needs_server
+class TestInterruptedRefresh:
+    @staticmethod
+    def _records(source: str, version: str) -> list[ChunkedRecord]:
+        """Three records of *source*. The first keeps its id from version to version."""
+        docs = source == "docs.pipecat.ai"
+        return [
+            _make_record(
+                f"{source}#{'same' if i == 0 else version + str(i)}",
+                f"{version} text {i}",
+                content_type="doc" if docs or i == 1 else "code",
+                repo=None if docs else source,
+                embedding=_random_embedding(i),
+            )
+            for i in range(3)
+        ]
+
+    @staticmethod
+    def _marks(source: str, version: str) -> dict[str, str]:
+        if source == "docs.pipecat.ai":
+            return {"docs:content_hash": version}
+        marks = {f"repo:{source}:commit_sha": version}
+        if source == _FRAMEWORK:
+            marks |= {"indexed_framework_version": version, DEPRECATION_MAP_KEY: version}
+        return marks
+
+    @pytest.mark.parametrize("reset", [False, True])
+    @pytest.mark.parametrize("source", ["docs.pipecat.ai", "org/repo", _FRAMEWORK])
+    @pytest.mark.parametrize("stopped", ["before", "marked", "deleted", "half", "finished"])
+    def test_every_point(
+        self, storage: StorageConfig, source: str, stopped: str, reset: bool
+    ) -> None:
+        """A source that the interrupted run did not finish is as it was in the live
+        index, whatever stopped it and however that run began."""
+        docs = source == "docs.pipecat.ai"
+        other = "org/other"
+        old, new = self._records(source, _OLD), self._records(source, _NEW)
+        _publish(
+            storage,
+            [*old, *self._records(other, _OLD)],
+            self._marks(source, _OLD) | self._marks(other, _OLD),
+        )
+        pending = f"repo:{source}:cleanup_failed"
+
+        store = pg.PostgresIndexStore(storage, reset=reset)
+        try:
+            # As `refresh` goes about it, for each source.
+            if not reset and stopped != "before":
+                if docs:
+                    store.delete_metadata("docs:content_hash")
+                else:
+                    store.set_metadata(pending, "1")
+                if stopped != "marked":
+                    asyncio.run(
+                        store.delete_by_content_type("doc", without_repo=True)
+                        if docs
+                        else store.delete_by_repo(source)
+                    )
+            elif reset and stopped in ("half", "finished") and not docs:
+                store.set_metadata(pending, "1")
+            if stopped == "half":
+                asyncio.run(store.upsert(new[:1]))
+            if stopped == "finished":
+                asyncio.run(store.upsert(new))
+                if docs:
+                    store.set_metadata("docs:content_hash", _NEW)
+                else:
+                    store.delete_metadata(pending)
+        finally:
+            store.close()
+
+        store = pg.PostgresIndexStore(storage)
+        try:
+            cli._restore_unfinished_sources(store)
+            # Again, as after one more interruption: it changes nothing.
+            cli._restore_unfinished_sources(store)
+            assert not store.vector_empty
+            finished = stopped == "finished"
+            assert store.get_counts_by_repo() == {source: 3, other: 3}
+            assert _ids(_keyword(store, _NEW)) == ([r.chunk_id for r in new] if finished else [])
+            expected = new if finished else old
+            found = _vector(store, 0, limit=20)
+            assert {r.chunk.chunk_id for r in found} >= {r.chunk_id for r in expected}
+            assert len(found) == 6
+            assert {r.chunk.content for r in _keyword(store, "text", limit=20)} == {
+                r.content for r in [*expected, *self._records(other, _OLD)]
+            }
+            metadata = store.get_all_metadata()
+            assert pending not in metadata
+            if not finished:
+                assert self._marks(source, _OLD).items() <= metadata.items()
+            if source == _FRAMEWORK:
+                assert metadata[DEPRECATION_MAP_KEY] == _OLD
+            # New records still get ids of their own.
+            asyncio.run(store.upsert([_make_record("later", "later")]))
+            store.publish()
+        finally:
+            store.close()
+
+    def test_only_an_unfinished_build_takes_records_back(self, storage: StorageConfig) -> None:
+        """A finished refresh that removed a repo, or `--reset-index`, is not undone."""
+        _publish(storage, self._records("org/repo", _OLD))
+        for reset in (False, True):
+            store = pg.PostgresIndexStore(storage, reset=reset)
+            asyncio.run(store.delete_by_repo("org/repo"))
+            cli._restore_unfinished_sources(store)
+            assert store.get_counts_by_repo() == {}
+            with store._using():
+                store._drop(store._reader.build)
+            store.close()
+
+    @pytest.fixture
+    def offline(
+        self, storage: StorageConfig, database: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`refresh` runs in full, but reaches no network and loads no model."""
+
+        async def no_docs(self: DocsCrawler) -> str:
+            raise OSError("offline")
+
+        def no_clone(self: GitHubRepoIngester, slug: str, *_: Any, **__: Any) -> CloneResult:
+            raise OSError("offline")
+
+        monkeypatch.setattr(DocsCrawler, "fetch_llms_txt", no_docs)
+        monkeypatch.setattr(GitHubRepoIngester, "clone_or_fetch", no_clone)
+        monkeypatch.setattr(
+            "pipecat_context_hub.services.embedding.EmbeddingService.ensure_model", lambda _: None
+        )
+        for key, value in {
+            "PIPECAT_HUB_DATABASE_URL": database,
+            "PIPECAT_HUB_DATA_DIR": str(storage.data_dir),
+            "PIPECAT_HUB_MIN_FREE_GB": "0",
+            "PIPECAT_HUB_RERANKER_ENABLED": "0",
+        }.items():
+            monkeypatch.setenv(key, value)
+
+    @pytest.mark.usefixtures("offline")
+    def test_refresh_that_reaches_no_source_keeps_the_live_records(
+        self, storage: StorageConfig
+    ) -> None:
+        # The third one is complete: a build with no records at all is never published.
+        sources = ("docs.pipecat.ai", _FRAMEWORK, "org/other")
+        _publish(
+            storage,
+            [record for source in sources for record in self._records(source, _OLD)],
+            self._marks(sources[0], _OLD) | self._marks(sources[1], _OLD),
+        )
+        store = pg.PostgresIndexStore(storage)
+        store.delete_metadata("docs:content_hash")
+        store.set_metadata(f"repo:{_FRAMEWORK}:cleanup_failed", "1")
+        asyncio.run(store.delete_by_content_type("doc", without_repo=True))
+        asyncio.run(store.delete_by_repo(_FRAMEWORK))
+        store.close()
+
+        result = CliRunner().invoke(cli.main, ["refresh"])
+
+        assert result.exit_code == 0, result.output
+        index = reopening.open_index_for_reading(storage)
+        try:
+            assert index.get_counts_by_repo() == {source: 3 for source in sources}
+        finally:
+            index.close()
+
+    @pytest.mark.usefixtures("offline")
+    def test_deprecation_map_goes_live_with_its_index(
+        self, storage: StorageConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A refresh that stops after it saved the new map leaves the live index its own."""
+        old_map = storage.deprecation_map_for(lambda: {DEPRECATION_MAP_KEY: _OLD})
+        DeprecationMap(
+            entries={"OldOnly": DeprecationEntry(old_path="OldOnly")}, pipecat_commit_sha=_OLD
+        ).save(old_map)
+        _publish(storage, self._records(_FRAMEWORK, _OLD), self._marks(_FRAMEWORK, _OLD))
+        # The framework is unchanged for the index, but the commit is a new one.
+        checkout = tmp_path / "checkout"
+        registry = checkout / REGISTRY_RELATIVE_PATH
+        registry.parent.mkdir(parents=True)
+        registry.write_text(
+            '{"deprecations": [{"subject": "NewOnly", "module": "pipecat.x", "kind": "class",'
+            ' "deprecated_in": "1.6.0", "message": "x"}]}'
+        )
+        store = pg.PostgresIndexStore(storage)
+        store.set_metadata(f"repo:{_FRAMEWORK}:commit_sha", _NEW)
+        store.close()
+
+        def clone(self: GitHubRepoIngester, slug: str, *_: Any, **__: Any) -> CloneResult:
+            if slug != _FRAMEWORK:
+                raise OSError("offline")
+            return CloneResult(checkout, _NEW, None)
+
+        monkeypatch.setattr(GitHubRepoIngester, "clone_or_fetch", clone)
+
+        def known() -> set[str]:
+            found = set()
+            for name in ("OldOnly", "NewOnly"):
+                result = CliRunner().invoke(cli.main, ["check-deprecation", name])
+                assert result.exit_code == 0, result.output
+                if '"deprecated":true' in result.stdout:
+                    found.add(name)
+            return found
+
+        assert known() == {"OldOnly"}
+        index = pg.PostgresServingIndex(storage)
+        seen: list[str] = []
+        index.open_now()
+        index.add_open_listener(
+            lambda: seen.append(storage.deprecation_map_for(index.get_all_metadata).name)
+        )
+        with monkeypatch.context() as patched:
+
+            def stop(self: Any) -> None:
+                raise pg.DatabaseLostError("stopped")
+
+            patched.setattr(pg.PostgresIndexStore, "publish", stop)
+            result = CliRunner().invoke(cli.main, ["refresh", "--framework-version", "head"])
+            assert result.exit_code == EXIT_INDEX_UNREADY, result.output
+        assert storage.deprecation_map_for(lambda: {DEPRECATION_MAP_KEY: _NEW}).exists()
+        assert known() == {"OldOnly"}
+        assert index.unavailable_reason() is None and seen == []
+
+        result = CliRunner().invoke(cli.main, ["refresh", "--framework-version", "head"])
+        assert result.exit_code == 0, result.output
+        assert known() == {"NewOnly"}
+        assert index.unavailable_reason() is None
+        assert seen == [f"deprecation_map_pg_{_NEW}.json"]
+        index.close()
+
+    def test_listener_that_fails_runs_again(self, storage: StorageConfig) -> None:
+        """Otherwise `serve` would go on with the deprecation map of the old build."""
+        _publish(storage, [_make_record("a", "text")])
+        index = pg.PostgresServingIndex(storage)
+        calls: list[int] = []
+
+        def listener() -> None:
+            calls.append(1)
+            if len(calls) == 1:
+                raise IndexUnavailableError("the database went away")
+
+        try:
+            index.open_now()
+            index.add_open_listener(listener)
+            _publish(storage, [_make_record("b", "text")])
+            assert index.unavailable_reason() == "the database went away"
+            assert index.unavailable_reason() is None and index.unavailable_reason() is None
+            assert calls == [1, 1]
+        finally:
+            index.close()
+
+
+# ---------------------------------------------------------------------------
 # Without a server
 # ---------------------------------------------------------------------------
 
@@ -817,8 +1081,27 @@ class TestAddress:
         config = HubConfig()
         assert config.storage.database_url is not None
         assert _SECRET not in repr(config) + config.model_dump_json()
-        # Its own map: one data dir can serve both kinds of storage.
-        assert config.storage.deprecation_map_path.name == "deprecation_map_pg.json"
+
+    @pytest.mark.parametrize(
+        ("commit", "name"),
+        [
+            ("abc1234", "deprecation_map_pg_abc1234.json"),
+            (None, "deprecation_map_pg_none.json"),
+            ("", "deprecation_map_pg_none.json"),
+            ("../../etc/x", "deprecation_map_pg_none.json"),
+            ("abc1234\n", "deprecation_map_pg_none.json"),
+        ],
+    )
+    def test_each_index_names_its_deprecation_map(
+        self, tmp_path: Path, commit: str | None, name: str
+    ) -> None:
+        """One data dir can serve several indexes. The name comes from a database."""
+        metadata = {} if commit is None else {DEPRECATION_MAP_KEY: commit}
+        url = SecretStr("postgresql://db/hub")
+        in_postgres = StorageConfig(data_dir=tmp_path, database_url=url)
+        assert in_postgres.deprecation_map_for(lambda: metadata) == tmp_path / name
+        embedded = StorageConfig(data_dir=tmp_path, database_url=None)
+        assert embedded.deprecation_map_for(lambda: metadata) == embedded.deprecation_map_path
 
     @pytest.mark.parametrize(
         ("url", "shown"),

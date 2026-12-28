@@ -8,6 +8,8 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -54,6 +56,10 @@ _FRAMEWORK_VERSION_ENV = "PIPECAT_HUB_FRAMEWORK_VERSION"
 # (e.g. migration tests, perf baselines, throwaway corpora). An explicit
 # StorageConfig(data_dir=...) still wins — the env var only sets the default.
 _DATA_DIR_ENV = "PIPECAT_HUB_DATA_DIR"
+
+# Metadata key by which an index in Postgres names its deprecation map: the Pipecat
+# commit that the map was built from.
+DEPRECATION_MAP_KEY = "deprecation_map_id"
 
 
 def _default_database_url() -> SecretStr | None:
@@ -196,19 +202,29 @@ class StorageConfig(BaseModel):
 
     @property
     def deprecation_map_path(self) -> Path:
-        """The deprecation map ``refresh`` publishes and ``serve`` loads.
-
-        One for each kind of storage, since one data dir can serve both and
-        their indexes can hold different Pipecat versions.
-        """
-        if self.database_url is not None:
-            return self.postgres_deprecation_map_path
+        """The deprecation map of the index in the data dir."""
         return self.data_dir / "deprecation_map.json"
 
+    def deprecation_map_for(self, metadata: Callable[[], Mapping[str, str]]) -> Path:
+        """The deprecation map that belongs to the index whose *metadata* this reads.
+
+        With Postgres storage there is one file for each Pipecat commit, which the
+        index names. So a refresh can write the file before the index that needs it is
+        live, and several databases can share one data dir. A name that is missing or
+        malformed gives a file that does not exist.
+        """
+        if self.database_url is None:
+            return self.deprecation_map_path
+        commit = metadata().get(DEPRECATION_MAP_KEY, "")
+        if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+            commit = "none"
+        return self.data_dir / f"deprecation_map_pg_{commit}.json"
+
     @property
-    def postgres_deprecation_map_path(self) -> Path:
-        """The deprecation map that belongs to an index in Postgres."""
-        return self.data_dir / "deprecation_map_pg.json"
+    def postgres_deprecation_maps(self) -> list[Path]:
+        """Every deprecation map here that belongs to an index in Postgres."""
+        found = self.data_dir.glob("deprecation_map_pg_*.json")
+        return sorted(path for path in found if path.is_file())
 
     @property
     def index_artifact_paths(self) -> tuple[Path, ...]:

@@ -378,7 +378,9 @@ def _query_runtime(config: HubConfig, *, needs_embeddings: bool) -> Iterator[_Qu
 
         from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
 
-        retriever.deprecation_map = DeprecationMap.load(config.storage.deprecation_map_path)
+        retriever.deprecation_map = DeprecationMap.load(
+            config.storage.deprecation_map_for(index_store.get_all_metadata)
+        )
         configured_repos, tainted_repos = config.sources.repo_sets()
 
         yield _QueryRuntime(

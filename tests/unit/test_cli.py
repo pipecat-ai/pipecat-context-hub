@@ -2148,9 +2148,12 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         data_dir.mkdir()
         sentinel_file = data_dir / "sentinel.db"
         sentinel_file.write_text("not empty")
-        # Belongs to an index in Postgres, which this reset does not rebuild.
-        postgres_map = data_dir / "deprecation_map_pg.json"
-        postgres_map.write_text('{"kept": true}')
+        # They belong to indexes in Postgres, which this reset does not rebuild.
+        postgres_maps = [
+            data_dir / f"deprecation_map_pg_{sha}.json" for sha in ("abcdef1", "2345678")
+        ]
+        for postgres_map in postgres_maps:
+            postgres_map.write_text(f'{{"kept": "{postgres_map.name}"}}')
 
         monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
         monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(data_dir))
@@ -2160,7 +2163,8 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         result = runner.invoke(main, ["refresh", "--reset-index"])
 
         assert result.exit_code == 0, result.output
-        assert postgres_map.read_text() == '{"kept": true}'
+        for postgres_map in postgres_maps:
+            assert postgres_map.read_text() == f'{{"kept": "{postgres_map.name}"}}'
         # Config file survives and still loads without error afterward.
         assert config_file.exists()
         load_global_config()

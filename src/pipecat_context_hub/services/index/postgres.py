@@ -712,8 +712,12 @@ class PostgresIndexStore:
                 resumed = build
             else:
                 self._drop(build)
+        #: The live build, when this one continues a refresh that did not finish.
+        self._resumed_beside: _BuildReader | None = None
         if resumed is not None:
             logger.warning("Continuing an earlier refresh that did not finish")
+            if live is not None:
+                self._resumed_beside = _BuildReader(live[0], self._run, self._tokenizer)
         build_id = (
             resumed
             if resumed is not None
@@ -899,6 +903,64 @@ class PostgresIndexStore:
                 (build, list(delete_keys)),
             )
 
+    def live_state(self) -> tuple[dict[str, int], dict[str, str]]:
+        """The live build's record counts by repo and its metadata.
+
+        Both are empty unless this build continues an interrupted refresh: only then can
+        it lack records that the live build has.
+        """
+        live = self._resumed_beside
+        return ({}, {}) if live is None else (live.counts_by_repo(), live.metadata())
+
+    def restore_from_live(self, repo: str | None, metadata_keys: Iterable[str]) -> None:
+        """Replace *repo*'s records (None: the crawled docs) and *metadata_keys* with the
+        live build's, in one transaction."""
+        live = self._resumed_beside
+        if live is None:
+            return
+        build, old = _names(self._reader.build), _names(live.build)
+        where = "content_type = 'doc' AND repo IS NULL" if repo is None else "repo = %s"
+        params = [] if repo is None else [repo]
+        keys = list(metadata_keys)
+        with self._using() as conn, conn.transaction():
+            replaced = self._reader.rows(
+                f"SELECT id FROM {{chunk}} WHERE {where} OR chunk_id IN"  # nosec B608 - fixed texts
+                f" (SELECT chunk_id FROM pipecat_hub.chunk_{live.build:d} WHERE {where})",
+                params * 2,
+            )
+            self._delete_ids(conn, [row[0] for row in replaced])
+            # Numbered after every record here, in the same order.
+            offset = self._reader.rows("SELECT coalesce(max(id), 0) FROM {chunk}")[0][0]
+            for name, columns in (
+                ("chunk", _CHUNK_COLUMNS),
+                ("vec", "id, filters, embedding"),
+                ("post", "id, term, tf, positions"),
+            ):
+                conn.execute(
+                    sql.SQL(
+                        "INSERT INTO {} ({}) SELECT id + %s{} FROM {}"
+                        " WHERE id IN (SELECT id FROM {} WHERE {})"
+                    ).format(
+                        build[name],
+                        sql.SQL(columns),
+                        sql.SQL(columns.removeprefix("id")),
+                        old[name],
+                        old["chunk"],
+                        sql.SQL(where),
+                    ),
+                    [offset, *params],
+                )
+            conn.execute(
+                "DELETE FROM pipecat_hub.metadata WHERE build = %s AND key = ANY (%s)",
+                (self._reader.build, keys),
+            )
+            conn.execute(
+                "INSERT INTO pipecat_hub.metadata (build, key, value) SELECT %s, key, value"
+                " FROM pipecat_hub.metadata WHERE build = %s AND key = ANY (%s)",
+                (self._reader.build, live.build, keys),
+            )
+        self._count_records()
+
     def compact_vector(self) -> int:
         """Nothing to compact: there is no graph. Returns the records held."""
         return self.vector_count()
@@ -1030,6 +1092,7 @@ class PostgresServingIndex:
         self._pinned: _BuildReader | None = None
         self._counts: dict[str, tuple[object, Any]] = {}
         self._lock = threading.Lock()
+        self._switching = threading.Lock()
         self._held = threading.local()
         self._closed = False
         # Opens on first use, and replaces connections that the server dropped.
@@ -1070,16 +1133,24 @@ class PostgresServingIndex:
         Raises ``IndexUnavailableError`` with the reason for the caller.
         """
         version = self._live_reader().version
-        with self._lock:
-            changed = self._seen is not None and self._seen != version
+        if self._seen is None:
             self._seen = version
-        if not changed:
+        if self._seen == version:
             return
-        for listener in self._listeners:
-            try:
-                listener()
-            except Exception:
-                logger.warning("Index change listener failed", exc_info=True)
+        # One thread at a time, or a slow listener could leave the state of an older
+        # build behind.
+        with self._switching, self.one_state():
+            version = self._live_reader().version
+            if self._seen == version:
+                return
+            for listener in self._listeners:
+                try:
+                    listener()
+                except IndexUnavailableError:
+                    raise  # not marked as seen, so the next call runs them again
+                except Exception:
+                    logger.warning("Index change listener failed", exc_info=True)
+            self._seen = version
 
     def pin(self) -> None:
         """Read only the build that is live now, for as long as this index is open.

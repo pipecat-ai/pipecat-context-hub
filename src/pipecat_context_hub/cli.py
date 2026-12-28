@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import click
 
@@ -30,7 +30,7 @@ from pipecat_context_hub.cli_install import register_install_command
 from pipecat_context_hub.cli_query import register_query_commands
 from pipecat_context_hub.cli_repos import register_repos_commands, repos_group
 from pipecat_context_hub.shared import env_loading
-from pipecat_context_hub.shared.config import HubConfig, ServerConfig
+from pipecat_context_hub.shared.config import DEPRECATION_MAP_KEY, HubConfig, ServerConfig
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.repo_access import clone_failure_message
 from pipecat_context_hub.shared.index_lock import (
@@ -179,6 +179,41 @@ def _repo_reingest_flag_keys(slug: str) -> tuple[str, str]:
     """Flags that each block ``slug``'s unchanged-skip shortcut until a
     successful re-ingest (or the repo's removal) clears them all."""
     return _repo_delete_pending_key(slug), _repo_vector_empty_key(slug)
+
+
+def _restore_unfinished_sources(index_store: PostgresIndexStore) -> None:
+    """Give an unfinished build back the live records of every source it lacks.
+
+    A refresh that was interrupted between deleting a source and ingesting it again
+    leaves a build without that source. If this run cannot fetch the source, it would
+    publish the gap. Sources that the interrupted run did finish are kept as they are.
+
+    Finished is judged by the same write-ahead markers that keep the skip shortcut
+    from trusting a partial source.
+    """
+    from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+
+    live_counts, live_metadata = index_store.live_state()
+    if not live_counts:
+        return
+    counts, metadata = index_store.get_counts_by_repo(), index_store.get_all_metadata()
+    for source, live_count in live_counts.items():
+        if source == DOCS_COUNT_KEY:
+            finished = _DOCS_HASH_KEY in metadata
+            keys = [_DOCS_HASH_KEY]
+        else:
+            finished = _repo_delete_pending_key(source) not in metadata
+            keys = [_repo_sha_key(source), *_repo_reingest_flag_keys(source)]
+            if source == _FRAMEWORK_REPO:
+                keys += [*_FRAMEWORK_PROVENANCE_METADATA_KEYS, DEPRECATION_MAP_KEY]
+        if live_count and not (finished and counts.get(source)):
+            _module_logger.info(
+                "Taking %s back from the live index: %d records", source, live_count
+            )
+            index_store.restore_from_live(None if source == DOCS_COUNT_KEY else source, keys)
+    # Kept until a new one is saved, as the file is with the embedded index.
+    if DEPRECATION_MAP_KEY in live_metadata and DEPRECATION_MAP_KEY not in metadata:
+        index_store.set_metadata(DEPRECATION_MAP_KEY, live_metadata[DEPRECATION_MAP_KEY])
 
 
 def _distrust_skip_markers(index_store: IndexStore | PostgresIndexStore) -> None:
@@ -1213,13 +1248,12 @@ def serve(
 
         retriever = HybridRetriever(index_store, embedding_svc, cross_encoder=cross_encoder)
 
-        # Load deprecation map from disk if available. A refresh rewrites it
+        # Load deprecation map from disk if available. A refresh publishes it
         # alongside the index, so it is reloaded on every index reopen too.
         from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
 
-        dep_map_path = config.storage.deprecation_map_path
-
         def _load_deprecation_map() -> None:
+            dep_map_path = config.storage.deprecation_map_for(index_store.get_all_metadata)
             retriever.deprecation_map = DeprecationMap.load(dep_map_path)
             if retriever.deprecation_map.load_error:
                 logger.warning(
@@ -1233,7 +1267,11 @@ def serve(
                     "Loaded deprecation map: %d entries", len(retriever.deprecation_map.entries)
                 )
 
-        _load_deprecation_map()
+        try:
+            _load_deprecation_map()
+        except IndexUnavailableError as exc:
+            logger.error("%s", exc)
+            raise SystemExit(EXIT_INDEX_UNREADY) from exc
         index_store.add_open_listener(_load_deprecation_map)
 
         idle_tracker = IdleTracker() if signals is None else None
@@ -1488,14 +1526,13 @@ def refresh(
         index_store = _open_index_store_or_exit(config, logger, rebuild=True, reset=True)
     elif reset_index:
         logger.warning("Deleting local index storage before refresh")
-        # The data dir can also hold the deprecation map of an index in Postgres,
+        # The data dir can also hold the deprecation maps of indexes in Postgres,
         # which this reset does not rebuild.
-        postgres_map = config.storage.postgres_deprecation_map_path
-        kept_map = postgres_map.read_bytes() if postgres_map.is_file() else None
+        kept_maps = {path: path.read_bytes() for path in config.storage.postgres_deprecation_maps}
         _delete_local_index_storage(config.storage.data_dir)
-        if kept_map is not None:
-            postgres_map.parent.mkdir(parents=True, exist_ok=True)
-            postgres_map.write_bytes(kept_map)
+        for path, content in kept_maps.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
         # The delete ignores errors; Windows refuses to delete a file another
         # process (a running `serve`) holds open. Never rebuild over the rest.
         # The deprecation map counts too: a stale one would be served beside
@@ -1515,6 +1552,8 @@ def refresh(
         # but the same helper is reused for one open call site either way.
         index_store = _open_index_store_or_exit(config, logger, rebuild=True)
 
+    if config.storage.database_url is not None:
+        _restore_unfinished_sources(cast("PostgresIndexStore", index_store))
     if index_store.vector_empty:
         _distrust_skip_markers(index_store)
 
@@ -2123,8 +2162,6 @@ def refresh(
             build_deprecation_map_from_registry,
         )
 
-        dep_map_path = config.storage.deprecation_map_path
-
         # Reuse the same record-replacement gate as framework provenance below,
         # so the map and the stamp can never describe different revisions.
         # `prefetched` is populated immediately after clone/fetch, so it can
@@ -2138,7 +2175,9 @@ def refresh(
                 dep_map = build_deprecation_map_from_registry(registry_path, commit_sha=fw_sha)
                 # Merge removed symbols (no-op until pipecat ships removals.json).
                 add_removals_from_registry(dep_map, fw_path / REMOVALS_RELATIVE_PATH)
-                dep_map.save(dep_map_path)
+                dep_map.save(
+                    config.storage.deprecation_map_for(lambda: {DEPRECATION_MAP_KEY: fw_sha})
+                )
             except Exception as exc:
                 # Either the registry was present-but-unreadable/malformed
                 # (corrupt/truncated JSON, I/O error, structurally invalid
@@ -2282,6 +2321,8 @@ def refresh(
             # bug, not untrusted input.
             assert fw_state.dep_map_commit_sha is not None  # nosec B101
             metadata_to_set["deprecation_map_commit_sha"] = fw_state.dep_map_commit_sha
+            if config.storage.database_url is not None:
+                metadata_to_set[DEPRECATION_MAP_KEY] = fw_state.dep_map_commit_sha
 
             exact_version = exact_release_version(fw_state.checked_out_tag)
             if exact_version is not None:
