@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -16,6 +17,7 @@ from click.testing import CliRunner
 
 from pipecat_context_hub import cli
 from pipecat_context_hub.shared.index_lock import (
+    CLONES_LOCK,
     REFRESH_IN_PROGRESS_MESSAGE,
     REFRESH_LOCK,
     SERVE_LOCK,
@@ -94,7 +96,7 @@ class TestRefreshGuards:
         reader.acquire()
         threading.Timer(0.2, reader.release).start()
         with click.Context(click.Command("x")):
-            cli._acquire_refresh_lock_or_exit(tmp_path, logging.getLogger("test")).release()
+            cli._acquire_refresh_lock_or_exit(tmp_path, logging.getLogger("test"))
 
     @pytest.mark.skipif(sys.platform == "win32", reason="msvcrt has no shared lock mode")
     def test_readers_outlasting_the_wait_are_not_reported_as_a_refresh(
@@ -156,9 +158,40 @@ class TestRefreshGuards:
         logger = logging.getLogger("test")
         with caplog.at_level(logging.WARNING, logger="test"):
             with click.Context(click.Command("x")):
-                cli._acquire_refresh_lock_or_exit(tmp_path, logger).release()
+                cli._acquire_refresh_lock_or_exit(tmp_path, logger)
         serve.release()
         assert "`serve` process has this index open" in caplog.text
+
+    @pytest.mark.parametrize("held", ["none", "clones", "refresh", "readers", "both"])
+    @pytest.mark.parametrize("index_in_data_dir", [True, False])
+    def test_which_locks_stop_which_refresh(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str, index_in_data_dir: bool
+    ) -> None:
+        """Every refresh excludes the others from the clones. Only one that writes the
+        index in the data dir needs its readers, and its other writers, out of the way."""
+        monkeypatch.setattr(cli, "_REFRESH_LOCK_ATTEMPTS", 1)
+        locks = {
+            "clones": [(CLONES_LOCK, True)],
+            "refresh": [(REFRESH_LOCK, True)],
+            "readers": [(REFRESH_LOCK, False)],
+            "both": [(CLONES_LOCK, True), (REFRESH_LOCK, True)],
+        }.get(held, [])
+        blocked = held in ("clones", "both") or (index_in_data_dir and held != "none")
+        with contextlib.ExitStack() as stack:
+            for name, exclusive in locks:
+                stack.enter_context(IndexLock(tmp_path, name, exclusive=exclusive))
+            with click.Context(click.Command("x")):
+                with pytest.raises(cli._RefreshLockBusy) if blocked else contextlib.nullcontext():
+                    cli._acquire_refresh_lock_or_exit(
+                        tmp_path, logging.getLogger("test"), index_in_data_dir=index_in_data_dir
+                    )
+                    # What a reader of the index in the data dir sees meanwhile.
+                    if held == "none":
+                        assert refresh_in_progress(tmp_path) is index_in_data_dir
+            # Nothing is left behind, whichever lock was the busy one.
+            if "clones" != held != "both":
+                with IndexLock(tmp_path, CLONES_LOCK, exclusive=True):
+                    pass
 
 
 class TestMinFreeBytes:

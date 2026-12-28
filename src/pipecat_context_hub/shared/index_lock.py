@@ -1,10 +1,14 @@
 """Advisory cross-process locks on the index data directory.
 
+Every ``refresh`` works in the repo clones of its data dir, so it holds an
+exclusive ``clones.lock`` for its whole run.
 Chroma's local HNSW persistence is single-writer. Two ``refresh`` runs on one
-data dir can interleave writes to the same segment files, so ``refresh`` takes
-an exclusive ``refresh.lock`` for its whole run. ``serve`` holds a shared
-``serve.lock`` for its lifetime so a concurrent ``refresh`` can warn that a
-live server has the index open (it is not refused: servers stay up for days).
+data dir can interleave writes to the same segment files, so one that writes the
+index there also takes an exclusive ``refresh.lock`` for its whole run. With
+Postgres storage a refresh does not, and readers of an index in the data dir go
+on. ``serve`` holds a shared ``serve.lock`` for its lifetime so a concurrent
+``refresh`` can warn that a live server has the index open (it is not refused:
+servers stay up for days).
 Readers hold ``refresh.lock`` shared while they open the index
 (:func:`refresh_excluded`), so an open never overlaps a refresh. Locks are
 OS-level (released when the process dies, even on SIGKILL), so a crashed run
@@ -32,6 +36,7 @@ logger = logging.getLogger(__name__)
 # best-effort guard must fail open rather than refuse to run.
 _CONTENTION = frozenset({errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES})
 
+CLONES_LOCK = "clones.lock"
 REFRESH_LOCK = "refresh.lock"
 SERVE_LOCK = "serve.lock"
 

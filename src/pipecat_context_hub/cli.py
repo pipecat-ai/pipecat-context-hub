@@ -34,6 +34,7 @@ from pipecat_context_hub.shared.config import HubConfig, ServerConfig
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.repo_access import clone_failure_message
 from pipecat_context_hub.shared.index_lock import (
+    CLONES_LOCK,
     REFRESH_LOCK,
     SERVE_LOCK,
     IndexLock,
@@ -268,15 +269,29 @@ class _RefreshLockBusy(click.ClickException):
 
 
 def _acquire_refresh_lock_or_exit(
-    data_dir: Path, logger: logging.Logger, *, serve_pauses: bool = True
-) -> IndexLock:
-    """Take the exclusive refresh lock, released when the click command ends.
+    data_dir: Path, logger: logging.Logger, *, index_in_data_dir: bool = True
+) -> None:
+    """Take the exclusive locks of a refresh, released when the click command ends.
 
-    Two refreshes on one data dir interleave writes to the same Chroma HNSW
-    files. A live `serve` is only warned about, never refused: it is a
+    Every refresh on a data dir works in the same repo clones, so each takes the
+    clones lock. One that also rewrites the index there takes the refresh lock,
+    which makes its readers wait: two of them would interleave writes to the same
+    Chroma HNSW files. *index_in_data_dir* is False with Postgres storage: such a
+    refresh leaves an index in the data dir alone, and must not stop its readers.
+    A live `serve` is only warned about, never refused: it is a
     long-running reader and refresh-while-serving is the normal workflow.
-    *serve_pauses* is False for Postgres storage, which it keeps reading.
     """
+    clones = IndexLock(data_dir, CLONES_LOCK, exclusive=True)
+    try:
+        clones.acquire()
+    except IndexLockedError as exc:
+        raise _RefreshLockBusy(
+            f"Another `refresh` is already running on {shown_path(data_dir)}. "
+            "Wait for it to finish; both would work in the same repo clones."
+        ) from exc
+    click.get_current_context().call_on_close(clones.release)
+    if not index_in_data_dir:
+        return
     lock = IndexLock(data_dir, REFRESH_LOCK, exclusive=True)
     try:
         # Readers hold this lock shared while they open the index (and probe
@@ -296,13 +311,12 @@ def _acquire_refresh_lock_or_exit(
             "Wait for it to finish; concurrent refreshes can corrupt the vector index."
         ) from exc
     click.get_current_context().call_on_close(lock.release)
-    if serve_pauses and serve_is_running(data_dir):
+    if serve_is_running(data_dir):
         logger.warning(
             "A `serve` process has this index open. Refresh will proceed; the server "
             "answers tool calls with a retry-in-60-120-seconds message meanwhile and "
             "reopens the rebuilt index afterwards."
         )
-    return lock
 
 
 # Values of PIPECAT_HUB_WARMUP that disable pre-warm. Anything else
@@ -1062,14 +1076,18 @@ def serve(
 
     # Advertise this server so a concurrent `refresh` can warn about it.
     # Best-effort: a lock failure must never stop the server from starting.
-    try:
-        serve_lock = IndexLock(config.storage.data_dir, SERVE_LOCK, exclusive=False)
-        serve_lock.acquire(attempts=5)
-        ctx.call_on_close(serve_lock.release)
-        if signals is not None:
-            atexit.register(serve_lock.release)
-    except (IndexLockedError, OSError):
-        logger.debug("Could not take the serve lock; refresh won't see this server", exc_info=True)
+    # Not with Postgres storage: no refresh of the data dir's index concerns it.
+    if config.storage.database_url is None:
+        try:
+            serve_lock = IndexLock(config.storage.data_dir, SERVE_LOCK, exclusive=False)
+            serve_lock.acquire(attempts=5)
+            ctx.call_on_close(serve_lock.release)
+            if signals is not None:
+                atexit.register(serve_lock.release)
+        except (IndexLockedError, OSError):
+            logger.debug(
+                "Could not take the serve lock; refresh won't see this server", exc_info=True
+            )
 
     from pipecat_context_hub.services.index.reopening import open_serving_index
 
@@ -1401,7 +1419,7 @@ def refresh(
     if not reset_index or config.storage.database_url is not None:
         _require_free_disk(config.storage.data_dir)
     _acquire_refresh_lock_or_exit(
-        config.storage.data_dir, logger, serve_pauses=config.storage.database_url is None
+        config.storage.data_dir, logger, index_in_data_dir=config.storage.database_url is None
     )
 
     # Fail fast on an incompatible on-disk index before spending a network
