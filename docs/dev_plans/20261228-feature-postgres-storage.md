@@ -24,7 +24,8 @@ shared hub is hosted are not.
 ## Requirements
 
 - One setting chooses the storage for `refresh`, `serve`, the query commands and the dashboard
-  scripts. The password in it never reaches a log, an error or a tool answer.
+  scripts. The password in it never reaches a log, an error or a tool answer. A project's
+  `.env` cannot set it.
 - The driver is an optional extra. Without it, the error says what to install.
 - Keyword results are identical to today's. Vector results are the exact nearest records.
 - `serve` answers normally during a refresh, and no search mixes two indexes.
@@ -36,18 +37,32 @@ shared hub is hosted are not.
 - **A build for each refresh.** `chunk_<n>` (text and metadata), `vec_<n>` (vectors) and
   `post_<n>` (words with positions) hold one complete index. A refresh copies the live build,
   changes the copy and publishes it by updating one row (`live`) in one transaction. The
-  build before it is kept for searches that are still running; older ones are dropped.
+  build before it is kept for searches that are still running; older ones are dropped. A failure
+  to drop them does not fail the refresh, and the next one tries again.
 - **Separate tables, not partitions of shared ones.** Dropping a build is then a plain
   `DROP TABLE` that never locks the live one.
 - **The writer** (`PostgresIndexStore`) uses one connection that holds an advisory lock. An
   unpublished build that it finds when it opens is an interrupted refresh, and is continued.
+  First every source that it had not finished gets the live build's records back, so that a source
+  which cannot be fetched now is never lost. The markers that `refresh` writes before it deletes
+  a source tell which ones are finished.
 - **The reader** (`PostgresServingIndex`) looks up the live build once for each search and
-  stays on it. It needs neither the refresh lock nor reopening.
+  stays on it. It needs neither the refresh lock nor reopening. A one-shot command and an export
+  stay on one build for all their reads. A read stops after 8 seconds unless Postgres sets
+  another limit, so slow searches cannot use up the connections.
+- **Locks in the data directory.** Every refresh takes `clones.lock`, because refreshes share the
+  clones. Only one that writes the embedded index takes `refresh.lock` as well.
+- **The address** is checked in one place (`_location`), against a strict pattern and then
+  against what the driver parsed. What does not pass is refused, and nothing else is ever shown.
+  The driver's own messages go to the log, not to MCP clients.
 - **Vectors are compared one by one.** At 28,000 records this takes about 30 ms, and an HNSW
-  index lost matches in filtered searches.
-- **Keywords** use FTS5's tokenizer, run in memory, and FTS5's BM25 formula written in SQL.
-- **The deprecation map** stays a file in the data directory, separate from the one that the
-  embedded index uses.
+  index lost matches in filtered searches. All filters are part of the query, so the nearest
+  records are chosen among those that match.
+- **Keywords** use FTS5's tokenizer, run in memory, and FTS5's BM25 formula written in SQL. A
+  word that the query repeats is looked up once, and its score is multiplied.
+- **The deprecation map** stays a file in the data directory, one for each Pipecat commit. It is
+  written before the build is published, and the build's metadata names it, so both change in the
+  same step. Several databases can share a data directory.
 
 ## Results
 
@@ -68,7 +83,15 @@ machine, with the default corpus (28,392 records). The reranker was not availabl
 
 ## Known limits
 
-- `refresh` has to run on each machine that serves, because of the deprecation map file.
+- `refresh` has to run on each machine that serves, because of the deprecation map file. After a
+  refresh elsewhere moved to another Pipecat commit, `check_deprecation` reports that its data is
+  missing until the machine has refreshed too.
+- Old deprecation map files (about 0.6 MB each) are not deleted, because another database may
+  use them.
+- A search that is still running after two more refreshes were published fails, and asks for a
+  retry.
+- If a refresh is interrupted after it indexed a new Pipecat commit, and the next one cannot
+  fetch Pipecat, the published index reports the version of the commit before it.
 - The `metadata.db` read contract covers only the embedded index.
 - Keyword searches are slower than SQLite's (see Results).
 - `get_hub_status` shows the database's host name to every client. A hub open to others may want

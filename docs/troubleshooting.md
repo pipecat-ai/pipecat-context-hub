@@ -39,6 +39,8 @@ Part of the [Pipecat Context Hub README](README.md).
   takes an exclusive `refresh.lock` (a sibling file of the data dir,
   `<dirname>.refresh.lock`, e.g. `~/.pipecat-context-hub.refresh.lock`, so `--reset-index` can't delete
   it), so two refreshes can't interleave writes to the same Chroma HNSW files.
+  A second lock, `<dirname>.clones.lock`, covers the repo clones. With Postgres storage a
+  `refresh` takes only that one, so readers of an index in the data dir are not stopped.
   Locking is best-effort: if the lock file is a symlink, not a regular file,
   has other hard links, or belongs to another user, it is not used and the
   command logs `Lock file … continuing without a lock` and proceeds unlocked
@@ -165,10 +167,19 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
 - **`the Postgres driver cannot be loaded`** — install the hub with its `postgres`
   extra: `uv tool install "pipecat-ai-context-hub[postgres]"`.
 - **`is not a valid Postgres address`** — it has to look like
-  `postgresql://user:password@host:5432/database`. Percent-encode special characters in the
-  password.
-- **`The index database at … cannot be used right now`** — the message ends with the reason
-  Postgres gave. A running `serve` recovers by itself once the database is back.
+  `postgresql://user:password@host:5432/database`. Percent-encode special characters, in the
+  password and in the options after `?`.
+- **`Ignoring PIPECAT_HUB_DATABASE_URL from .env`** — a project cannot choose the database. Set
+  the variable in the environment or in your own `config.toml`.
+- **`The index database at … cannot be used right now`** — what Postgres said is in the hub's
+  log (stderr), on the line `The index database at … reported`. It is not in the answer to an MCP
+  client, because it can name the user and the server. A running `serve` recovers by itself once
+  the database is back.
+- **`The index database took too long to answer`** — one read ran into the limit of 8 seconds, or
+  into the `statement_timeout` you set. Search for fewer or less common words, or check the load
+  of the server.
+- **`an old one could not be deleted yet`** — the `refresh` succeeded. Something still reads an
+  old copy of the index, and the next `refresh` deletes it.
 - **`may not read the index at …`** — the user in the address lacks rights on the tables,
   often after a `refresh` created new ones. See the grants in the configuration guide.
 - **`holds no index yet`** — run `refresh` with the variable set. An index in the data
@@ -253,7 +264,8 @@ Variables table, and is ignored when set *inside* `config.toml` (honouring it
 from within the file it locates would be circular). A `~`-rooted value is
 expanded; a value that isn't a usable path is ignored with a warning and **no**
 config file is loaded — the hub will not quietly fall back to the default
-location when you asked for a specific file. Setting it to an *empty* value
+location when you asked for a specific file. If a project's `.env` sets it, the file it names
+cannot set `PIPECAT_HUB_DATABASE_URL`. Setting it to an *empty* value
 (`PIPECAT_HUB_CONFIG_FILE=`) is treated the same way: it disables the lookup
 for that invocation (warning, no config loaded). Unset the variable entirely
 to go back to the default location. `pipecat-context-hub repos add|remove|list`

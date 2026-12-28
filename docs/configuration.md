@@ -61,12 +61,21 @@ pipecat-context-hub serve
 ```
 
 Every command then uses the database, so set the variable for your MCP client too (in
-its `env` block, or in `config.toml`). Unset it to go back to the files, which
+its `env` block, or in `config.toml`). A project's `.env` cannot set it (see
+[Config precedence](#config-precedence-env-vars-env-and-configtoml)). Unset it to go back to the files, which
 are left as they were. The two are separate: a `refresh` updates only the one in use.
 
 - **The address can hold a password.** The hub shows only the host, port and database
-  name, in logs and in `get_hub_status`. Percent-encode special characters in the password
-  (`@` as `%40`, `/` as `%2F`); an address where they are not is refused.
+  name, in its messages and in `get_hub_status`. Percent-encode special characters everywhere in
+  the address (`@` as `%40`, `/` as `%2F`); an address where they are not is refused. So is one
+  with an unusual host or database name: use letters, digits, spaces and `. _ - $`. When
+  the database refuses a connection, its own words go to the hub's log, and can name the user and
+  the server's IP address. MCP clients get only a general reason.
+- **Ask for encryption when the database is on another machine.** The Postgres driver's default,
+  `sslmode=prefer`, uses an unencrypted connection if the server offers no encryption, and does not
+  check whose server it is. Add `?sslmode=verify-full&sslrootcert=system` to the address (or the
+  path of your provider's certificate instead of `system`). `?sslmode=require` encrypts, but does
+  not check the server.
 - **Connect directly, not through a pooler in transaction mode** (PgBouncer, or the "pooled"
   address that some hosts offer). A `refresh` holds a session lock so that no other one
   writes at the same time, and such a pooler does not keep it with the session.
@@ -85,16 +94,24 @@ are left as they were. The two are separate: a `refresh` updates only the one in
 
 - **A `refresh` never disturbs searches.** It fills a separate copy and switches to it at
   the end, in one step. If it is interrupted, the index in use is unchanged and the next
-  `refresh` continues. The previous copy is kept until the next refresh, so allow for three
+  `refresh` continues: it keeps the sources that were finished, and takes the others from the
+  index in use before it tries them again. The previous copy is kept until the next refresh, so allow for three
   copies during a refresh, at about 300 MB each for the default repos.
 - **`refresh --reset-index`** also builds a new copy, from nothing. It does not touch the
   files in the data directory.
+- **An index in the data directory stays available** while a `refresh` writes to Postgres. Two
+  refreshes that share a data directory still run one at a time, because they share the clones.
+- **A read stops after 8 seconds**, so that slow searches cannot block the others. To choose
+  another limit, set `statement_timeout` for the user or the database in Postgres.
 - **Results** are the same as with the files for keyword search. For meaning-based search,
   Postgres compares every record and Chroma uses an approximation, so Postgres can find a
   close match that Chroma misses.
 - **The data directory is still used**, for the clones of the repos and for the list of
   deprecated APIs. So run `refresh` on each machine that runs `serve`: another machine's
-  `serve` finds the index, but `check_deprecation` reports that its data is missing.
+  `serve` finds the index, but `check_deprecation` reports that its data is missing until
+  that machine has run `refresh` for the same Pipecat version. There is one such file for each
+  version, `deprecation_map_pg_<commit>.json`, of about 0.6 MB. Old ones are not deleted, because
+  another database may use them; you can delete them yourself.
 - **The [index metadata contract](index-contract.md) covers only the files.** Tools that read
   `metadata.db` directly do not see an index in Postgres.
 
@@ -123,7 +140,13 @@ layers, first-writer-wins, in this order:
 Anything not set in any layer falls back to `HubConfig`'s field defaults
 (the table above).
 
-A project `.env` always outranks `config.toml` — that's true for every
+One setting is different: `PIPECAT_HUB_DATABASE_URL` is ignored in a project
+`.env`, with a warning, and also in a config file that a `.env` names with
+`PIPECAT_HUB_CONFIG_FILE`. A repo you cloned could otherwise send the hub, and
+the Postgres password stored on your machine (`~/.pgpass`, `PGPASSWORD`), to a
+server of its choice. Set it in the environment or in your own `config.toml`.
+
+For every other setting, a project `.env` outranks `config.toml` — that's true for every
 invocation, not just a normal project-local CLI run. In particular, if an
 MCP client happens to launch `serve` with its working directory set to a
 project checkout that has its own `.env`, that `.env` shadows `config.toml`
