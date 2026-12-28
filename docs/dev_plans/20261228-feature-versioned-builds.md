@@ -24,7 +24,7 @@ Checked on 2026-12-28 against the public repos:
 
 - **Releases come about every 13 days** (1.0.0 on 2026-04-14 to 1.19.0 on 2026-12-18, UTC; 19 intervals). The last five gaps were 5, 14, 10, 13 and 13 days. 1.20 may well ship before the hosted hub does.
 - **Two releases can be a day apart.** 1.9.0 and 1.10.0 were. Patches so far (1.2.1, 1.8.1) came within a day of their release, but nothing guarantees that.
-- **The docs can be pinned.** `pipecat-ai/docs` commits `llms-full.txt`, the file the hub indexes. The crawler's page splitter read 658 pages from today's copy.
+- **The docs can be pinned.** `pipecat-ai/docs` commits `llms-full.txt`, the file the hub indexes. The crawler's page splitter read 658 pages from today's copy, and the file the website served on 2026-12-12 was byte-identical to a committed one.
 - **The live docs are the docs repo's `production` branch.** Its release process says to publish Pipecat first and the docs second, so when 1.20 is tagged, `production` still holds 1.19 docs.
 - **Docs for unreleased Pipecat code wait on the `next/pipecat` branch**, and only since 2026-12-23. That branch already says "Deprecated since 1.20.0"; `production` doesn't. Before that date, docs for the next release were merged into `main` early: the first "Deprecated since 1.19.0" appeared there around 2026-12-09, nine days before 1.19.
 - **The examples follow a release within hours.** `pipecat-examples` moved to 1.19 patterns about ten hours after the 1.19.0 tag. A 1.18 index that kept refreshing would have picked them up that day.
@@ -198,7 +198,6 @@ For up to 12 hours after a release, a new version may carry the previous version
 - Write a builder that composes the existing ingesters over an empty index. Don't call `refresh`: most of its code handles changes to an existing index. Move the metadata it stamps for the framework version into a helper that both use, so the two can't drift.
 - Finish a build by checkpointing SQLite, setting `journal_mode=DELETE`, closing both databases, and checking that no `-wal` or `-shm` file remains.
 - Run the checks below, then write the manifest and rename the directory into place.
-- Compare the live `https://docs.pipecat.ai/llms-full.txt` with the `production` copy once, and record the result under Findings. (Not done while planning: the site was unreachable from there.)
 - Record build time, build size and clone cache size under Findings.
 
 ### Phase 2: Decide and publish
@@ -277,7 +276,7 @@ To show that these tests can fail, one more test removes the freeze step and exp
 - `pipecat-examples` is at `5cb8e38` in 1.18 and at a later commit in 1.19.
 - `/latest` moves from 1.18 to 1.19.
 
-**The docs need one manual input.** The branch history doesn't show when `production` moved, and in December 1.19 docs were merged into `main` before the release. The replay therefore takes `--docs-commit` for 1.18, from the docs repo's "Release to Production" run history; commits up to about 2026-12-08 have no "Deprecated since 1.19.0" notes. Releases from 1.20 on don't have this problem.
+**The 1.18 docs commit is `238861c` (2026-12-07).** The branch history doesn't show when `production` moved, and in December 1.19 docs were merged into `main` before the release, so the tag time alone would pick the wrong commit. The replay therefore takes `--docs-commit` for 1.18. This commit comes from Dr Varun's local index, last refreshed on 2026-12-12 with Pipecat 1.18.0: the hash it stored for the live docs matches that commit's `llms-full.txt` byte for byte, and its docs records don't mention 1.19.0. Releases from 1.20 on don't have this problem.
 
 The result is also a real, frozen 1.18 build, so `/1.18` can be served at little extra cost if it's wanted.
 
@@ -371,6 +370,8 @@ Still open: whether to publish 1.18 at launch, given that the replay produces it
 - [ ] Phase 3: Prove the rollover on real releases
 
 ## Findings
+
+- 2026-12-28: a developer's local index can't be published as a hosted build. The one checked is 1.18.0 but holds many repos outside the hosted list, some indexed weeks apart. Its recorded commits are still useful as evidence. Hosted builds, 1.19 included, are made from Git, which still has everything after 1.20 ships.
 
 ## Issues & Solutions
 
