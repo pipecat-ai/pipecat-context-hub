@@ -198,6 +198,9 @@ Benchmarks:
   refresh/serve cycles, concurrent retrieval, RSS/thread/FD growth
 - **Rerank settings** (`tests/benchmarks/test_rerank_settings.py`) — reranker
   batch size and thread count against latency, throughput and memory
+- **Rerank window** (`tests/benchmarks/test_rerank_window.py`) — compares
+  reranking the best-matching part of each chunk with its first 1,000 characters
+  on known-target queries, and fails when an acceptance limit is missed
 - **HTTP load** (`tests/benchmarks/test_http_load.py`) — starts
   `serve --transport http` and runs concurrent clients against it, reporting
   throughput, latency and memory
@@ -212,6 +215,9 @@ just benchmark-stability
 # Reranker settings and HTTP load (need a built index and cached models)
 just benchmark-rerank
 just benchmark-http-load
+
+# Rerank window: run after changing rerank_window.py or cross_encoder.py
+just benchmark-rerank-window
 
 # Reranker settings: change the seconds per setting (default 3; shorter runs are unreliable)
 PIPECAT_HUB_RERANK_BENCHMARK_SECS=10 just benchmark-rerank

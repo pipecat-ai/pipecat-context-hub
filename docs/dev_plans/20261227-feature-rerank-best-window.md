@@ -198,13 +198,37 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 
 ## Progress
 
-- [ ] Phase 1: Select the window
-- [ ] Phase 2: Measure the shipped code
-- [ ] Phase 3: Docs and smoke test
+- [x] Phase 1: Select the window
+- [x] Phase 2: Measure the shipped code
+- [x] Phase 3: Docs and smoke test
 
 ## Findings
 
-- (append findings here as work proceeds)
+- **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
+- **Phase 2 result: every limit passed.** Measured on the code in f0bacc6, with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+
+| Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
+|---|---|---|---|---|---|
+| source python, past | 100 | 11% -> 85% (+74/-0) | 30% -> 98% (+68/-0) | 44% -> 98% (+54/-0) | 21% -> 1% |
+| source python, before | 100 | 76% -> 73% (+0/-3) | 91% -> 91% (+0/-0) | 97% -> 97% (+0/-0) | 1% -> 1% |
+| code python, past | 100 | 16% -> 80% (+66/-2) | 36% -> 94% (+59/-1) | 53% -> 99% (+46/-0) | 42% -> 4% |
+| code python, before | 100 | 90% -> 88% (+0/-2) | 99% -> 99% (+0/-0) | 99% -> 99% (+0/-0) | 3% -> 3% |
+| source ts/js, past | 100 | 18% -> 93% (+75/-0) | 36% -> 99% (+63/-0) | 45% -> 99% (+54/-0) | 53% -> 6% |
+| source ts/js, before | 100 | 86% -> 84% (+0/-2) | 99% -> 98% (+0/-1) | 100% -> 100% (+0/-0) | 4% -> 4% |
+| code ts/js, past | 42 | 2% -> 81% (+33/-0) | 12% -> 93% (+34/-0) | 21% -> 100% (+33/-0) | 33% -> 5% |
+| code ts/js, before | 100 | 80% -> 80% (+0/-0) | 93% -> 93% (+0/-0) | 98% -> 98% (+0/-0) | 2% -> 2% |
+| docs, past | 100 | 15% -> 85% (+70/-0) | 36% -> 98% (+62/-0) | 48% -> 100% (+52/-0) | 11% -> 0% |
+| docs, before | 100 | 90% -> 90% (+0/-0) | 96% -> 97% (+1/-0) | 99% -> 99% (+0/-0) | 0% -> 0% |
+| handwritten | 27 | 7% -> 19% (+3/-0) | 26% -> 33% (+2/-0) | 41% -> 41% (+1/-1) | 15% -> 15% |
+| no answer (source, code, docs) | 36 | - | - | - | 100% -> 100% |
+
+- **Small top-1 cost on queries that already worked.** Over the five before-the-cut sets, 7 of 500 queries moved from first to second or third and none moved up. No single set shows a significant loss, but pooled they do (sign test p = 0.016), so the cost is real. Python `source` lost 3 points, exactly its limit.
+- **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
+- **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
+- **Common words** alone moved 0% to 3% of windows.
+- **Cost:** `best_window` took 1.5 ms per search at p95, 2.7 ms for five concepts and 31 ms for 20 candidates of 99,755 characters. Model time was 12.6 ms per pair before and 12.5 ms after, with 253 and 248 tokens.
+- **Load:** `benchmark-http-load` at 16 clients gave 6.2 and 7.8 searches/s before (two passes) and 7.8 in both after; five-concept mixes gave 4.0 to 4.2 before and after. Peak memory was 1,909 MB before and 1,997 MB after. `benchmark-rerank` was not slower after; its "before" run shared the machine with other work, so its lower speed is not a gain.
+- **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the 2026-12-26 index. None that passed before fails; item 67 passes only with the change.
 
 ## Issues & Solutions
 

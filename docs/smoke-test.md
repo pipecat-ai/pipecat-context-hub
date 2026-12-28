@@ -649,6 +649,15 @@ the indexed pipecat version; re-verify against the current registry if they drif
     through `hub-http`, and expect a non-empty index and hits. Remove it with
     `claude mcp remove hub-http -s local`. Then press Ctrl-C on the server: it
     logs `Shutdown: index closed.` and `echo $?` prints `0`.
+67. **A match late in a long function.** Run
+    `uv run pipecat-context-hub search-api "Sometimes the HTTP service can take more than 3 seconds without sending"`
+    and expect `TTSService.append_to_audio_context` first, with
+    `low_confidence` `false`. The text is a comment about 1,700 characters into
+    that method. Until the reranker chose its window, it scored only the first
+    1,000 characters, so the method was missing from the top 10 and
+    `low_confidence` was `true`. If upstream removed the comment, take another
+    query from the JSON report of `just benchmark-rerank-window`. Unit
+    counterpart: `test_frozen_live_failure_smoke_item_67`.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.
