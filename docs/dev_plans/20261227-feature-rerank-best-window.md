@@ -205,7 +205,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 ## Findings
 
 - **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
-- **Phase 2 result: every limit passed.** Measured on the code in 15e7b37 (after the second review round), with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+- **Phase 2 result: every limit passed.** Measured on the code in 3abf501 (after the third review round), with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
 
 | Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
 |---|---|---|---|---|---|
@@ -226,9 +226,17 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 - **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
 - **Common words** alone moved 0% to 3% of windows.
-- **Cost:** `best_window` took 1.4 ms per search at p95, 3.9 ms for five concepts and 36 ms for 20 candidates of 99,755 characters. Model time was 11.0 ms per pair before and 10.9 ms after, with 252 and 248 tokens.
-- **Load (on f0bacc6):** `benchmark-http-load` at 16 clients gave 6.2 and 7.8 searches/s before (two passes) and 7.8 in both after; five-concept mixes gave 4.0 to 4.2 before and after. Peak memory was 1,909 MB before and 1,997 MB after. `benchmark-rerank` was not slower after; its "before" run shared the machine with other work, so its lower speed is not a gain.
-- **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the 2026-12-26 index. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10, with `low_confidence` true, to first, with `low_confidence` false. Repeated on 15e7b37 with the same result.
+- **Cost:** `best_window` took 1.4 ms per search at p95, 2.6 ms for five concepts and 43 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 10.0 ms per pair before and 10.1 ms after, with 252 and 248 tokens.
+- **Load:** no slowdown seen. `benchmark-http-load` at 16 clients, two passes each:
+
+  | Code | Searches/s | Searches/s, one in four with five concepts | Peak memory |
+  |---|---|---|---|
+  | Before the change | 6.2 and 7.8 | 4.0 to 4.2 | 1,909 MB |
+  | f0bacc6 | 7.8 and 7.8 | 4.0 to 4.2 | 1,997 MB |
+  | 3abf501 | 12.6 and 7.5 | 5.7 and 4.2 | 2,060 MB |
+
+  The runs vary this much with other work on the machine, so the higher figures are not a gain. `benchmark-rerank` was not slower on f0bacc6 or 3abf501 either.
+- **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the 2026-12-26 index. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10, with `low_confidence` true, to first, with `low_confidence` false. Repeated on 3abf501 with the same result.
 
 ## Issues & Solutions
 
@@ -244,16 +252,22 @@ Found by the second review round and fixed in 531115a and 15e7b37:
 - **Lost windows.** The first version of the cut-word fix moved a window back to the cut word instead of adding one, so a window with more query words could be dropped. Both are scored now. No benchmark query changed rank.
 - **Benchmark timing.** Time that overlapping calls share counts once, and the largest-chunk timing uses the function that ships.
 
+Found by the third review round and fixed in 49b08c2 and 3abf501:
+
+- **Labels.** A name that is not a string gave a different label depending on which index found the chunk, and a line break in a path split the label.
+- **Tests.** The cut-word test accepted the wrong window. The largest-chunk timing used a query with few matches. The significance check covered ranks that this plan does not limit.
+
 Accepted, not fixed:
 
 - **The model reads at most 512 tokens.** Text with very many punctuation marks can pass that within 1,000 characters, so the end of a window can be cut off. Checking would mean tokenizing every candidate, which the plan rules out ("Characters, not tokens"). In a sample of 6,061 windows of indexed chunks, 68 (1.1%) were over 480 tokens, 63 of them example code. The first 1,000 characters had the same limit before this change.
+- **An artificial chunk can pass 50 ms.** 20 chunks of 99,755 characters in which almost every word is a query word took about 100 ms. The limit is for the largest indexed chunk. The slowest indexed chunk found, queried with its own 60 most common words, takes about 42 ms for 20 candidates.
 
 ## Final Results
 
-Measured on 15e7b37 with pipecat 8ffe5512 indexed. The full table is under Findings.
+Measured on 3abf501 with pipecat 8ffe5512 indexed. The full table is under Findings.
 
 - Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
 - Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up.
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
-- Cost: 1.4 ms per search at p95; model time did not change.
+- Cost: 1.4 ms per search at p95; model time did not change, and the load benchmark showed no slowdown.
 - Every acceptance limit passed.
