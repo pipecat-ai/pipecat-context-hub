@@ -147,6 +147,7 @@ src/pipecat_context_hub/
 │       ├── hybrid.py               # HybridRetriever (8 tool methods)
 │       ├── rerank.py               # RRF + code-intent reranking
 │       ├── cross_encoder.py        # Cross-encoder reranker
+│       ├── rerank_window.py        # best_window: the part of a chunk the cross-encoder scores
 │       └── evidence.py             # Citation + evidence assembly
 └── server/
     ├── main.py                     # MCP server setup
