@@ -115,7 +115,7 @@ def test_short_chunk_is_sent_unchanged(length: int) -> None:
 
 @pytest.mark.parametrize("query", ["zebra", "", "a b", "音声の遅延", "!?", "\u212a\u212a\u212a"])
 def test_no_better_window_sends_the_start(query: str) -> None:
-    content = _with_word(5000, 3000, "kkk")
+    content = _with_word(5000, 3000, "kkk 音声の遅延 a b !?")
     assert best_window(_chunk(content, "code"), query) == content[:1000]
 
 
