@@ -1,6 +1,6 @@
 # Task: Rerank the best-matching window of each chunk
 
-**Status**: Not Started
+**Status**: In Progress
 **Component**: services/retrieval (reranker)
 **Plan format**: 2
 **Assigned to**: Claude
@@ -19,6 +19,8 @@ Give the cross-encoder the part of each chunk that best matches the query, inste
 `CrossEncoderReranker._score` builds its pairs from `r.chunk.content[:1000]`. Whole functions and methods are one chunk, so text past that point is invisible to the reranker. When keyword search finds a match there, the reranker scores text that does not contain it and demotes the chunk.
 
 ### Measurements (2026-12-27, local index, 24,539 source and 30,329 code chunks)
+
+In this table "the cut" is the end of the embedding input (about token 254), not character 1,000, and every automatic query comes from a Python file. The figures support the idea; the shipped rule is measured in Phase 2.
 
 Known-item test: each query has one target chunk, searched with only a `content_type` filter. "Automatic" queries are code comments copied verbatim from the target (one matching chunk in the corpus); "docstring" queries are the first docstring sentence; "handwritten" queries paraphrase behaviour found past token 256 of the target. The baseline simulation used exact vector search and matched the real pipeline within 2 points at top 10.
 
@@ -47,26 +49,28 @@ Share of queries with the target in the top 5 / top 10:
 
 ### Limits of the evidence
 
+- **Python only.** Of 30,329 code chunks, 5,539 are Python and about 23,000 are TypeScript, JavaScript or JSON. Phase 2 measures TypeScript as its own set.
+- **The measured rule is not the planned one.** It counted words in the prefix, used the first 254 tokens as window 1, cut later windows at about 200 tokens, and stopped after 40 windows. This plan counts content only, uses `content[:1000]` as window 1, cuts by characters and has no window limit.
 - Verbatim comments favour keyword search, so real queries will gain less.
-- The measured windows were about 200 tokens, cut with the embedding tokenizer. This plan cuts by characters, which is **not yet measured**; Phase 2 measures it.
-- `search_docs` uses the same reranker and was **not measured**; Phase 2 measures it.
-- Added latency was **not measured**; Phase 2 measures it.
+- **Open assumption:** that word overlap finds the relevant window for natural-language questions. The handwritten set neither confirms nor refutes it. Common words such as "the" count as overlap; Phase 2 reports how often they alone move the window.
+- `search_docs`, added latency, model time and the effect on `low_confidence` were not measured. Phase 2 measures them.
 
 ## Requirements
 
-- One text per candidate still reaches the model, at most 1,000 characters, so inference cost and memory do not grow. `tests/benchmarks/test_rerank_settings.py` depends on one pair per candidate.
-- A chunk of 1,000 characters or fewer sends exactly the text it sends today.
-- When no window shares a word with the query, the text sent is exactly `content[:1000]`.
+- Exactly one text of at most 1,000 characters per candidate reaches the model.
+- A chunk of 1,000 characters or fewer sends exactly the text it sends today, so its own score cannot change. Its rank can, because other chunks' scores can.
+- When no later window contains more distinct query words than `content[:1000]`, the text sent is exactly `content[:1000]`.
 - Selection is deterministic, and ties go to the earliest window.
 - No re-index, no new model, no new dependency, no new setting.
-- Returned chunks are unchanged: only the scores and their order can differ.
+- Chunk content and metadata are unchanged. Scores, order, which hits fall inside `limit`, `confidence` and `low_confidence` can change.
 
 ## Review Focus
 
-- The three invariants above: short chunk, no overlap and one pair per candidate.
+- The three invariants above: short chunk, no better window and one pair per candidate.
 - Offsets: every character of the chunk is in at least one window, including the last characters.
-- Cost on very large chunks: the largest in the local index is about 25,000 tokens, and up to 20 candidates are split per query, on the `rerank` pool under `serve --transport http`.
+- Cost on very large chunks: the largest in the local index is about 100,000 characters, and up to 20 candidates are split per query, on the `rerank` pool under `serve --transport http`.
 - Queries without ASCII words, such as Japanese, must keep today's behaviour.
+- `evidence.py` turns absolute rerank scores into `confidence` and `low_confidence`.
 - Whether the Phase 2 acceptance numbers are measured on the shipped code, not on a copy of it.
 
 ## Implementation Checklist
@@ -77,30 +81,42 @@ Share of queries with the target in the top 5 / top 10:
 **Test files:** `tests/unit/test_rerank_window.py, tests/unit/test_retrieval.py`
 **Test command:** `uv run pytest tests/unit/test_rerank_window.py tests/unit/test_retrieval.py tests/unit/test_search_limit.py -q`
 **Validation cmd:** `uv run ruff check src/ tests/ && uv run mypy src/ tests/`
-**Goal:** The reranker sees the part of the chunk that matches the query. Whenever there is no better part to show, it sees exactly what it sees today.
+**Goal:** The reranker sees the part of the chunk that matches the query. When no later window shares more query words, it sees exactly what it sees today.
 
 - Add `best_window(chunk: ChunkedRecord, query: str) -> str` in `rerank_window.py`, a pure function with no model or I/O.
 - Window 1 is `content[:1000]`. Later windows start every 800 characters and hold a prefix plus content, 1,000 characters in total at most.
 - Consecutive windows must leave no gap: the content part of a later window is `1000 - len(prefix)` characters, and the prefix is capped at 160, so it is always at least 840 and covers the 800-character step.
-- Prefix by `content_type`: `source` uses the chunk's first line and its `Module:` line; `code` uses `# {path}`; `doc` uses the first line if it is a heading, otherwise the `title` metadata, otherwise nothing.
+- Build the prefix from metadata, never by parsing content: `source` uses `module_path` with the class and method name, `code` uses `path`, `doc` uses `title` and `section`. Any other type gets none. Skip values that are missing, empty or not strings. The 160 cap includes the trailing newline.
+- `cross_encoder.py` imports `best_window` at module level, and tests and the benchmark patch `cross_encoder.best_window`.
 - Score a window by how many distinct query words it contains. Words are lowercased runs of `[a-z0-9]{3,}`, as measured. Count only the content part of later windows, so the prefix cannot win a window its place.
 - Replace `r.chunk.content[:1000]` in `_score` with `best_window(r.chunk, query)`.
-- Tests: the three invariants; a match in the last characters; ties; prefix per content type and its cap; the prefix not counted; an empty query; a non-ASCII query; and `_score` with a recording model, asserting one pair per candidate and that the pair holds the late match.
+- Tests for `best_window`:
+  - the three invariants, ties, an empty query, a non-ASCII query, the prefix per content type, its cap, and the prefix not counted
+  - a sweep: a unique query word at every offset of chunks of 1,000, 1,001, 1,800, 1,801 and 3,000 characters, with no prefix and with a capped one; the returned text always holds the word and never exceeds 1,000 characters
+  - never raises: empty content, metadata missing, `None` or not a string, `readme` content, a very long first line
+- Tests for `_score` with a recording model: one pair per candidate, the pair holds the late match, and each returned chunk equals its input.
 - Mutation check: restoring `content[:1000]` in `_score` must fail a test.
 
 ### Phase 2: Measure the shipped code
 
-**Impl files:** `justfile`
-**Test files:** `tests/benchmarks/test_rerank_window.py`
-**Test command:** `uv run pytest tests/benchmarks/test_rerank_window.py -q`
+**Impl files:** `justfile, tests/conftest.py`
+**Test files:** `tests/benchmarks/test_rerank_window.py, tests/benchmarks/fixtures/rerank_window_queries.json, tests/unit/test_config.py`
+**Test command:** `uv run pytest tests/benchmarks/test_rerank_window.py tests/unit/test_config.py -q`
 **Validation cmd:** `just benchmark-rerank-window`
 **Goal:** The numbers that justify the change come from the real pipeline running the shipped function, and a regression fails the benchmark.
 
-- Add an opt-in benchmark, `PIPECAT_HUB_ENABLE_RERANK_WINDOW_BENCHMARK=1`, skipped otherwise, with a `just benchmark-rerank-window` recipe. Follow the conventions in `tests/benchmarks/test_retrieval_quality.py`.
-- Run every query through `HybridRetriever` twice, with `best_window` and with it patched to `content[:1000]`. Reuse scores for identical pairs within a query.
-- Query sets, 100 each with a fixed seed: source and code comments past the cut, source and code comments before it, and docs sentences past and before it. Add the 27 handwritten queries, with targets named by module, class and method because chunk ids change with each commit. Report any target that no longer resolves.
-- Report top 1, 5 and 10, gains and losses with a sign test, and the time spent in `best_window` per query (median and p95).
-- If an acceptance number is missed, stop and re-plan. Do not tune the window size against these same queries.
+- Add an opt-in benchmark, `PIPECAT_HUB_ENABLE_RERANK_WINDOW_BENCHMARK=1`, with an optional JSON report path in `PIPECAT_HUB_RERANK_WINDOW_OUTPUT`, and a `just benchmark-rerank-window` recipe. Register both variables in `tests/conftest.py` and the module in `_KNOWN_BENCHMARK_MODULES`; otherwise the variables are wiped and the run skips. The validation output must show a pass, not a skip.
+- Follow the setup of `tests/benchmarks/test_rerank_settings.py`: `open_index_for_export`, cached weights, and a `CrossEncoderReranker(enabled=True)` with the configured model and `top_n`. When opted in, a missing index or model is a failure.
+- "The cut" is character 1,000 of the chunk content. Run each query twice through `HybridRetriever`, with `best_window` and with it patched to `content[:1000]`. The second is the baseline for every criterion. Reuse scores for identical pairs within a query.
+- Prove that both arms ran: the reranker is enabled before and after, the baseline sent exactly `content[:1000]` for every candidate, and the arms sent different text on every past-the-cut set.
+- Sampled sets, 100 queries each with a fixed seed; fewer than 100 is a failure. Past and before the cut for each of: Python `source` comments, Python `code` comments, TypeScript/JavaScript `code` comments, and `doc` sentences. A query has at least 6 words and occurs once in one chunk of its content type. "Past" starts at or after character 1,000; "before" ends at or before it, in a chunk longer than 1,000 characters.
+- Handwritten set: the 27 queries, committed as a fixture with repo, path, module, class, method and evidence text. Fewer than 24 resolving is a failure; name those that do not.
+- No-answer set: at least 10 questions about unrelated subjects, in the same fixture.
+- Report per set: top 1, 5 and 10 for both arms, gains and losses with a sign test, and the share with `low_confidence`. Report how often the window moved, and how often only common words moved it. Print, and write to the JSON report, each gained and lost query with its target and both ranks, plus the indexed `pipecat` commit and the repository commit.
+- Time `best_window` per search (median and p95), for a five-concept query, and for 20 candidates at the largest indexed chunk size. Report model time and tokens per pair for both arms.
+- Assert every numeric acceptance criterion from named constants, with the set and figure in the message.
+- Run `just benchmark-rerank` and `just benchmark-http-load` with and without the change and record both.
+- If an acceptance number is missed, stop and re-plan. Do not tune the window against these same queries.
 
 ### Phase 3: Docs and smoke test
 
@@ -111,7 +127,9 @@ Share of queries with the target in the top 5 / top 10:
 
 - Describe the window choice and its limits in `docs/reranking.md`, and the new recipe in `docs/CONTRIBUTING.md` and `AGENTS.md`.
 - Add smoke item 67: a `search-api` query that today ranks its target outside the top 10 because the match is past character 1,000. Take it from the Phase 2 run and record both ranks.
+- Freeze the same failure as a unit test: the item 67 query and the real chunk text in `tests/unit/test_rerank_window.py`, asserting that the returned window holds the match.
 - Run the offline smoke tests and the live queries in `docs/smoke-test.md` that the pre-merge gate requires for retrieval changes.
+- After the review gates converge, run `just benchmark-rerank-window` again if `rerank_window.py` or `cross_encoder.py` changed since the Phase 2 run. Record the commit with the numbers in Final Results.
 
 ## Technical Specifications
 
@@ -119,18 +137,21 @@ Share of queries with the target in the top 5 / top 10:
 - `src/pipecat_context_hub/services/retrieval/cross_encoder.py` - `_score` is the only place that builds the model's text
 - `justfile` - benchmark recipe beside `benchmark-rerank`
 - `tests/unit/test_retrieval.py` - extend `TestCrossEncoderReranker`; no existing test asserts the text sent
+- `tests/conftest.py`, `tests/unit/test_config.py` - register the benchmark's variables and module
 - Docs listed in Phase 3
 
 ### New Files to Create
 - `src/pipecat_context_hub/services/retrieval/rerank_window.py` - window choice
 - `tests/unit/test_rerank_window.py` - its tests
 - `tests/benchmarks/test_rerank_window.py` - opt-in quality benchmark
+- `tests/benchmarks/fixtures/rerank_window_queries.json` - handwritten and no-answer queries
 
 ### Architecture Decisions
 - **Characters, not tokens.** This avoids tokenizing every candidate again. It also makes window 1 exactly today's text, so short chunks cannot regress.
 - **One window per candidate.** Scoring every window and keeping the best would multiply inference by the window count.
-- **A new helper for words.** `rerank.py:84` extracts only code-like symbols and `fts.py:634` only splits on spaces; neither counts distinct words.
-- **Applies to every tool.** `search_docs`, `search_api`, `search_examples` and `get_code_snippet` all reach the reranker through `HybridRetriever._rerank_raw`. For multi-concept queries each concept is reranked on its own, so each picks its own window.
+- **A new helper for words.** `rerank.py:81` extracts only code-like symbols and `fts.py:639` only splits on spaces; neither counts distinct words.
+- **Applies to every tool.** `search_docs`, `search_api`, `search_examples` and `get_code_snippet` all reach the reranker through `HybridRetriever._single_concept_search`. For multi-concept queries each concept is reranked on its own, so each picks its own window; when `limit` is below the number of concepts, the joined query picks one.
+- **Metadata, not parsed text, for the prefix.** Retrieval then does not depend on how the ingesters format a chunk's header.
 
 ### Dependencies
 - None.
@@ -140,8 +161,9 @@ Share of queries with the target in the top 5 / top 10:
 | Seam | Writer (task) | Caller (task) | Contract |
 |------|---------------|---------------|----------|
 | `best_window` | Phase 1 | `CrossEncoderReranker._score` | Pure, never raises on any content or metadata, returns at most 1,000 characters |
-| `best_window` patch point | Phase 1 | Phase 2 benchmark | `_score` looks the function up at call time, so the benchmark can swap it |
+| `best_window` patch point | Phase 1 | Phase 2 benchmark | `_score` looks the function up at call time, so patching `cross_encoder.best_window` swaps it |
 | Pairs per candidate | Phase 1 | `test_rerank_settings.py` `_PairRecorder` | Exactly one |
+| Rerank scores | Phase 1 `_score` | `evidence.py` `assemble_evidence` | Still a sigmoid in (0, 1); values can move across the confidence thresholds, and Phase 2 reports by how much |
 
 ### Out of Scope
 - **Hit previews.** `search_docs` (`[:300]`), `search_api` (`[:500]`) and example summaries (`[:200]`) still show the start of the chunk, so a hit can rank well while its preview does not show why. This changes tool output, so it gets its own plan.
@@ -157,13 +179,20 @@ Share of queries with the target in the top 5 / top 10:
 
 ## Acceptance Criteria
 
+All figures come from the Phase 2 run on the shipped code, against its own `content[:1000]` baseline.
+
 - The three invariants hold in unit tests, and the mutation check fails without the change.
-- Source and code comments past the cut: at least 80% in the top 5 (today 32% and 34%).
-- Every before-the-cut set, docs included: top 5 no more than 2 points below today, and no significant loss (p < 0.05).
-- Docs past the cut: no significant loss.
-- Handwritten set: no significant loss at top 10.
-- `best_window` adds at most 50 ms per query at p95, across all candidates.
+- Python `source`, Python `code` and TypeScript/JavaScript `code` comments past the cut: at least 80% in the top 5, each.
+- Docs past the cut: top 5 not below the baseline by more than 2 points.
+- Every before-the-cut set: at most 3 points lost at top 1 and at most 2 at top 5.
+- Handwritten set: a net loss of at most 2 queries at top 10.
+- No set, at top 1, 5 or 10 as limited above, has a significant loss (sign test, p < 0.05).
+- `best_window` adds at most 50 ms per search at p95 across all candidates, the five-concept query included, and at most 50 ms per concept for 20 candidates at the largest indexed chunk size.
+- `low_confidence` rates are reported for both arms, the no-answer set included; no limit is set before the first measurement.
+- The Phase 2 figures are from the final `rerank_window.py` and `cross_encoder.py`.
 - The full suite, `ruff` and `mypy` pass, and docs are updated.
+
+<!-- reviewed: 2026-12-28 @ cba5f0185accf4a3255154c24e19b6df146bd919 -->
 
 <!-- Everything below is the workspace: edits here do NOT invalidate the review marker. -->
 
