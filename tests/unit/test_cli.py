@@ -2148,6 +2148,9 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         data_dir.mkdir()
         sentinel_file = data_dir / "sentinel.db"
         sentinel_file.write_text("not empty")
+        # Belongs to an index in Postgres, which this reset does not rebuild.
+        postgres_map = data_dir / "deprecation_map_pg.json"
+        postgres_map.write_text('{"kept": true}')
 
         monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
         monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(data_dir))
@@ -2157,6 +2160,7 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         result = runner.invoke(main, ["refresh", "--reset-index"])
 
         assert result.exit_code == 0, result.output
+        assert postgres_map.read_text() == '{"kept": true}'
         # Config file survives and still loads without error afterward.
         assert config_file.exists()
         load_global_config()

@@ -31,7 +31,8 @@ Part of the [Pipecat Context Hub README](README.md).
   threshold in GB, and an unparsable, negative, or non-finite value, or one
   too large to convert to bytes (e.g. `1e300`), silently falls back to the
   5 GB default; with
-  `--reset-index` the check runs after the delete has freed the space.
+  `--reset-index` the check runs after the delete has freed the space, except with
+  Postgres storage, where no files are deleted and it runs first.
   `PIPECAT_HUB_MIN_FREE_GB` is invocation-scoped like `PIPECAT_HUB_PRUNE`: set
   it in the environment, not `config.toml`, which is why it is not in the
   Environment Variables table in `configuration.md`; below it, `refresh` exits **1**) and

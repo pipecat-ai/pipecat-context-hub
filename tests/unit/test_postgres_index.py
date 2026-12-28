@@ -30,10 +30,12 @@ from pipecat_context_hub import cli
 from pipecat_context_hub.services.index import reopening
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
+from pipecat_context_hub.shared.env_loading import load_env_layers
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.index_lock import RefreshInProgressError
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult
+from tests.unit.test_config import _REPO_ROOT, _import_script
 from tests.unit.test_index_store import _make_record, _random_embedding
 
 psycopg = pytest.importorskip("psycopg")
@@ -517,6 +519,34 @@ class TestAddress:
         with pytest.raises(IndexUnavailableError, match="PIPECAT_HUB_DATABASE_URL") as refused:
             reopening.open_serving_index(StorageConfig())
         assert _SECRET not in str(refused.value)
+
+    def test_reset_checks_the_free_disk(self, tmp_path: Path, monkeypatch: Any) -> None:
+        """`--reset-index` deletes no files here, so it frees nothing to check later."""
+        monkeypatch.setenv("PIPECAT_HUB_DATABASE_URL", "postgresql://127.0.0.1:1/x")
+        monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(tmp_path))
+        monkeypatch.setenv("PIPECAT_HUB_MIN_FREE_GB", str(10**9))
+        result = CliRunner().invoke(cli.main, ["refresh", "--reset-index"])
+        assert result.exit_code == 1 and "Refusing to refresh" in result.output
+
+    def test_smoke_script_leaves_the_database_alone(self, tmp_path: Path, monkeypatch: Any) -> None:
+        """Its refreshes taint and purge repos, which must never reach the operator's index."""
+        script = _import_script(_REPO_ROOT / "scripts" / "smoke_check_framework_version.py", "fw")
+        config_file = tmp_path / "config.toml"
+        config_file.write_text('PIPECAT_HUB_DATABASE_URL = "postgresql://db/from-config"\n')
+        config_file.chmod(0o600)
+        monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
+        monkeypatch.setenv("PIPECAT_HUB_DATABASE_URL", "postgresql://db/from-env")
+        env = script._scratch_env(tmp_path / "scratch", tainted_repos="a/b")
+        for key in [key for key in os.environ if key.startswith("PIPECAT_HUB_")]:
+            monkeypatch.delenv(key)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        (tmp_path / ".env").write_text("PIPECAT_HUB_DATABASE_URL=postgresql://db/from-dotenv\n")
+        monkeypatch.chdir(tmp_path)
+        load_env_layers()
+        storage = StorageConfig()
+        assert storage.database_url is None
+        assert storage.data_dir == tmp_path / "scratch"
 
     def test_missing_driver_says_what_to_install(self, tmp_path: Path, monkeypatch: Any) -> None:
         real = builtins.__import__

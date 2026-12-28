@@ -201,8 +201,14 @@ class StorageConfig(BaseModel):
         One for each kind of storage, since one data dir can serve both and
         their indexes can hold different Pipecat versions.
         """
-        name = "deprecation_map.json" if self.database_url is None else "deprecation_map_pg.json"
-        return self.data_dir / name
+        if self.database_url is not None:
+            return self.postgres_deprecation_map_path
+        return self.data_dir / "deprecation_map.json"
+
+    @property
+    def postgres_deprecation_map_path(self) -> Path:
+        """The deprecation map that belongs to an index in Postgres."""
+        return self.data_dir / "deprecation_map_pg.json"
 
     @property
     def index_artifact_paths(self) -> tuple[Path, ...]:

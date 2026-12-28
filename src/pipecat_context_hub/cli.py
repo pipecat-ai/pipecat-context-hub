@@ -1396,8 +1396,9 @@ def refresh(
 
     # `--reset-index` is the recovery path for a runaway index that has filled
     # the disk, so it must not be refused for lack of space the delete itself
-    # frees: its check runs after the delete, below.
-    if not reset_index:
+    # frees: its check runs after the delete, below. With Postgres storage it
+    # deletes nothing here, so nothing is freed and the check runs now.
+    if not reset_index or config.storage.database_url is not None:
         _require_free_disk(config.storage.data_dir)
     _acquire_refresh_lock_or_exit(
         config.storage.data_dir, logger, serve_pauses=config.storage.database_url is None
@@ -1469,7 +1470,14 @@ def refresh(
         index_store = _open_index_store_or_exit(config, logger, rebuild=True, reset=True)
     elif reset_index:
         logger.warning("Deleting local index storage before refresh")
+        # The data dir can also hold the deprecation map of an index in Postgres,
+        # which this reset does not rebuild.
+        postgres_map = config.storage.postgres_deprecation_map_path
+        kept_map = postgres_map.read_bytes() if postgres_map.is_file() else None
         _delete_local_index_storage(config.storage.data_dir)
+        if kept_map is not None:
+            postgres_map.parent.mkdir(parents=True, exist_ok=True)
+            postgres_map.write_bytes(kept_map)
         # The delete ignores errors; Windows refuses to delete a file another
         # process (a running `serve`) holds open. Never rebuild over the rest.
         # The deprecation map counts too: a stale one would be served beside

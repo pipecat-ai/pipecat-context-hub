@@ -154,15 +154,29 @@ def _pick_pin_tags() -> tuple[str, str]:
     return newest_name, older_name
 
 
+def _scratch_env(data_dir: Path, *, tainted_repos: str) -> dict[str, str]:
+    """The environment for a hub command that must use only the scratch *data_dir*.
+
+    ``PIPECAT_HUB_DATABASE_URL`` has to be off, or the command would rewrite the
+    operator's index in Postgres. A blank value keeps a cwd ``.env`` from setting it
+    but not ``config.toml``, so that file is switched off as well: ``_bootstrap()``
+    has already copied its other values into this process's environment.
+    """
+    env = dict(os.environ)
+    env["PIPECAT_HUB_DATA_DIR"] = str(data_dir)
+    env["PIPECAT_HUB_DATABASE_URL"] = ""
+    env["PIPECAT_HUB_CONFIG_FILE"] = ""
+    env["PIPECAT_HUB_TAINTED_REPOS"] = tainted_repos
+    env.pop("PIPECAT_HUB_FRAMEWORK_VERSION", None)
+    return env
+
+
 def _run_refresh(
     data_dir: Path, extra_args: list[str], *, tainted_repos: str
 ) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
-    env["PIPECAT_HUB_DATA_DIR"] = str(data_dir)
-    env["PIPECAT_HUB_TAINTED_REPOS"] = tainted_repos
+    env = _scratch_env(data_dir, tainted_repos=tainted_repos)
     env["PIPECAT_HUB_WARMUP"] = "0"
     env["PIPECAT_HUB_RERANKER_ENABLED"] = "0"
-    env.pop("PIPECAT_HUB_FRAMEWORK_VERSION", None)
     return subprocess.run(  # nosec B603 B607 — hardcoded args, no shell, no user input
         ["uv", "run", "pipecat-context-hub", "refresh", *extra_args],
         capture_output=True,
@@ -175,10 +189,7 @@ def _run_refresh(
 def _check_deprecation_at_version(
     data_dir: Path, symbol: str, at_version: str, *, tainted_repos: str
 ) -> dict[str, object]:
-    env = dict(os.environ)
-    env["PIPECAT_HUB_DATA_DIR"] = str(data_dir)
-    env["PIPECAT_HUB_TAINTED_REPOS"] = tainted_repos
-    env.pop("PIPECAT_HUB_FRAMEWORK_VERSION", None)
+    env = _scratch_env(data_dir, tainted_repos=tainted_repos)
     result = subprocess.run(  # nosec B603 B607 — hardcoded args, symbol is our own constant
         [
             "uv",
@@ -211,7 +222,7 @@ def _read_metadata(config: HubConfig, data_dir: Path) -> dict[str, str]:
     than constructing a second bare ``StorageConfig()`` — same one-bootstrap
     discipline ``_bootstrap()`` documents.
     """
-    storage = config.storage.model_copy(update={"data_dir": data_dir})
+    storage = config.storage.model_copy(update={"data_dir": data_dir, "database_url": None})
     try:
         # The shared reader open: it never creates the index and turns every
         # open failure (missing, empty, incompatible, corrupt) into
