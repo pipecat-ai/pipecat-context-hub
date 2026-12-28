@@ -27,6 +27,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -51,6 +52,7 @@ _SMALLER_SETS = {"code ts/js, past": 40}
 _LIMIT = 10
 _TOPS = (1, 5, 10)
 _LARGEST_CANDIDATES = 20
+_LARGEST_QUERY_WORDS = 60
 _COST_QUERIES_PER_SET = 5
 
 # Acceptance limits from docs/dev_plans/20261227-feature-rerank-best-window.md.
@@ -373,7 +375,8 @@ def _check_set(name: str, rows: list[_Row]) -> list[str]:
         allowed = {top: share * len(rows) for top, share in _MAX_BEFORE_LOSS.items()}
     elif _share(rows, "window", 5) < _MIN_PAST_TOP5:
         missed.append(f"{name}: top 5 is {_share(rows, 'window', 5):.0%}, not {_MIN_PAST_TOP5:.0%}")
-    for top in _TOPS:
+    # The sign test covers the ranks that the plan limits for this set.
+    for top in allowed or (5,):
         gains, losses = _changes(rows, top)
         if top in allowed and losses - gains > allowed[top] + 1e-9:
             missed.append(f"{name}: top {top} lost {losses - gains} of {len(rows)} queries")
@@ -417,11 +420,17 @@ def _model_cost(model: Any, sent: list[dict[str, _Pairs]]) -> dict[str, dict[str
     }
 
 
-def _largest_chunk_ms(chunks: dict[str, list[ChunkedRecord]], query: str) -> float:
-    """``best_window`` over a full candidate list of the largest indexed chunk."""
+def _largest_chunk_ms(chunks: dict[str, list[ChunkedRecord]]) -> float:
+    """``best_window`` over a full candidate list of the largest indexed chunk.
+
+    The query is that chunk's most common words, because the time grows with the
+    number of matches.
+    """
     best_window = _shipped_window()
     largest = max((c for group in chunks.values() for c in group), key=lambda c: len(c.content))
     print(f"largest chunk: {len(largest.content)} characters")
+    counts = Counter(re.findall(r"[a-z0-9]{3,}", largest.content.lower()))
+    query = " ".join(word for word, _ in counts.most_common(_LARGEST_QUERY_WORDS))
     runs: list[float] = []
     for _ in range(20):
         started = time.perf_counter()
@@ -516,7 +525,7 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
         assert reranker.enabled, "the reranker switched itself off during the run"
 
         cost = _model_cost(model, sent)
-        largest_ms = _largest_chunk_ms(chunks, handwritten[0].query)
+        largest_ms = _largest_chunk_ms(chunks)
         index_commit = store.get_metadata("repo:pipecat-ai/pipecat:commit_sha")
         if refresh_generation(config.storage.data_dir) != generation:
             pytest.fail("a refresh changed the index during the run; run the benchmark again")
