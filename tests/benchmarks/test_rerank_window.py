@@ -325,16 +325,20 @@ class _Arms:
 
         self._memo.clear()
         sent: dict[str, _Pairs] = {}
+        candidates: list[list[str]] = []
         for arm in ("head", "window"):  # the shipped arm is last: ``row`` keeps its figures
             results = self.search(row.query, content_type, arm)
             sent[arm] = self.pairs
             assert self.pairs == [(text, chosen) for _, text, chosen in self.chosen]
+            candidates.append([chunk.chunk_id for chunk, _, _ in self.chosen])
             if arm == "head":
                 assert all(chosen == chunk.content[:_CUT] for chunk, _, chosen in self.chosen)
             ids = [result.chunk.chunk_id for result in results]
             row.ranks[arm] = ids.index(row.target) + 1 if row.target in ids else None
             report = assemble_evidence(row.query, results, {"content_type": content_type})
             row.low_confidence[arm] = report.low_confidence
+        # Tied scores keep the order of the candidates, so that must match too.
+        assert candidates[0] == candidates[1], f"the arms got different candidates: {row.query!r}"
         row.window_ms = self.ms
         row.candidates = len(self.chosen)
         words = re.findall(r"[A-Za-z0-9]+", row.query)
@@ -550,7 +554,7 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
                 verb = "lost" if _within(row, "head", changed[0]) else "gained"
                 print(
                     f"{verb} at top {changed} [{name}] {row.ranks['head']} -> "
-                    f"{row.ranks['window']}: {row.query!r} in {row.target_name}"
+                    f"{row.ranks['window']}: {row.query!r} in {row.target_name!r}"
                 )
 
     single = [row.window_ms for _, rows in sets.values() for row in rows]
