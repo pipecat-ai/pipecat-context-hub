@@ -1,6 +1,6 @@
 # Task: Versioned builds and release rollover
 
-**Status**: Planned (in review; nothing is built)
+**Status**: Planned (in review; storage design pending; nothing is built)
 **Component**: ingest, index, new `builds` package
 **Plan format**: 2
 **Assigned to**: vr000m
@@ -354,11 +354,15 @@ graph TD
 - `serve` opens a build directory unchanged, and all existing `refresh` tests pass unmodified.
 - `ruff`, `mypy` and the full test suite pass, and the live smoke checks have been run.
 
-## Questions for review
+## Review decisions
 
-1. Should `/head` use the docs from `next/pipecat`? This plan says yes, so that docs match unreleased code. The alternative is the published docs, which describe the last release.
-2. Is it right that a frozen version never gets docs fixes, even corrections to its own pages? This plan says yes; an operator can still rebuild it from an edited lock.
-3. Should 1.18 be published at launch, given that the replay produces it anyway? This plan leaves it out until someone asks.
+From Dr Varun, 2026-12-28:
+
+1. `/head` uses the docs written for unreleased code, and every other repo at its newest commit.
+2. A release freezes everything in the older version together: Pipecat, the docs and all the other repos, as they were at that time. Docs corrections don't thaw it.
+3. The hubs will share one external database instead of each holding files. The design is being worked out separately. Until it is settled, "Store layout", the publish and cleanup steps, and Phase 1's writers are provisional. The lock, the freeze rules and the rollover scenarios stay.
+
+Still open: whether to publish 1.18 at launch, given that the replay produces it anyway. This plan leaves it out until someone asks.
 
 ## Progress
 
