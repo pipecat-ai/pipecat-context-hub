@@ -13,6 +13,10 @@ Every query has one known target chunk and runs twice through
 the first 1,000 characters of the chunk. Sampled queries are comments or
 sentences copied from the index, so they favour keyword search; the handwritten
 ones paraphrase behaviour that appears past character 1,000 of the target.
+
+It always measures the default models on the default index: ``tests/conftest.py``
+removes the other ``PIPECAT_HUB_*`` settings, and the acceptance limits were set
+for the default reranker.
 """
 
 from __future__ import annotations
@@ -209,7 +213,9 @@ def _sample(
         for text in texts:
             if decompose_query(text) is not None:
                 continue  # it would run as several searches, not as this text
-            if len(text.split()) >= _MIN_WORDS and everything.count(text) == 1:
+            # A dash or an arrow on its own is not a word.
+            words = sum(any(char.isalnum() for char in part) for part in text.split())
+            if words >= _MIN_WORDS and everything.count(text) == 1:
                 rows.append(_Row(text, chunk.chunk_id, _name(chunk)))
                 break
         if len(rows) == _SAMPLE:
@@ -533,7 +539,10 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         store.close()
 
-    print(f"\ncommit {commit}; indexed pipecat {index_commit}; first 1,000 characters -> window\n")
+    print(
+        f"\ncommit {commit}; indexed pipecat {index_commit}; "
+        f"reranker {config.reranker.cross_encoder_model}; first 1,000 characters -> window\n"
+    )
     print("| Set | n | Top 1 | Top 5 | Top 10 | Low confidence | Windows moved | By common words |")
     print("|---|---|---|---|---|---|---|---|")
     missed: list[str] = []
@@ -578,6 +587,7 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
             "generated_at": datetime.now(UTC).isoformat(),
             "commit": commit,
             "indexed_pipecat_commit": index_commit,
+            "reranker_model": config.reranker.cross_encoder_model,
             "timings": timings,
             "model": cost,
             "missed": missed,
