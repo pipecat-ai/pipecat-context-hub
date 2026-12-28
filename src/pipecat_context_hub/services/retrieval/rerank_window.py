@@ -9,6 +9,7 @@ most words with the query.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left, bisect_right
 
 from pipecat_context_hub.shared.types import ChunkedRecord
 
@@ -19,11 +20,9 @@ _STEP_CHARS = 800
 # least _STEP_CHARS, or text between two windows would never be scored.
 _MAX_PREFIX_CHARS = 160
 
-_WORD_RE = re.compile(r"[a-z0-9]{3,}")
-
-
-def _words(text: str) -> set[str]:
-    return set(_WORD_RE.findall(text.lower()))
+# Matched before lowercasing: ``lower()`` turns some other letters, such as the
+# Kelvin sign, into ASCII ones, and can change the length of the text.
+_WORD_RE = re.compile(r"[A-Za-z0-9]{3,}")
 
 
 def _prefix(chunk: ChunkedRecord) -> str:
@@ -32,12 +31,11 @@ def _prefix(chunk: ChunkedRecord) -> str:
     if chunk.content_type == "source":
         parts = [meta.get("module_path"), meta.get("class_name"), meta.get("method_name")]
         separator = "."
-    elif chunk.content_type == "code":
+    elif chunk.content_type in ("code", "doc"):
+        # Not a page's title: only the keyword index returns it, so the text
+        # would depend on which index found the chunk.
         parts = [chunk.path]
         separator = ""
-    elif chunk.content_type == "doc":
-        parts = [meta.get("title"), meta.get("section")]
-        separator = " - "
     else:
         return ""
     label = separator.join(part for part in parts if isinstance(part, str) and part)
@@ -48,26 +46,45 @@ def best_window(chunk: ChunkedRecord, query: str) -> str:
     """Return at most ``WINDOW_CHARS`` characters of ``chunk`` to score for ``query``.
 
     The result is the start of the content unless a later window contains more
-    distinct query words. The earliest window wins a tie.
+    distinct query words. The earliest window wins a tie. Only whole words
+    count, and every query word of up to ``_STEP_CHARS`` characters is whole in
+    at least one window.
     """
     content = chunk.content
     first = content[:WINDOW_CHARS]
     if len(content) <= WINDOW_CHARS:
         return first
-    wanted = _words(query)
+    wanted = {word.lower() for word in _WORD_RE.findall(query)}
     if not wanted:
         return first
 
+    words: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    for match in _WORD_RE.finditer(content):
+        word = match.group().lower()
+        if word in wanted:
+            words.append(word)
+            starts.append(match.start())
+            ends.append(match.end())
+
+    def score(start: int, end: int) -> int:
+        return len(set(words[bisect_left(starts, start) : bisect_right(ends, end)]))
+
+    # The prefix is not counted: it is the same in every later window.
     prefix = _prefix(chunk)
     size = WINDOW_CHARS - len(prefix)
-    best, best_score = first, len(wanted & _words(first))
+    best, best_score = first, score(0, WINDOW_CHARS)
+    reachable = len(set(words))
     start = _STEP_CHARS
-    while best_score < len(wanted):
-        window = content[start : start + size]
-        # The prefix is not counted: it is the same in every later window.
-        score = len(wanted & _words(window))
-        if score > best_score:
-            best, best_score = prefix + window, score
+    while best_score < reachable:
+        # Do not start inside a query word: the window before may have cut its end.
+        cut = bisect_right(ends, start)
+        if cut < len(starts) and starts[cut] < start and ends[cut] - starts[cut] <= _STEP_CHARS:
+            start = starts[cut]
+        found = score(start, start + size)
+        if found > best_score:
+            best, best_score = prefix + content[start : start + size], found
         if start + size >= len(content):
             break
         start += _STEP_CHARS

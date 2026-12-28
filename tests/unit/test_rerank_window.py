@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 import pytest
 
+from pipecat_context_hub.services.index.fts import FTSIndex
+from pipecat_context_hub.services.index.vector import (
+    _metadata_to_record_fields,
+    _record_to_metadata,
+)
 from pipecat_context_hub.services.retrieval.rerank_window import best_window
-from pipecat_context_hub.shared.types import ChunkedRecord
+from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery
 
 _LONG_NAME = "x" * 400
 
@@ -105,9 +112,9 @@ def test_short_chunk_is_sent_unchanged(length: int) -> None:
     assert best_window(_chunk(content, "code"), "zebra dash") == content
 
 
-@pytest.mark.parametrize("query", ["zebra", "", "a b", "音声の遅延", "!?"])
+@pytest.mark.parametrize("query", ["zebra", "", "a b", "音声の遅延", "!?", "\u212a\u212a\u212a"])
 def test_no_better_window_sends_the_start(query: str) -> None:
-    content = _filler(5000)
+    content = _with_word(5000, 3000, "kkk")
     assert best_window(_chunk(content, "code"), query) == content[:1000]
 
 
@@ -120,6 +127,14 @@ def test_tie_between_later_windows_goes_to_the_earlier() -> None:
     content = _filler(2000) + "zebra ONE" + _filler(2000) + "zebra TWO" + _filler(500)
     text = best_window(_chunk(content), "zebra")
     assert "ONE" in text and "TWO" not in text
+
+
+def test_tie_on_different_words_goes_to_the_earliest() -> None:
+    """No window has both words, so every window is compared."""
+    start = "zebra" + _filler(3000) + "giraffe" + _filler(500)
+    assert best_window(_chunk(start), "zebra giraffe") == start[:1000]
+    later = _filler(1500) + "zebra" + _filler(3000) + "giraffe" + _filler(500)
+    assert "zebra" in best_window(_chunk(later), "zebra giraffe")
 
 
 def test_distinct_words_beat_repeats() -> None:
@@ -157,9 +172,8 @@ def test_every_offset_is_reachable(length: int, prefix_path: str | None) -> None
         ),
         ("source", {"module_path": None, "class_name": 3}, ""),
         ("code", {}, "# src/bot.py\n"),
-        ("doc", {"title": "Turns", "section": "Usage"}, "# Turns - Usage\n"),
-        ("doc", {"title": None, "section": "Usage"}, "# Usage\n"),
-        ("doc", {}, ""),
+        ("doc", {"title": "Turns", "section": "Usage"}, "# src/bot.py\n"),
+        ("doc", {}, "# src/bot.py\n"),
         ("readme", {"title": "Turns"}, ""),
     ],
 )
@@ -173,6 +187,30 @@ def test_prefix_names_the_chunk(
     assert text == expected + content[1600 : 1600 + 1000 - len(expected)]
 
 
+@pytest.mark.parametrize("content_type", ["doc", "code", "source"])
+def test_window_is_the_same_from_either_index(
+    content_type: Literal["doc", "code", "source"], tmp_path: Path
+) -> None:
+    """The two indexes return different metadata for the same chunk."""
+    metadata = {
+        "title": "Turns",
+        "section": "Usage",
+        "module_path": "pipecat.a",
+        "class_name": "B",
+        "method_name": "run",
+    }
+    chunk = _chunk(_with_word(3000, 1900), content_type, metadata=metadata)
+    vector = _metadata_to_record_fields("c", chunk.content, _record_to_metadata(chunk))
+    fts = FTSIndex(tmp_path / "metadata.db", create=True)
+    try:
+        fts.upsert([chunk])
+        [hit] = fts.search(IndexQuery(query_text="zebra"))
+    finally:
+        fts.close()
+    assert best_window(vector, "zebra") == best_window(hit.chunk, "zebra")
+    assert "zebra" in best_window(vector, "zebra")
+
+
 def test_prefix_is_capped() -> None:
     text = best_window(_chunk(_with_word(3000, 1900), "code", path=_LONG_NAME), "zebra")
     assert text.index("\n") + 1 == 160
@@ -183,6 +221,40 @@ def test_prefix_words_do_not_win_a_window() -> None:
     content = _filler(3000)
     chunk = _chunk(content, "code", path="src/zebra.py")
     assert best_window(chunk, "zebra") == content[:1000]
+
+
+def _whole_words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{3,}", text.lower()))
+
+
+@pytest.mark.parametrize(("part", "word"), [("zebra", "zebras"), ("zebra", "azebra")])
+def test_part_of_a_word_never_counts(part: str, word: str) -> None:
+    """A word that a window edge cuts must not look like a shorter word."""
+    for offset in range(3000 - len(word)):
+        content = _with_word(3000, offset, word)
+        assert best_window(_chunk(content), part) == content[:1000], offset
+
+
+def test_part_of_a_word_does_not_hide_the_word() -> None:
+    content = _with_word(3000, 995, "zebras")
+    content = content[:1901] + "zebra" + content[1906:]
+    assert "zebra" in _whole_words(best_window(_chunk(content), "zebra"))
+
+
+@pytest.mark.parametrize("path", ["", _LONG_NAME])
+@pytest.mark.parametrize("length", [3, 41, 54, 300, 799, 800])
+def test_every_word_is_whole_in_some_window(length: int, path: str) -> None:
+    word = "z" * length
+    for offset in range(0, 3400 - length, 1 if length < 60 else 7):
+        text = best_window(_chunk(_with_word(3400, offset, word), "code", path=path), word)
+        assert word in _whole_words(text), offset
+        assert len(text) <= 1000, offset
+
+
+@pytest.mark.parametrize("length", [801, 1000, 5000])
+def test_word_too_long_for_the_guarantee_still_ends(length: int) -> None:
+    word = "z" * length
+    assert len(best_window(_chunk(_with_word(9000, 1500, word), "code"), word)) <= 1000
 
 
 def test_very_long_line() -> None:

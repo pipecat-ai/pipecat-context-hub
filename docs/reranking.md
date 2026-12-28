@@ -7,8 +7,10 @@ for semantic relevance after RRF merge, significantly improving result quality
 (especially for `search_examples` and multi-concept queries).
 
 - **What it reads:** at most 1,000 characters per candidate. For a longer chunk,
-  such as a whole function, that is the 1,000-character part with the most
-  distinct query words, or the start of the chunk when no later part has more.
+  such as a whole function, it compares the start with later parts taken every
+  800 characters or so, and reads the one with the most distinct query words
+  (the start on a tie). A later part begins with a one-line label, such as the
+  function name or file path, within the same 1,000 characters.
   The choice goes by exact words, so a paraphrase that shares no words with the
   code still scores the start. Previews in tool results always show the start of
   the chunk.
