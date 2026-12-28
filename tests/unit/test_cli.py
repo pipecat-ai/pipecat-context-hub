@@ -7280,7 +7280,7 @@ class TestEnvProvenanceCarrier:
             calls.append("cwd")
             return {}
 
-        def _global() -> dict[str, str]:
+        def _global(**_: object) -> dict[str, str]:
             calls.append("global")
             return {}
 

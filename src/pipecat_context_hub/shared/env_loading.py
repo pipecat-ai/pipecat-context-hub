@@ -4,7 +4,9 @@ Precedence (highest to lowest): real environment variables > cwd ``.env`` >
 ``~/.config/pipecat-context-hub/config.toml`` > :class:`HubConfig` field
 defaults. Both loaders in this module follow the same first-writer-wins
 pattern: a key already present in ``os.environ`` (from a real env var, or
-from an earlier loader call) is never overwritten.
+from an earlier loader call) is never overwritten. One key is the exception:
+``PIPECAT_HUB_DATABASE_URL`` is never taken from a project (see
+:func:`_warn_project_database_url`).
 
 Every entry point that constructs ``StorageConfig``/``HubConfig`` — the CLI
 group callback, the dashboard scripts, and ``scripts/smoke_check_removals.py``
@@ -164,6 +166,21 @@ _EXCLUSION_KEYS = frozenset(EXCLUSION_FOLDS)
 _SCALAR_TYPES = (str, int, float, bool)
 
 
+def _warn_project_database_url(source: str) -> None:
+    """Say that the database address in *source* is not used. Never shows the address.
+
+    A project's files can come from anyone, and the address decides where the Postgres
+    driver connects. It can name a server and leave the password out, and the driver
+    then sends that server the user's own, from ``~/.pgpass`` or ``PGPASSWORD``.
+    """
+    _module_logger.warning(
+        "Ignoring %s from %s: a project cannot choose the index database. "
+        "Set it as an environment variable or in your own config.toml",
+        DATABASE_URL_ENV,
+        source,
+    )
+
+
 def load_cwd_dotenv() -> dict[str, str]:
     """Load ``.env`` file from the current directory if it exists.
 
@@ -193,7 +210,8 @@ def load_cwd_dotenv() -> dict[str, str]:
     applied at the file level rather than the per-key level — no warning is
     emitted for a skipped non-prefixed key, since the overwhelming majority of
     keys in a real-world ``.env`` are for other tools, and warning on every one
-    would be noise on the common case.
+    would be noise on the common case. ``PIPECAT_HUB_DATABASE_URL`` is skipped
+    too, with a warning.
 
     Never raises — neither the cwd lookup nor the file read. ``Path.cwd()`` is
     not infallible — it raises
@@ -258,6 +276,10 @@ def load_cwd_dotenv() -> dict[str, str]:
             idx = value.find(" #")
             if idx != -1:
                 value = value[:idx].rstrip()
+        if key == DATABASE_URL_ENV:
+            if value.strip() and key not in os.environ:
+                _warn_project_database_url(".env")
+            continue
         if key not in os.environ:
             try:
                 os.environ[key] = value
@@ -275,6 +297,23 @@ def load_cwd_dotenv() -> dict[str, str]:
             else:
                 applied[key] = value
     return applied
+
+
+def scratch_env(data_dir: Path) -> dict[str, str]:
+    """This process's environment, for a hub command that must use only *data_dir*.
+
+    For scripts and benchmarks that run ``refresh`` on a throwaway directory. The
+    directory alone does not isolate them: a database address, from the environment or
+    from ``config.toml``, would send the ``refresh`` to the operator's index in Postgres.
+    ``config.toml`` has to be switched off for that, because a blank value does not
+    outrank it.
+    """
+    return {
+        **os.environ,
+        _DATA_DIR_ENV_VAR: str(data_dir),
+        DATABASE_URL_ENV: "",
+        _CONFIG_FILE_ENV_VAR: "",
+    }
 
 
 def resolve_global_config_path() -> Path | None:
@@ -522,7 +561,7 @@ def load_env_layers() -> dict[str, ProvenanceLayer]:
     install_output_escaping()
     env_layer = {k: v for k, v in os.environ.items() if k.startswith(_ENV_PREFIX) and v.strip()}
     dotenv_layer = load_cwd_dotenv()
-    global_layer = load_global_config()
+    global_layer = load_global_config(chosen_by_project=_CONFIG_FILE_ENV_VAR in dotenv_layer)
     merged: dict[str, str] = {}
     provenance: dict[str, ProvenanceLayer] = {}
     layers: tuple[tuple[ProvenanceLayer, dict[str, str]], ...] = (
@@ -1070,13 +1109,16 @@ def parse_global_config(path: Path) -> dict[str, object]:
     return tomllib.loads(text)
 
 
-def load_global_config() -> dict[str, str]:
+def load_global_config(*, chosen_by_project: bool = False) -> dict[str, str]:
     """Load ``PIPECAT_HUB_*`` keys from the machine-global ``config.toml``.
 
     Only sets variables not already in ``os.environ`` (first-writer-wins,
     same as `load_cwd_dotenv`). A missing file returns silently. Malformed or
     unreadable files log a warning and never raise. Returns the keys actually
     set, mapped to the value set.
+
+    *chosen_by_project*: a cwd ``.env`` named the file, so it is no more trusted
+    than that ``.env`` and cannot set the database address either.
     """
     applied: dict[str, str] = {}
     config_path = resolve_global_config_path()
@@ -1220,6 +1262,10 @@ def load_global_config() -> dict[str, str]:
                         "will not apply this run",
                         key,
                     )
+            continue
+
+        if chosen_by_project and key == DATABASE_URL_ENV:
+            _warn_project_database_url("the config file that .env names")
             continue
 
         coerced = _coerce_config_value(key, value, warn=True)

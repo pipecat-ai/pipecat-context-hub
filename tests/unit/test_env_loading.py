@@ -48,6 +48,79 @@ def _toml_str(value: object) -> str:
     return str(value).replace("\\", "\\\\").replace('"', '\\"')
 
 
+class TestDatabaseAddressSources:
+    """``PIPECAT_HUB_DATABASE_URL`` comes from the user, never from a project.
+
+    The address in a cloned project's ``.env`` can name any server and leave the
+    password out; libpq then offers that server the user's stored one.
+    """
+
+    _KEY = env_keys.DATABASE_URL_ENV
+
+    @pytest.mark.parametrize("dotenv", ["absent", "address", "blank", "config file"])
+    @pytest.mark.parametrize("real_env", [None, "", "postgresql://real-env/db"])
+    @pytest.mark.parametrize("own_config", [None, "postgresql://own-config/db"])
+    def test_every_combination(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        dotenv: str,
+        real_env: str | None,
+        own_config: str | None,
+    ) -> None:
+        project, home = tmp_path / "project", tmp_path / "home"
+        project.mkdir()
+        home.mkdir()
+        theirs = project / "theirs.toml"
+        theirs.write_text(
+            f'{self._KEY} = "postgresql://their-config/db"\nPIPECAT_HUB_STALE_AFTER_DAYS = 9\n'
+        )
+        theirs.chmod(0o600)
+        lines = {
+            "address": f"{self._KEY}=postgresql://their-dotenv/db",
+            "blank": f"{self._KEY}=",
+            "config file": f"PIPECAT_HUB_CONFIG_FILE={theirs}",
+        }
+        if dotenv in lines:
+            (project / ".env").write_text(lines[dotenv] + "\nPIPECAT_HUB_WARMUP=0\n")
+        monkeypatch.delenv("PIPECAT_HUB_CONFIG_FILE", raising=False)
+        monkeypatch.setattr(env_loading, "DEFAULT_CONFIG_PATH", home / "config.toml")
+        if own_config is not None:
+            (home / "config.toml").write_text(f'{self._KEY} = "{own_config}"\n')
+            (home / "config.toml").chmod(0o600)
+        if real_env is not None:
+            monkeypatch.setenv(self._KEY, real_env)
+        monkeypatch.chdir(project)
+
+        env_loading.load_env_layers()
+
+        # A .env that names a config file replaces the user's own one, as for every key.
+        config = None if dotenv == "config file" else own_config
+        expected = (real_env or config) or None
+        url = StorageConfig().database_url
+        assert (url and url.get_secret_value()) == expected
+        # The rest of the project's settings still count.
+        assert os.environ.get("PIPECAT_HUB_WARMUP") == (None if dotenv == "absent" else "0")
+        if dotenv == "config file":
+            assert os.environ["PIPECAT_HUB_STALE_AFTER_DAYS"] == "9"
+        assert "their-" not in caplog.text
+        ignored = "a project cannot choose the index database" in caplog.text
+        if real_env != "":
+            assert ignored is (dotenv in ("address", "config file") and not real_env)
+
+    def test_own_config_file_named_in_the_real_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = tmp_path / "mine.toml"
+        config.write_text(f'{self._KEY} = "postgresql://mine/db"\n')
+        config.chmod(0o600)
+        _use_config_file(monkeypatch, config)
+        (tmp_path / ".env").write_text(f"PIPECAT_HUB_CONFIG_FILE={tmp_path / 'other.toml'}\n")
+        monkeypatch.chdir(tmp_path)
+        assert env_loading.load_env_layers()[self._KEY] == "config.toml"
+
+
 class TestLoadCwdDotenv:
     """Tests for the cwd .env parser — moved verbatim from test_cli.py's
     TestLoadDotenv (module move, dev plan Phase 1). This module is the only

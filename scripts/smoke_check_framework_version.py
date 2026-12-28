@@ -58,7 +58,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import subprocess  # nosec B404 — hardcoded CLI args, no shell, no user input
 import sys
@@ -69,7 +68,7 @@ from packaging.version import InvalidVersion, Version
 
 from pipecat_context_hub.services.index.reopening import open_index_for_reading
 from pipecat_context_hub.shared.config import HubConfig
-from pipecat_context_hub.shared.env_loading import load_env_layers
+from pipecat_context_hub.shared.env_loading import load_env_layers, scratch_env
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 
 _FRAMEWORK_REPO = "pipecat-ai/pipecat"
@@ -157,15 +156,10 @@ def _pick_pin_tags() -> tuple[str, str]:
 def _scratch_env(data_dir: Path, *, tainted_repos: str) -> dict[str, str]:
     """The environment for a hub command that must use only the scratch *data_dir*.
 
-    ``PIPECAT_HUB_DATABASE_URL`` has to be off, or the command would rewrite the
-    operator's index in Postgres. A blank value keeps a cwd ``.env`` from setting it
-    but not ``config.toml``, so that file is switched off as well: ``_bootstrap()``
-    has already copied its other values into this process's environment.
+    ``config.toml`` is off in it: ``_bootstrap()`` has already copied its other values
+    into this process's environment.
     """
-    env = dict(os.environ)
-    env["PIPECAT_HUB_DATA_DIR"] = str(data_dir)
-    env["PIPECAT_HUB_DATABASE_URL"] = ""
-    env["PIPECAT_HUB_CONFIG_FILE"] = ""
+    env = scratch_env(data_dir)
     env["PIPECAT_HUB_TAINTED_REPOS"] = tainted_repos
     env.pop("PIPECAT_HUB_FRAMEWORK_VERSION", None)
     return env
