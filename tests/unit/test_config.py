@@ -895,6 +895,7 @@ class TestBenchmarkEnvPassthroughParity:
             "tests/benchmarks/test_retrieval_quality.py",
             "tests/benchmarks/test_chromadb_parity.py",
             "tests/benchmarks/test_rerank_settings.py",
+            "tests/benchmarks/test_rerank_window.py",
             "tests/benchmarks/test_http_load.py",
         }
     )
