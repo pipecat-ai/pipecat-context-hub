@@ -11,9 +11,10 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, computed_field, model_validator
+from pydantic import BaseModel, Field, SecretStr, computed_field, model_validator
 
 from pipecat_context_hub.shared.env_keys import (
+    DATABASE_URL_ENV,
     EXTRA_REPOS_ENV,
     TAINTED_REFS_ENV,
     TAINTED_REPOS_ENV,
@@ -53,6 +54,12 @@ _FRAMEWORK_VERSION_ENV = "PIPECAT_HUB_FRAMEWORK_VERSION"
 # (e.g. migration tests, perf baselines, throwaway corpora). An explicit
 # StorageConfig(data_dir=...) still wins — the env var only sets the default.
 _DATA_DIR_ENV = "PIPECAT_HUB_DATA_DIR"
+
+
+def _default_database_url() -> SecretStr | None:
+    """``PIPECAT_HUB_DATABASE_URL``, or None when it is unset or blank."""
+    url = os.environ.get(DATABASE_URL_ENV, "").strip()
+    return SecretStr(url) if url else None
 
 
 def _default_data_dir() -> Path:
@@ -166,6 +173,14 @@ class StorageConfig(BaseModel):
     )
     sqlite_filename: str = Field(default="metadata.db", description="SQLite database filename.")
     chroma_dirname: str = Field(default="chroma", description="ChromaDB persistence directory.")
+    database_url: SecretStr | None = Field(
+        default_factory=_default_database_url,
+        description=(
+            "Postgres address (PIPECAT_HUB_DATABASE_URL). When set, the index lives there "
+            "instead of in ChromaDB and SQLite; data_dir still holds the repo clones. "
+            "Secret, because it can contain a password."
+        ),
+    )
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -181,8 +196,13 @@ class StorageConfig(BaseModel):
 
     @property
     def deprecation_map_path(self) -> Path:
-        """The deprecation map ``refresh`` publishes and ``serve`` loads."""
-        return self.data_dir / "deprecation_map.json"
+        """The deprecation map ``refresh`` publishes and ``serve`` loads.
+
+        One for each kind of storage, since one data dir can serve both and
+        their indexes can hold different Pipecat versions.
+        """
+        name = "deprecation_map.json" if self.database_url is None else "deprecation_map_pg.json"
+        return self.data_dir / name
 
     @property
     def index_artifact_paths(self) -> tuple[Path, ...]:

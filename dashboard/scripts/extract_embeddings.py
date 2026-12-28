@@ -8,7 +8,7 @@ import time
 import numpy as np
 import umap
 
-from pipecat_context_hub.services.index.reopening import open_index_for_export
+from pipecat_context_hub.services.index.reopening import open_index_for_reading
 from pipecat_context_hub.shared.config import StorageConfig
 from pipecat_context_hub.shared.env_loading import load_env_layers
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
@@ -36,7 +36,7 @@ def main() -> None:
     # The shared reader open: refresh exclusion, the open-time checks, never
     # creating a missing index, and refusing an empty one.
     try:
-        index = open_index_for_export(storage)
+        index = open_index_for_reading(storage)
     except IndexUnavailableError as exc:
         sys.exit(f"Error: {exc}")
     total = index.vector_count()

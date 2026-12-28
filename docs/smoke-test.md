@@ -688,6 +688,13 @@ the indexed pipecat version; re-verify against the current registry if they drif
     the start lacks was enough to score an unrelated part. The ranks are for
     pipecat at 8ffe5512. Unit counterpart:
     `test_frozen_live_queries_smoke_item_69`, with the text of both chunks.
+70. **Index in Postgres.** Against a scratch database with pgvector (setup in
+    [configuration.md](configuration.md#keeping-the-index-in-postgres)), set
+    `PIPECAT_HUB_DATABASE_URL` and run `refresh`, then `status` (non-zero counts, no
+    password in the output) and `search-api "push_frame"`. Unset the variable and run
+    the same search: with both indexes from the same commits, the top hits agree. Then, with
+    the variable set again, start `serve --transport http --port 8011`, run `refresh --force`
+    and keep calling `search_api`: no call fails or asks for a retry.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.

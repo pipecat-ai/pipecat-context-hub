@@ -6,6 +6,7 @@ Concrete implementations are wired together during integration (T8).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Protocol
@@ -80,6 +81,11 @@ class ServingIndex(IndexReader, Protocol):
         """Path to the index data directory."""
         ...
 
+    @property
+    def location(self) -> str:
+        """Where the index is, for ``get_hub_status``. Never contains a password."""
+        ...
+
     def one_state(self) -> AbstractContextManager[object]:
         """Hold the index for several synchronous reads whose results are combined.
 
@@ -103,6 +109,26 @@ class ServingIndex(IndexReader, Protocol):
         synthetic :data:`DOCS_COUNT_KEY` for crawled doc chunks (no repo) when any
         exist; that key is not a repo. Each record is counted under one key.
         """
+        ...
+
+
+class ManagedIndex(ServingIndex, Protocol):
+    """A :class:`ServingIndex` whose lifetime ``serve`` manages."""
+
+    def add_open_listener(self, listener: Callable[[], None]) -> None:
+        """Run *listener* whenever a refreshed index comes into use."""
+        ...
+
+    def open_now(self) -> None:
+        """Make the index ready, or raise ``IndexUnavailableError`` with the reason."""
+        ...
+
+    def unavailable_reason(self) -> str | None:
+        """Why a tool call cannot be answered now, or None."""
+        ...
+
+    def close(self, wait_secs: float = 0.0) -> bool:
+        """Close, waiting at most *wait_secs* for reads. False if some still run."""
         ...
 
 

@@ -5897,12 +5897,12 @@ class TestRefreshLostVectorCollection:
             store.set_metadata(key, value)
         store.close()
 
-        store = _open_index_store_or_exit(HubConfig(), logging.getLogger("test"), rebuild=True)
+        reopened = _open_index_store_or_exit(HubConfig(), logging.getLogger("test"), rebuild=True)
         try:
-            assert store.vector_empty
-            assert store.get_all_metadata() == written
+            assert reopened.vector_empty
+            assert reopened.get_all_metadata() == written
         finally:
-            store.close()
+            reopened.close()
 
     def test_distrust_skip_markers_flags_repos_and_drops_docs_hash(self, tmp_path):
         """M2/M3: commit markers (how cleanup and the tainted purge find repos)

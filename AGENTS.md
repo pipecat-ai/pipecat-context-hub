@@ -6,7 +6,7 @@ Project conventions and decisions for AI coding agents working on this codebase.
 
 - **Python 3.11+** (no upper cap; CI covers 3.12 and 3.14), `uv` package manager, `hatchling` build
 - **Embeddings:** `all-MiniLM-L6-v2` (ONNX Runtime, local, CPU)
-- **Vector store:** ChromaDB | **Keyword index:** SQLite FTS5
+- **Vector store:** ChromaDB | **Keyword index:** SQLite FTS5 | **Optional, for both:** Postgres with pgvector (`PIPECAT_HUB_DATABASE_URL`)
 - **AST parsing:** Python `ast` module + `tree-sitter` (TypeScript/TSX)
 - **Transport:** stdio (default) or stateless HTTP (`serve --transport http`), MCP JSON-RPC
 
@@ -115,9 +115,25 @@ it installs the terminal-safe output boundary (`shared/terminal.py`'s
 `sys.excepthook`), since it is the one bootstrap every entry point already calls
 before anything logs; tests reset both around every test
 (`tests/conftest.py::_stdlib_output_hooks`). Don't hand-replicate the two calls in a new entry
-point — a source-parity test (`tests/unit/test_config.py`) fails if you do. Full precedence
+point — a source-parity test (`tests/unit/test_config.py`) fails if you do. `PIPECAT_HUB_DATABASE_URL` can hold a password: `StorageConfig` keeps it as a
+`SecretStr`, and only `describe_database()` may be shown. Full precedence
 details and the Windows lookup path: `docs/configuration.md`'s "Config precedence"
 section (the variable table sits just above it).
+
+## Storage Backends
+
+The default index is Chroma plus SQLite; Postgres is opt-in. `tests/unit/test_postgres_index.py`
+holds the two to the same answers. Its database tests are skipped unless
+`PIPECAT_HUB_TEST_DATABASE_URL` names a server with pgvector (CI provides one), so set it
+when you touch `services/index/`:
+
+```bash
+docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1:5432:5432 pgvector/pgvector:pg18
+export PIPECAT_HUB_TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:5432/postgres
+```
+
+A change to the filters, tokenizer or scoring in `fts.py` or `vector.py` needs the same change in
+`postgres.py`. A change to its tables needs a new `_FORMAT`.
 
 ## MCP Tools — Multi-Concept Queries
 
@@ -198,7 +214,7 @@ src/pipecat_context_hub/
 │   ├── embedding.py          # EmbeddingService
 │   ├── onnx_backend.py       # ONNX Runtime inference (bi-encoder + cross-encoder); repo-id resolution, cache probe
 │   ├── ingest/               # Docs crawler, GitHub ingester, Python AST, TS tree-sitter, taxonomy, version extraction, deprecation map
-│   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, reopening (open_ready_index_store: the one reader open for serve + CLI; open_index_for_export: the same, taking the refresh hold itself, for the dashboard scripts; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
+│   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, postgres (both halves in Postgres, imported only when `PIPECAT_HUB_DATABASE_URL` is set: PostgresIndexStore writes a separate build and `publish()` makes it live, PostgresServingIndex reads the live build), reopening (open_serving_index / open_index_for_reading: pick the storage for serve / for the CLI and dashboard scripts; open_ready_index_store: the one reader open for serve + CLI; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
 │   └── retrieval/            # HybridRetriever, decompose, rerank, rerank_window (best_window: the one choice of the text that the cross-encoder scores), evidence
 └── server/
     ├── main.py               # MCP server setup (_SERVER_VERSION here; INSTRUCTIONS_CLIENT_WINDOW / INSTRUCTIONS_TRUST_PHRASES guard the 4096-char instructions window)

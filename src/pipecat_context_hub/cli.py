@@ -65,6 +65,7 @@ from pipecat_context_hub.shared.versioning import (
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from pipecat_context_hub.server.http_transport import ShutdownSignals
+    from pipecat_context_hub.services.index.postgres import PostgresIndexStore
     from pipecat_context_hub.services.index.store import IndexStore
     from pipecat_context_hub.services.ingest.github_ingest import TagNotFoundError
     from pipecat_context_hub.shared.types import ChunkedRecord
@@ -97,8 +98,8 @@ _module_logger = logging.getLogger(__name__)
 
 
 def _open_index_store_or_exit(
-    config: HubConfig, logger: logging.Logger, *, rebuild: bool
-) -> IndexStore:
+    config: HubConfig, logger: logging.Logger, *, rebuild: bool, reset: bool = False
+) -> IndexStore | PostgresIndexStore:
     """Open the on-disk index store, or exit with `EXIT_INDEX_UNREADY`.
 
     Shared by both `refresh` call sites (pre-`--reset-index` fail-fast path
@@ -107,13 +108,25 @@ def _open_index_store_or_exit(
     *rebuild* is ``--force``: only then may a lost vector collection beside a
     populated keyword index be recreated (see :class:`IndexStore`). A lost
     keyword half beside vector records is refused either way.
+
+    With Postgres storage neither applies; *reset* starts from an empty build,
+    and the live one keeps serving until the new one is published.
     """
     from pipecat_context_hub.services.index.store import IndexStore
 
     try:
+        if config.storage.database_url is not None:
+            from pipecat_context_hub.services.index.reopening import load_postgres_backend
+
+            pg_store: PostgresIndexStore = load_postgres_backend().PostgresIndexStore(
+                config.storage, reset=reset
+            )
+            return pg_store
         # recover=True: refresh holds the exclusive refresh lock, so it alone
         # may repair an interrupted compaction while opening.
         return IndexStore(config.storage, recover=True, create=True, rebuild=rebuild)
+    except RefreshInProgressError as exc:  # another machine is writing to the database
+        raise _RefreshLockBusy(str(exc)) from exc
     except (FatalIndexError, IndexUnavailableError) as exc:
         # A pre-1.0 Chroma dir or a corrupt graph (IncompatibleIndexFormatError),
         # an interrupted compaction the open could not restore
@@ -167,7 +180,7 @@ def _repo_reingest_flag_keys(slug: str) -> tuple[str, str]:
     return _repo_delete_pending_key(slug), _repo_vector_empty_key(slug)
 
 
-def _distrust_skip_markers(index_store: IndexStore) -> None:
+def _distrust_skip_markers(index_store: IndexStore | PostgresIndexStore) -> None:
     """Stop every skip marker from vouching for records the vector half lacks.
 
     Called when the vector half opened empty (lost and recreated by
@@ -254,12 +267,15 @@ class _RefreshLockBusy(click.ClickException):
     exit_code = EXIT_REFRESH_IN_PROGRESS
 
 
-def _acquire_refresh_lock_or_exit(data_dir: Path, logger: logging.Logger) -> IndexLock:
+def _acquire_refresh_lock_or_exit(
+    data_dir: Path, logger: logging.Logger, *, serve_pauses: bool = True
+) -> IndexLock:
     """Take the exclusive refresh lock, released when the click command ends.
 
     Two refreshes on one data dir interleave writes to the same Chroma HNSW
     files. A live `serve` is only warned about, never refused: it is a
     long-running reader and refresh-while-serving is the normal workflow.
+    *serve_pauses* is False for Postgres storage, which it keeps reading.
     """
     lock = IndexLock(data_dir, REFRESH_LOCK, exclusive=True)
     try:
@@ -280,7 +296,7 @@ def _acquire_refresh_lock_or_exit(data_dir: Path, logger: logging.Logger) -> Ind
             "Wait for it to finish; concurrent refreshes can corrupt the vector index."
         ) from exc
     click.get_current_context().call_on_close(lock.release)
-    if serve_is_running(data_dir):
+    if serve_pauses and serve_is_running(data_dir):
         logger.warning(
             "A `serve` process has this index open. Refresh will proceed; the server "
             "answers tool calls with a retry-in-60-120-seconds message meanwhile and "
@@ -532,7 +548,9 @@ def _delete_local_index_storage(data_dir: Path) -> None:
             )
 
 
-async def _delete_repo_index_data(index_store: IndexStore, slug: str, meta_key: str) -> bool:
+async def _delete_repo_index_data(
+    index_store: IndexStore | PostgresIndexStore, slug: str, meta_key: str
+) -> bool:
     """Remove every trace of ``slug`` from the index: records + bookkeeping.
 
     Shared by every deletion site in ``refresh``'s cleanup pass — tainted
@@ -1053,10 +1071,7 @@ def serve(
     except (IndexLockedError, OSError):
         logger.debug("Could not take the serve lock; refresh won't see this server", exc_info=True)
 
-    from pipecat_context_hub.services.index.reopening import (
-        ReopeningIndexStore,
-        open_ready_index_store,
-    )
+    from pipecat_context_hub.services.index.reopening import open_serving_index
 
     # Every open, this one included, runs under a shared hold on the refresh
     # lock: a running refresh is rewriting the index files and opening them
@@ -1064,12 +1079,11 @@ def serve(
     # chroma#7510). If one is running, start anyway with the index unopened, so
     # the MCP client connects and its tool calls get a "retry in 60-120
     # seconds" answer instead of a dead server.
-    index_store = ReopeningIndexStore(
-        config.storage.data_dir, lambda: open_ready_index_store(config.storage)
-    )
+    # (Postgres storage has no such limit: a refresh writes a separate build.)
     stats: dict[str, Any] = {}
     deferred_open = False
     try:
+        index_store = open_serving_index(config.storage)
         index_store.open_now()
         stats = index_store.get_index_stats()
     except RefreshInProgressError:
@@ -1097,9 +1111,10 @@ def serve(
     counts_by_type = stats.get("counts_by_type", {}) or {}
     counts_repr = ",".join(f"{k}={v}" for k, v in sorted(counts_by_type.items()))
     logger.info(
-        "pipecat-context-hub v%s starting: data_dir=%s total=%d counts_by_type={%s}",
+        "pipecat-context-hub v%s starting: data_dir=%s%s total=%d counts_by_type={%s}",
         _SERVER_VERSION,
         shown_path(config.storage.data_dir),
+        "" if config.storage.database_url is None else f" database={index_store.location}",
         stats.get("total", 0),
         counts_repr or ("(deferred: refresh running)" if deferred_open else "(empty)"),
     )
@@ -1384,7 +1399,9 @@ def refresh(
     # frees: its check runs after the delete, below.
     if not reset_index:
         _require_free_disk(config.storage.data_dir)
-    _acquire_refresh_lock_or_exit(config.storage.data_dir, logger)
+    _acquire_refresh_lock_or_exit(
+        config.storage.data_dir, logger, serve_pauses=config.storage.database_url is None
+    )
 
     # Fail fast on an incompatible on-disk index before spending a network
     # round-trip on the framework-pin pre-flight below. Skipped when
@@ -1392,7 +1409,7 @@ def refresh(
     # store after the delete, further down, preserving today's order where
     # the pin pre-flight validates the pin before destroying the existing
     # index (deliberate — see the pre-flight's own comment above).
-    index_store: IndexStore
+    index_store: IndexStore | PostgresIndexStore
     if not reset_index:
         index_store = _open_index_store_or_exit(config, logger, rebuild=force)
 
@@ -1444,7 +1461,13 @@ def refresh(
             )
         preflight_recovered_repos = set(preflight_github.recovered_repos)
 
-    if reset_index:
+    if reset_index and config.storage.database_url is not None:
+        # The live build is replaced only once the new one is complete, and the
+        # data dir may also hold an embedded index, which is not this one.
+        logger.warning("Rebuilding the index from nothing; the live one stays until then")
+        force = True
+        index_store = _open_index_store_or_exit(config, logger, rebuild=True, reset=True)
+    elif reset_index:
         logger.warning("Deleting local index storage before refresh")
         _delete_local_index_storage(config.storage.data_dir)
         # The delete ignores errors; Windows refuses to delete a file another
@@ -2271,6 +2294,7 @@ def refresh(
             metadata_to_set["last_refresh_errored_at"] = now
 
         index_store.set_metadata_batch(metadata_to_set, delete_keys=metadata_to_delete)
+        index_store.publish()
 
         # ----- Summary table -----
         _print_refresh_summary(

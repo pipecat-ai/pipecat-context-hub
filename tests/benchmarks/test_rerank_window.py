@@ -503,7 +503,7 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
 
     from pipecat_context_hub.services import onnx_backend
     from pipecat_context_hub.services.embedding import EmbeddingService
-    from pipecat_context_hub.services.index.reopening import open_index_for_export
+    from pipecat_context_hub.services.index.reopening import open_index_for_reading
     from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
     from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
     from pipecat_context_hub.shared.config import HubConfig
@@ -517,7 +517,7 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
             pytest.fail(f"weights for {model_name} are not cached; run `refresh` first")
     generation = refresh_generation(config.storage.data_dir)
     try:
-        store = open_index_for_export(config.storage)
+        store = open_index_for_reading(config.storage)
     except Exception as exc:
         pytest.fail(f"local default index is not usable: {exc}")
 
@@ -580,7 +580,8 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
         cost = _model_cost(model, sent)
         largest_ms = _largest_chunk_ms(chunks)
         repos = sorted({chunk.repo for group in chunks.values() for chunk in group if chunk.repo})
-        repo_commits = {repo: store.get_metadata(f"repo:{repo}:commit_sha") for repo in repos}
+        metadata = store.get_all_metadata()
+        repo_commits = {repo: metadata.get(f"repo:{repo}:commit_sha") for repo in repos}
         index_commit = repo_commits.get("pipecat-ai/pipecat")
         if refresh_generation(config.storage.data_dir) != generation:
             pytest.fail("a refresh changed the index during the run; run the benchmark again")

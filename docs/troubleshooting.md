@@ -157,6 +157,24 @@ Part of the [Pipecat Context Hub README](README.md).
   failed clone (for a private repo, see "Private repos" in
   [configuration.md](configuration.md)).
 
+## Index in Postgres (`PIPECAT_HUB_DATABASE_URL`)
+
+Setup is in [the configuration guide](configuration.md#keeping-the-index-in-postgres).
+
+- **`the Postgres driver cannot be loaded`** — install the hub with its `postgres`
+  extra: `uv tool install "pipecat-ai-context-hub[postgres]"`.
+- **`is not a valid Postgres address`** — it has to look like
+  `postgresql://user:password@host:5432/database`. Percent-encode special characters in the
+  password.
+- **`The index database at … cannot be used right now`** — the message ends with the reason
+  Postgres gave. A running `serve` recovers by itself once the database is back.
+- **`holds no index yet`** — run `refresh` with the variable set. An index in the data
+  directory is not copied.
+- **`needs the pgvector extension`** — install pgvector on the server, then run
+  `CREATE EXTENSION vector` in that database as an administrator.
+- **`Another refresh is already writing to …`** — a refresh is running, perhaps on another
+  machine. Wait for it to finish.
+
 ## HTTP server (`serve --transport http`)
 
 The options and limits are in [the command-line guide](cli.md#serving-over-http).

@@ -1,0 +1,1018 @@
+"""Postgres index storage, used instead of Chroma and SQLite when
+``PIPECAT_HUB_DATABASE_URL`` is set.
+
+Each ``refresh`` writes a *build*: a complete copy of the index in three tables
+of its own (``chunk_<n>``, ``vec_<n>``, ``post_<n>``). It starts from a copy of
+the live build, and becomes live in one transaction when the refresh succeeds
+(:meth:`PostgresIndexStore.publish`). Readers therefore keep answering from the
+old build during a refresh and never see a half-written one. A refresh that is
+interrupted leaves its build unpublished, and the next one continues it.
+
+Search results match the embedded backend's: the keyword half reuses FTS5's own
+tokenizer and repeats its BM25 formula in SQL, and the vector half compares every
+vector (no approximate index, which loses matches when a search is filtered).
+
+Import this module only when Postgres is configured: ``psycopg`` is the optional
+``postgres`` extra.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import copy
+import hashlib
+import json
+import logging
+import sqlite3
+import threading
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from pathlib import Path
+from typing import Any, TypeVar
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
+from psycopg_pool import ConnectionPool, PoolTimeout
+
+from pipecat_context_hub.services.index.fts import FTSIndex
+from pipecat_context_hub.services.index.vector import (
+    _apply_post_filters,
+    _build_where_clause,
+    _metadata_to_record_fields,
+    _record_to_metadata,
+)
+from pipecat_context_hub.shared.config import StorageConfig
+from pipecat_context_hub.shared.index_lock import RefreshInProgressError
+from pipecat_context_hub.shared.interfaces import (
+    DOCS_COUNT_KEY,
+    FatalIndexError,
+    IndexUnavailableError,
+)
+from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult
+
+logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+_V = TypeVar("_V")
+_Conn = psycopg.Connection[tuple[Any, ...]]
+
+# Bump when the tables of a build change shape: a build with another number is
+# neither read nor continued, and `refresh --reset-index` replaces it.
+_FORMAT = 1
+# The one address a local hub reads and writes. A column rather than an
+# assumption, so that one database can later hold several versions.
+_ADDRESS = "local"
+_CONNECT_TIMEOUT_SECS = 10
+_POOL_SIZE = 8
+# A longer term cannot be a btree key (2,704 bytes at most), so it is hashed.
+_MAX_TERM_BYTES = 1000
+_BATCH = 1000
+
+_SETUP = (
+    "CREATE SCHEMA IF NOT EXISTS pipecat_hub",
+    """CREATE TABLE IF NOT EXISTS pipecat_hub.build (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        address text NOT NULL,
+        format int NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        published_at timestamptz)""",
+    """CREATE TABLE IF NOT EXISTS pipecat_hub.metadata (
+        build bigint NOT NULL REFERENCES pipecat_hub.build ON DELETE CASCADE,
+        key text NOT NULL,
+        value text NOT NULL,
+        PRIMARY KEY (build, key))""",
+    """CREATE TABLE IF NOT EXISTS pipecat_hub.live (
+        address text PRIMARY KEY,
+        build bigint NOT NULL REFERENCES pipecat_hub.build,
+        previous bigint)""",
+)
+
+_CHUNK_COLUMNS = (
+    "id, chunk_id, content, content_type, source_url, repo, path, commit_sha, "
+    "indexed_at, metadata_json, len"
+)
+_BUILD_TABLES = (
+    """CREATE TABLE {chunk} (
+        id bigint PRIMARY KEY,
+        chunk_id text NOT NULL UNIQUE,
+        content text NOT NULL,
+        content_type text NOT NULL,
+        source_url text NOT NULL,
+        repo text,
+        path text NOT NULL,
+        commit_sha text,
+        indexed_at timestamptz NOT NULL,
+        metadata_json text NOT NULL,
+        len int NOT NULL)""",
+    # Stored inline (PLAIN): fetching each vector out of line made a scan of
+    # them about three times slower.
+    """CREATE TABLE {vec} (
+        id bigint PRIMARY KEY,
+        filters jsonb NOT NULL,
+        embedding vector STORAGE PLAIN NOT NULL)""",
+    """CREATE TABLE {post} (
+        term text NOT NULL,
+        id bigint NOT NULL,
+        tf int NOT NULL,
+        positions int[] NOT NULL,
+        PRIMARY KEY (term, id) INCLUDE (tf))""",
+)
+_TABLES = ("chunk", "vec", "post")
+# Metadata that the vector half filters on in SQL (see `_build_where_clause`).
+_VECTOR_FILTER_KEYS = (
+    "repo",
+    "content_type",
+    "foundational_class",
+    "language",
+    "domain",
+    "execution_mode",
+    "method_name",
+    "chunk_type",
+    "is_dataclass",
+)
+_POST_FILTER_KEYS = ("path", "capability_tags", "class_name", "module_path", "yields", "calls")
+_RECORD = sql.SQL(
+    "c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path, c.commit_sha, "
+    "c.indexed_at, c.metadata_json"
+)
+
+
+def describe_database(url: str) -> str:
+    """*url* without the user name, password or options, for logs and status."""
+    try:
+        info = conninfo_to_dict(url)
+    except psycopg.Error:
+        return "postgresql://(invalid address)"
+    host, port = info.get("host") or "localhost", info.get("port") or 5432
+    return f"postgresql://{host}:{port}/{info.get('dbname') or ''}"
+
+
+class DatabaseLostError(FatalIndexError):
+    """The database went away while ``refresh`` was writing.
+
+    Fatal, so that a refresh stops rather than recording one error for each
+    remaining source. The live build is untouched.
+    """
+
+
+def _unavailable(location: str, exc: Exception) -> IndexUnavailableError:
+    # psycopg's connection errors name the host and user, never the password.
+    return IndexUnavailableError(
+        f"The index database at {location} cannot be used right now: {str(exc).strip()}. "
+        "Check that it is running and that PIPECAT_HUB_DATABASE_URL is right, then retry."
+    )
+
+
+def _not_built(location: str) -> IndexUnavailableError:
+    return IndexUnavailableError(
+        f"The database at {location} holds no index yet. Build it with: pipecat-context-hub refresh"
+    )
+
+
+def _parse_url(storage: StorageConfig) -> tuple[str, str]:
+    """The configured address and its printable form; refuses one that does not parse."""
+    if storage.database_url is None:
+        raise ValueError("no database URL is configured")
+    url = storage.database_url.get_secret_value()
+    try:
+        conninfo_to_dict(url)
+    except psycopg.Error:
+        # Not chained: the parser's message can quote the value.
+        raise IndexUnavailableError(
+            "PIPECAT_HUB_DATABASE_URL is not a valid Postgres address. "
+            "Expected postgresql://user:password@host:5432/database"
+        ) from None
+    return url, describe_database(url)
+
+
+class _Tokenizer:
+    """FTS5's own tokenizer, run in memory, so both backends split text alike."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(":memory:", check_same_thread=False)
+        self._db.executescript(
+            "CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter unicode61');"
+            "CREATE VIRTUAL TABLE v USING fts5vocab(t, 'instance');"
+        )
+
+    def positions(self, texts: Sequence[str]) -> list[dict[str, list[int]]]:
+        """For each text, every term with its positions."""
+        found: list[dict[str, list[int]]] = [defaultdict(list) for _ in texts]
+        with self._lock:
+            self._db.execute("DELETE FROM t")
+            self._db.executemany("INSERT INTO t(rowid, x) VALUES (?, ?)", list(enumerate(texts)))
+            for term, doc, offset in self._db.execute(
+                "SELECT term, doc, offset FROM v ORDER BY doc, offset"
+            ):
+                found[doc][_key(term)].append(offset)
+        return found
+
+    def words(self, text: str) -> list[str]:
+        """The terms of *text* in order."""
+        found = self.positions([text])[0]
+        return [term for _, term in sorted((o, t) for t, offsets in found.items() for o in offsets)]
+
+
+def _key(term: str) -> str:
+    raw = term.encode("utf-8")
+    if len(raw) <= _MAX_TERM_BYTES:
+        return term
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _text(value: str) -> str:
+    """Postgres text cannot hold NUL. A space keeps the words around one apart."""
+    return value.replace("\0", " ")
+
+
+def _vector_literal(embedding: Sequence[float]) -> str:
+    return "[" + ",".join(map(repr, map(float, embedding))) + "]"
+
+
+def _names(build: int) -> dict[str, sql.Identifier]:
+    return {name: sql.Identifier("pipecat_hub", f"{name}_{build:d}") for name in _TABLES}
+
+
+def _record(row: Sequence[Any]) -> ChunkedRecord:
+    return ChunkedRecord(
+        chunk_id=row[0],
+        content=row[1],
+        content_type=row[2],
+        source_url=row[3],
+        repo=row[4],
+        path=row[5],
+        commit_sha=row[6],
+        indexed_at=row[7],
+        metadata=json.loads(row[8]),
+    )
+
+
+def _filter_sql(filters: dict[str, Any]) -> tuple[list[sql.SQL], list[Any]]:
+    """The keyword half's filters: FTS5's clauses in Postgres spelling.
+
+    SQLite's LIKE ignores case, and a backslash is Postgres's default escape.
+    """
+    clauses, params = FTSIndex._build_filter_sql(filters)
+    # The clauses are fixed templates; every value stays in *params*.
+    return [
+        sql.SQL(c.replace("LIKE ? ESCAPE '\\'", "ILIKE %s").replace("?", "%s")) for c in clauses
+    ], params
+
+
+class _BuildReader:
+    """Reads of one build through *run*, which executes a query and returns its rows."""
+
+    def __init__(
+        self,
+        build: int,
+        run: Callable[[sql.Composed, Sequence[Any]], list[tuple[Any, ...]]],
+        tokenizer: _Tokenizer,
+    ) -> None:
+        self.build = build
+        self._run = run
+        self._tokenizer = tokenizer
+        self._tables = _names(build)
+
+    def rows(self, query: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
+        """Run *query*, in which ``{chunk}``, ``{vec}`` and ``{post}`` are this build's tables."""
+        return self._run(sql.SQL(query).format(**self._tables), params)
+
+    # -- vector half -------------------------------------------------------
+
+    def vector_search(self, query: IndexQuery) -> list[IndexResult]:
+        if query.query_embedding is None:
+            logger.warning("vector_search called without query_embedding")
+            return []
+        post_filter = any(key in query.filters for key in _POST_FILTER_KEYS)
+        where = _build_where_clause(query.filters)
+        conditions = [] if where is None else where.get("$and", [where])
+        wanted = {key: test["$eq"] for item in conditions for key, test in item.items()}
+        vector = _vector_literal(query.query_embedding)
+        rows = self.rows(
+            "WITH hit AS MATERIALIZED ("
+            " SELECT id, embedding <=> %s::vector AS distance FROM {vec}"
+            " WHERE filters @> %s::jsonb ORDER BY distance, id LIMIT %s)"
+            " SELECT c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path,"
+            " c.commit_sha, c.indexed_at, c.metadata_json, hit.distance"
+            " FROM hit JOIN {chunk} c USING (id) ORDER BY hit.distance, id",
+            # Three times as many when some are dropped afterwards, as in Chroma's half.
+            (vector, json.dumps(wanted), query.limit * (3 if post_filter else 1)),
+        )
+        results = []
+        for row in rows:
+            record = _record(row)
+            # The round trip keeps the metadata this half returns the same as Chroma's.
+            record = _metadata_to_record_fields(
+                record.chunk_id, record.content, _record_to_metadata(record)
+            )
+            results.append(IndexResult(chunk=record, score=1.0 - row[9] / 2.0, match_type="vector"))
+        if post_filter:
+            results = _apply_post_filters(results, query.filters)
+        return results[: query.limit]
+
+    # -- keyword half ------------------------------------------------------
+
+    def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
+        if "chunk_id" in query.filters:
+            rows = self._select(sql.SQL("c.chunk_id = %s"), [query.filters["chunk_id"]], 1)
+        elif query.filter_only:
+            clauses, params = _filter_sql(query.filters)
+            rows = (
+                self._select(sql.SQL(" AND ").join(clauses), params, query.limit) if clauses else []
+            )
+        else:
+            rows = self._ranked(query)
+        return [
+            IndexResult(
+                chunk=_record(row),
+                score=float(row[9]) if len(row) > 9 else 1.0,
+                match_type="keyword",
+            )
+            for row in rows
+        ]
+
+    def _select(
+        self, where: sql.SQL | sql.Composed, params: list[Any], limit: int
+    ) -> list[tuple[Any, ...]]:
+        return self._run(
+            sql.SQL("SELECT {} FROM {} c WHERE {} ORDER BY c.id LIMIT %s").format(
+                _RECORD, self._tables["chunk"], where
+            ),
+            [*params, limit],
+        )
+
+    def _ranked(self, query: IndexQuery) -> list[tuple[Any, ...]]:
+        """Records with every word of the query, ranked as FTS5's ``bm25()`` does.
+
+        A query word that the tokenizer splits (``push_frame``) is a phrase: its
+        parts must follow each other, and it counts as one word.
+        """
+        words = [self._tokenizer.words(w.replace('"', "")) for w in query.query_text.split()]
+        phrases = [w for w in words if w]
+        if not phrases:
+            return []
+        post, chunk = self._tables["post"], self._tables["chunk"]
+        ctes: list[sql.Composed] = []
+        params: list[Any] = []
+        for i, terms in enumerate(phrases):
+            hit = sql.Identifier(f"hit{i}")
+            if len(terms) == 1:
+                ctes.append(
+                    sql.SQL("{} AS MATERIALIZED (SELECT id, tf FROM {} WHERE term = %s)").format(
+                        hit, post
+                    )
+                )
+                params.append(terms[0])
+                continue
+            joins = [
+                sql.SQL("JOIN {} {p} ON {p}.id = p0.id AND {p}.term = %s").format(
+                    post, p=sql.Identifier(f"p{j}")
+                )
+                for j in range(1, len(terms))
+            ]
+            follows = [
+                sql.SQL("start + {} = ANY ({}.positions)").format(
+                    sql.Literal(j), sql.Identifier(f"p{j}")
+                )
+                for j in range(1, len(terms))
+            ]
+            ctes.append(
+                sql.SQL(
+                    "{} AS MATERIALIZED (SELECT p0.id, count(*)::int AS tf FROM {} p0 {},"
+                    " unnest(p0.positions) AS start WHERE p0.term = %s AND {} GROUP BY p0.id)"
+                ).format(hit, post, sql.SQL(" ").join(joins), sql.SQL(" AND ").join(follows))
+            )
+            params += [*terms[1:], terms[0]]
+
+        hits = [sql.Identifier(f"hit{i}") for i in range(len(phrases))]
+        ctes.append(
+            sql.SQL(
+                "total AS MATERIALIZED (SELECT count(*)::float8 AS n, avg(len)::float8 AS len FROM {})"
+            ).format(chunk)
+        )
+        ctes.append(
+            sql.SQL("weight AS MATERIALIZED (SELECT n, len, {} FROM total)").format(
+                sql.SQL(", ").join(
+                    sql.SQL(
+                        "(SELECT CASE WHEN df * 2 < n THEN ln((n - df + 0.5) / (df + 0.5))"
+                        " ELSE 1e-6 END FROM (SELECT count(*)::float8 AS df FROM {}) f) AS {}"
+                    ).format(hit, sql.Identifier(f"idf{i}"))
+                    for i, hit in enumerate(hits)
+                )
+            )
+        )
+        score = sql.SQL(" + ").join(
+            sql.SQL(
+                "weight.{} * {h}.tf * 2.2 / ({h}.tf + 1.2 * (0.25 + 0.75 * c.len / weight.len))"
+            ).format(sql.Identifier(f"idf{i}"), h=hit)
+            for i, hit in enumerate(hits)
+        )
+        clauses, filter_params = _filter_sql(query.filters)
+        ctes.append(
+            sql.SQL(
+                "best AS MATERIALIZED (SELECT c.id, {} AS score FROM hit0 {} JOIN {} c"
+                " ON c.id = hit0.id CROSS JOIN weight WHERE {} ORDER BY score DESC, c.id LIMIT %s)"
+            ).format(
+                score,
+                sql.SQL(" ").join(
+                    sql.SQL("JOIN {h} ON {h}.id = hit0.id").format(h=hit) for hit in hits[1:]
+                ),
+                chunk,
+                sql.SQL(" AND ").join([*clauses, sql.SQL("true")]),
+            )
+        )
+        return self._run(
+            sql.SQL(
+                "WITH {} SELECT {}, best.score FROM best JOIN {} c USING (id)"
+                " ORDER BY best.score DESC, id"
+            ).format(sql.SQL(", ").join(ctes), _RECORD, chunk),
+            [*params, *filter_params, query.limit],
+        )
+
+    # -- counts and metadata -----------------------------------------------
+
+    def metadata(self) -> dict[str, str]:
+        return dict(
+            self.rows("SELECT key, value FROM pipecat_hub.metadata WHERE build = %s", [self.build])
+        )
+
+    def counts_by_repo(self) -> dict[str, int]:
+        # As in the SQLite half: crawled docs have no repo and get their own key.
+        return {
+            DOCS_COUNT_KEY if repo is None else repo: count
+            for repo, count in self.rows(
+                "SELECT repo, count(*) FROM {chunk} WHERE repo IS NOT NULL OR content_type = 'doc'"
+                " GROUP BY repo"
+            )
+        }
+
+    def stats(self) -> dict[str, Any]:
+        counts = dict(self.rows("SELECT content_type, count(*) FROM {chunk} GROUP BY content_type"))
+        shas = self.rows(
+            "SELECT DISTINCT commit_sha FROM {chunk} WHERE commit_sha IS NOT NULL ORDER BY 1"
+        )
+        return {
+            "counts_by_type": counts,
+            "total": sum(counts.values()),
+            "commit_shas": [row[0] for row in shas],
+        }
+
+    def vector_count(self) -> int:
+        return int(self.rows("SELECT count(*) FROM {vec}")[0][0])
+
+    def vector_page(self, *, offset: int, limit: int, include: list[Any]) -> dict[str, Any]:
+        rows = self.rows(
+            "SELECT c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path,"
+            " c.commit_sha, c.indexed_at, c.metadata_json, v.embedding::text"
+            " FROM {vec} v JOIN {chunk} c USING (id) ORDER BY id OFFSET %s LIMIT %s",
+            [offset, limit],
+        )
+        page: dict[str, Any] = {"ids": [row[0] for row in rows]}
+        if "documents" in include:
+            page["documents"] = [row[1] for row in rows]
+        if "metadatas" in include:
+            page["metadatas"] = [_record_to_metadata(_record(row)) for row in rows]
+        if "embeddings" in include:
+            page["embeddings"] = [json.loads(row[9]) for row in rows]
+        return page
+
+
+def _live_build(conn: _Conn) -> int | None:
+    """The live build, or None when there is none that this version can read."""
+    try:
+        row = conn.execute(
+            "SELECT b.id FROM pipecat_hub.live l JOIN pipecat_hub.build b ON b.id = l.build"
+            " WHERE l.address = %s AND b.format = %s",
+            (_ADDRESS, _FORMAT),
+        ).fetchone()
+    except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
+        return None  # nothing was ever written here
+    return None if row is None else int(row[0])
+
+
+def _configure(conn: _Conn) -> None:
+    # Compiling these short queries costs more than running them.
+    conn.execute("SET jit = off")
+
+
+class PostgresIndexStore:
+    """The writer that ``refresh`` uses, with ``IndexStore``'s methods.
+
+    Everything goes to one unpublished build over one connection, whose session
+    holds an advisory lock, so two machines cannot refresh one database at once.
+    """
+
+    def __init__(self, storage: StorageConfig, *, reset: bool = False) -> None:
+        """Open a build to write to: an interrupted refresh's, else a copy of the live one.
+
+        *reset* starts from an empty build. The live one stays until :meth:`publish`.
+        """
+        url, self.location = _parse_url(storage)
+        self._data_dir = storage.data_dir
+        self._lock = threading.RLock()
+        self._tokenizer = _Tokenizer()
+        self._published = False
+        try:
+            self._conn: _Conn = psycopg.connect(
+                url,
+                autocommit=True,
+                prepare_threshold=None,
+                connect_timeout=_CONNECT_TIMEOUT_SECS,
+            )
+        except psycopg.Error as exc:
+            raise _unavailable(self.location, exc) from exc
+        try:
+            self._prepare(reset)
+        except psycopg.Error as exc:
+            self._conn.close()
+            raise _unavailable(self.location, exc) from exc
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _prepare(self, reset: bool) -> None:
+        conn = self._conn
+        _configure(conn)
+        row = conn.execute(
+            "SELECT pg_try_advisory_lock(hashtextextended('pipecat_hub:' || %s, 0))", (_ADDRESS,)
+        ).fetchone()
+        if row is None or not row[0]:
+            raise RefreshInProgressError(
+                f"Another `refresh` is already writing to {self.location}. Wait for it to finish."
+            )
+        # Looked up first, because creating one that exists can still need
+        # rights that the role may lack.
+        if not conn.execute("SELECT 1 FROM pg_extension WHERE extname = 'vector'").fetchone():
+            try:
+                conn.execute("CREATE EXTENSION vector")
+            except psycopg.Error as exc:
+                raise IndexUnavailableError(
+                    f"The database at {self.location} needs the pgvector extension, and it "
+                    f"could not be created: {str(exc).strip()}. Install pgvector on the server, "
+                    "then run `CREATE EXTENSION vector` in this database as an administrator."
+                ) from exc
+        for statement in _SETUP:
+            conn.execute(statement)
+
+        live = _live_build(conn)
+        unfinished = conn.execute(
+            "SELECT id, format FROM pipecat_hub.build"
+            " WHERE address = %s AND published_at IS NULL ORDER BY id DESC",
+            (_ADDRESS,),
+        ).fetchall()
+        resumed: int | None = None
+        for build, build_format in unfinished:
+            if resumed is None and not reset and build_format == _FORMAT:
+                resumed = build
+            else:
+                self._drop(build)
+        if resumed is not None:
+            logger.warning("Continuing an earlier refresh that did not finish")
+        build_id = resumed if resumed is not None else self._create(None if reset else live)
+        self._reader = _BuildReader(build_id, self._run, self._tokenizer)
+        self._next_id = int(self._reader.rows("SELECT coalesce(max(id), 0) + 1 FROM {chunk}")[0][0])
+        #: As in ``IndexStore``: no skip marker may vouch for missing vectors.
+        self.vector_empty = self.vector_count() == 0
+        logger.info("Writing index build %d in %s", build_id, self.location)
+
+    def _create(self, source: int | None) -> int:
+        conn = self._conn
+        with conn.transaction():
+            row = conn.execute(
+                "INSERT INTO pipecat_hub.build (address, format) VALUES (%s, %s) RETURNING id",
+                (_ADDRESS, _FORMAT),
+            ).fetchone()
+            assert row is not None  # nosec B101 - INSERT ... RETURNING returns its row
+            build = int(row[0])
+            tables = _names(build)
+            for statement in _BUILD_TABLES:
+                conn.execute(sql.SQL(statement).format(**tables))
+            if source is not None:
+                for name, old in _names(source).items():
+                    conn.execute(
+                        sql.SQL("INSERT INTO {} SELECT * FROM {}").format(tables[name], old)
+                    )
+                conn.execute(
+                    "INSERT INTO pipecat_hub.metadata (build, key, value)"
+                    " SELECT %s, key, value FROM pipecat_hub.metadata WHERE build = %s",
+                    (build, source),
+                )
+        return build
+
+    def _drop(self, build: int) -> None:
+        with self._conn.transaction():
+            for table in _names(build).values():
+                self._conn.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(table))
+            self._conn.execute("DELETE FROM pipecat_hub.build WHERE id = %s", (build,))
+
+    @contextlib.contextmanager
+    def _using(self) -> Iterator[_Conn]:
+        with self._lock:
+            try:
+                yield self._conn
+            except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+                raise DatabaseLostError(
+                    f"The index database at {self.location} stopped working during the refresh: "
+                    f"{str(exc).strip()}. The live index is unchanged; run `refresh` again to "
+                    "continue."
+                ) from exc
+
+    def _run(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
+        with self._using() as conn:
+            return conn.execute(query, params).fetchall()
+
+    # -- writes ------------------------------------------------------------
+
+    @property
+    def data_dir(self) -> Path:
+        """Where this machine keeps the repo clones and the deprecation map."""
+        return self._data_dir
+
+    async def upsert(self, records: list[ChunkedRecord]) -> int:
+        """Insert or replace records. Returns how many were written with a vector."""
+        return await asyncio.to_thread(self._upsert, records)
+
+    def _upsert(self, records: list[ChunkedRecord]) -> int:
+        for start in range(0, len(records), _BATCH):
+            # A later record with the same id wins, as an upsert one by one would have it.
+            batch = {r.chunk_id: r for r in records[start : start + _BATCH]}
+            with self._using() as conn, conn.transaction():
+                self._write(conn, list(batch.values()))
+        missing = sum(record.embedding is None for record in records)
+        if missing:
+            logger.warning("%d records have no embedding; only keyword search finds them", missing)
+        return len(records) - missing
+
+    def _write(self, conn: _Conn, records: list[ChunkedRecord]) -> None:
+        tables = _names(self._reader.build)
+        # A replaced record keeps its id, which breaks ties between equal scores.
+        ids: dict[str, int] = dict(
+            self._reader.rows(
+                "SELECT chunk_id, id FROM {chunk} WHERE chunk_id = ANY (%s)",
+                [[record.chunk_id for record in records]],
+            )
+        )
+        self._delete_ids(conn, list(ids.values()))
+        for record in records:
+            if record.chunk_id not in ids:
+                ids[record.chunk_id] = self._next_id
+                self._next_id += 1
+        contents = [_text(record.content) for record in records]
+        terms = self._tokenizer.positions(contents)
+
+        copy_into = sql.SQL("COPY {} ({}) FROM STDIN")
+        columns = sql.SQL(_CHUNK_COLUMNS)
+        with conn.cursor().copy(copy_into.format(tables["chunk"], columns)) as out:
+            for record, content, found in zip(records, contents, terms, strict=True):
+                out.write_row(
+                    (
+                        ids[record.chunk_id],
+                        record.chunk_id,
+                        content,
+                        record.content_type,
+                        record.source_url,
+                        record.repo,
+                        record.path,
+                        record.commit_sha,
+                        record.indexed_at,
+                        json.dumps(record.metadata),
+                        sum(map(len, found.values())),
+                    )
+                )
+        columns = sql.SQL("id, filters, embedding")
+        with conn.cursor().copy(copy_into.format(tables["vec"], columns)) as out:
+            for record in records:
+                if record.embedding is None:
+                    continue
+                meta = _record_to_metadata(record)
+                filters = {
+                    key: _text(value) if isinstance(value, str) else value
+                    for key in _VECTOR_FILTER_KEYS
+                    if (value := meta.get(key)) is not None
+                }
+                out.write_row(
+                    (
+                        ids[record.chunk_id],
+                        json.dumps(filters),
+                        _vector_literal(record.embedding),
+                    )
+                )
+        columns = sql.SQL("term, id, tf, positions")
+        with conn.cursor().copy(copy_into.format(tables["post"], columns)) as out:
+            for record, found in zip(records, terms, strict=True):
+                for term, positions in found.items():
+                    out.write_row((term, ids[record.chunk_id], len(positions), positions))
+
+    def _delete_ids(self, conn: _Conn, ids: list[int]) -> None:
+        if not ids:
+            return
+        for table in _names(self._reader.build).values():
+            conn.execute(sql.SQL("DELETE FROM {} WHERE id = ANY (%s)").format(table), (ids,))
+
+    async def _delete_found(self, query: str, value: str) -> int:
+        """Delete the records whose ids *query* selects. Returns how many."""
+
+        def delete() -> int:
+            with self._using() as conn, conn.transaction():
+                ids = [row[0] for row in self._reader.rows(query, [value])]
+                self._delete_ids(conn, ids)
+                return len(ids)
+
+        return await asyncio.to_thread(delete)
+
+    async def delete_by_content_type(self, content_type: str, *, without_repo: bool = False) -> int:
+        """Delete by type; *without_repo* spares records that belong to a repo."""
+        query = "SELECT id FROM {chunk} WHERE content_type = %s"
+        return await self._delete_found(
+            f"{query} AND repo IS NULL" if without_repo else query, content_type
+        )
+
+    async def delete_by_repo(self, repo: str) -> int:
+        return await self._delete_found("SELECT id FROM {chunk} WHERE repo = %s", repo)
+
+    async def delete_by_source(self, source_url: str) -> int:
+        return await self._delete_found("SELECT id FROM {chunk} WHERE source_url = %s", source_url)
+
+    def set_metadata(self, key: str, value: str) -> None:
+        self.set_metadata_batch({key: value})
+
+    def delete_metadata(self, key: str) -> None:
+        self.set_metadata_batch({}, delete_keys=[key])
+
+    def set_metadata_batch(self, pairs: dict[str, str], *, delete_keys: Iterable[str] = ()) -> None:
+        build = self._reader.build
+        with self._using() as conn, conn.transaction(), conn.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO pipecat_hub.metadata (build, key, value) VALUES (%s, %s, %s)"
+                " ON CONFLICT (build, key) DO UPDATE SET value = excluded.value",
+                [(build, key, _text(value)) for key, value in pairs.items()],
+            )
+            cursor.execute(
+                "DELETE FROM pipecat_hub.metadata WHERE build = %s AND key = ANY (%s)",
+                (build, list(delete_keys)),
+            )
+
+    def compact_vector(self) -> int:
+        """Nothing to compact: there is no graph. Returns the records held."""
+        return self.vector_count()
+
+    def publish(self) -> None:
+        """Make this build the live one, in one transaction.
+
+        An empty build is refused: a refresh that could not reach its sources
+        must not replace a working index. The build it replaces is kept, because
+        searches may still be reading it; older ones are dropped.
+        """
+        if self._reader.stats()["total"] == 0:
+            logger.warning("Nothing was indexed, so the live index was not replaced")
+            return
+        build = self._reader.build
+        with self._using() as conn:
+            for table in _names(build).values():
+                conn.execute(sql.SQL("VACUUM (ANALYZE) {}").format(table))
+            with conn.transaction():
+                conn.execute(
+                    "UPDATE pipecat_hub.build SET published_at = now() WHERE id = %s", (build,)
+                )
+                conn.execute(
+                    "INSERT INTO pipecat_hub.live (address, build) VALUES (%s, %s)"
+                    " ON CONFLICT (address) DO UPDATE"
+                    " SET previous = live.build, build = excluded.build",
+                    (_ADDRESS, build),
+                )
+            self._published = True
+            old = conn.execute(
+                "SELECT b.id FROM pipecat_hub.build b JOIN pipecat_hub.live l USING (address)"
+                " WHERE b.address = %s AND b.id <> l.build AND b.id IS DISTINCT FROM l.previous",
+                (_ADDRESS,),
+            ).fetchall()
+            for (old_build,) in old:
+                self._drop(old_build)
+        logger.info("Published index build %d in %s", build, self.location)
+
+    # -- reads of the build being written ----------------------------------
+
+    def snapshot(self) -> PostgresIndexStore:
+        return self
+
+    async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
+        return await asyncio.to_thread(self._reader.vector_search, query)
+
+    async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
+        return await asyncio.to_thread(self._reader.keyword_search, query)
+
+    def get_metadata(self, key: str) -> str | None:
+        return self.get_all_metadata().get(key)
+
+    def get_all_metadata(self) -> dict[str, str]:
+        return self._reader.metadata()
+
+    def get_counts_by_repo(self) -> dict[str, int]:
+        return self._reader.counts_by_repo()
+
+    def get_index_stats(self) -> dict[str, Any]:
+        return self._reader.stats()
+
+    def vector_count(self) -> int:
+        return self._reader.vector_count()
+
+    def close(self) -> None:
+        """End the session, which also releases the advisory lock."""
+        with self._lock:
+            self._conn.close()
+
+
+class _Snapshot:
+    """The reads of one search, all from the build that was live at the first one."""
+
+    def __init__(self, index: PostgresServingIndex) -> None:
+        self._index = index
+        self._lock = threading.Lock()
+        self._reader: _BuildReader | None = None
+
+    def snapshot(self) -> _Snapshot:
+        return self
+
+    def _pinned(self) -> _BuildReader:
+        with self._lock:
+            if self._reader is None:
+                self._reader = self._index._live_reader()
+            return self._reader
+
+    async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
+        return await asyncio.to_thread(lambda: self._pinned().vector_search(query))
+
+    async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
+        return await asyncio.to_thread(lambda: self._pinned().keyword_search(query))
+
+
+class PostgresServingIndex:
+    """The reader for ``serve``, the one-shot commands and the dashboard scripts.
+
+    It follows the live build, so it needs no reopening after a refresh and
+    stays available during one. The build before the live one is kept, so a
+    search that a refresh overtakes still finishes on the build it began with.
+    """
+
+    def __init__(self, storage: StorageConfig) -> None:
+        url, self.location = _parse_url(storage)
+        self._data_dir = storage.data_dir
+        self._tokenizer = _Tokenizer()
+        self._listeners: list[Callable[[], None]] = []
+        self._seen: int | None = None
+        self._counts: dict[str, tuple[int, Any]] = {}
+        self._lock = threading.Lock()
+        self._held = threading.local()
+        self._closed = False
+        # Opens on first use, and replaces connections that the server dropped.
+        self._pool: ConnectionPool[_Conn] = ConnectionPool(
+            url,
+            min_size=0,
+            max_size=_POOL_SIZE,
+            open=False,
+            timeout=_CONNECT_TIMEOUT_SECS,
+            configure=_configure,
+            check=ConnectionPool.check_connection,
+            kwargs={
+                "autocommit": True,
+                "prepare_threshold": None,
+                "connect_timeout": _CONNECT_TIMEOUT_SECS,
+            },
+        )
+        try:
+            # Reports why a connection fails; the pool only says that it timed out.
+            psycopg.connect(url, connect_timeout=_CONNECT_TIMEOUT_SECS).close()
+        except psycopg.Error as exc:
+            raise _unavailable(self.location, exc) from exc
+        self._pool.open()
+
+    @property
+    def data_dir(self) -> Path:
+        """Where this machine keeps the repo clones and the deprecation map."""
+        return self._data_dir
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def add_open_listener(self, listener: Callable[[], None]) -> None:
+        """Run *listener* whenever a different build has become live."""
+        self._listeners.append(listener)
+
+    def open_now(self) -> None:
+        """Check that a build is live, and run the listeners if it is a new one.
+
+        Raises ``IndexUnavailableError`` with the reason for the caller.
+        """
+        build = self._live_reader().build
+        with self._lock:
+            changed = self._seen is not None and self._seen != build
+            self._seen = build
+        if not changed:
+            return
+        for listener in self._listeners:
+            try:
+                listener()
+            except Exception:
+                logger.warning("Index change listener failed", exc_info=True)
+
+    def unavailable_reason(self) -> str | None:
+        """Gate run before every tool call: a message to answer with, or None."""
+        try:
+            self.open_now()
+        except IndexUnavailableError as exc:
+            return str(exc)
+        return None
+
+    def close(self, wait_secs: float = 0.0) -> bool:
+        """Refuse new reads and close the pool, waiting at most *wait_secs* for running ones.
+
+        ``False`` if some were still running. They finish on their own connections.
+        """
+        self._closed = True
+        deadline = time.monotonic() + max(wait_secs, 0.0)
+        while (busy := self._busy()) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self._pool.close(timeout=max(deadline - time.monotonic(), 0.1))
+        return not busy
+
+    def _busy(self) -> bool:
+        stats = self._pool.get_stats()
+        return stats.get("pool_size", 0) > stats.get("pool_available", 0)
+
+    # -- reads -------------------------------------------------------------
+
+    def _run(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
+        return self._with_connection(lambda conn: conn.execute(query, params).fetchall())
+
+    def _with_connection(self, work: Callable[[_Conn], _T]) -> _T:
+        if self._closed:
+            raise IndexUnavailableError("The Pipecat context hub is shutting down.")
+        try:
+            with self._pool.connection() as conn:
+                return work(conn)
+        except psycopg.errors.UndefinedTable as exc:
+            # Two refreshes finished during one search, so its build is gone.
+            raise IndexUnavailableError(
+                "The Pipecat context index was replaced during this call. Retry it."
+            ) from exc
+        except (psycopg.OperationalError, psycopg.InterfaceError, PoolTimeout) as exc:
+            raise _unavailable(self.location, exc) from exc
+
+    def _live_reader(self) -> _BuildReader:
+        held: _BuildReader | None = getattr(self._held, "reader", None)
+        if held is not None:
+            return held
+        build = self._with_connection(_live_build)
+        if build is None:
+            raise _not_built(self.location)
+        return _BuildReader(build, self._run, self._tokenizer)
+
+    def snapshot(self) -> _Snapshot:
+        return _Snapshot(self)
+
+    async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
+        return await self.snapshot().vector_search(query)
+
+    async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
+        return await self.snapshot().keyword_search(query)
+
+    @contextlib.contextmanager
+    def one_state(self) -> Iterator[None]:
+        """Every read of this thread inside the block comes from one build."""
+        before = getattr(self._held, "reader", None)
+        self._held.reader = self._live_reader()
+        try:
+            yield
+        finally:
+            self._held.reader = before
+
+    def get_all_metadata(self) -> dict[str, str]:
+        return self._live_reader().metadata()
+
+    def get_index_stats(self) -> dict[str, Any]:
+        return self._counted("stats", _BuildReader.stats)
+
+    def get_counts_by_repo(self) -> dict[str, int]:
+        return self._counted("by_repo", _BuildReader.counts_by_repo)
+
+    def _counted(self, name: str, count: Callable[[_BuildReader], dict[str, _V]]) -> dict[str, _V]:
+        """*count*, once for each build: a live build never changes."""
+        reader = self._live_reader()
+        with self._lock:
+            cached = self._counts.get(name)
+        if cached is None or cached[0] != reader.build:
+            cached = (reader.build, count(reader))
+            with self._lock:
+                self._counts[name] = cached
+        result: dict[str, _V] = copy.deepcopy(cached[1])
+        return result
+
+    def vector_count(self) -> int:
+        return self._live_reader().vector_count()
+
+    def get_vector_page(self, *, offset: int, limit: int, include: list[Any]) -> dict[str, Any]:
+        """Raw vector records, for export tools."""
+        return self._live_reader().vector_page(offset=offset, limit=limit, include=include)

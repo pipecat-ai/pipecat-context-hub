@@ -761,7 +761,7 @@ def test_dashboard_scripts_open_through_the_reader_path(
     """Regression (reopening.py:47): the dashboard scripts opened Chroma with a
     bare PersistentClient, skipping refresh exclusion and the open-time checks.
     They must refuse while a refresh holds the lock, and open via IndexStore
-    (through the shared reopening.open_index_for_export)."""
+    (through the shared reopening.open_index_for_reading)."""
     from tests.unit.test_config import _REPO_ROOT, _import_script
 
     module = _import_script(_REPO_ROOT / "dashboard" / "scripts" / f"{script}.py", script)

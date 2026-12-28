@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 from pipecat_context_hub.shared.env_keys import (
+    DATABASE_URL_ENV,
     EXTRA_REPOS_ENV,
     TAINTED_REFS_ENV,
     TAINTED_REPOS_ENV,
@@ -132,6 +133,7 @@ _INVOCATION_SCOPED_KEYS = frozenset(
 # written for a newer hub version forward-compatible with an older binary.
 _KNOWN_KEYS = frozenset(
     {
+        DATABASE_URL_ENV,
         _DATA_DIR_ENV_VAR,
         EXTRA_REPOS_ENV,
         "PIPECAT_HUB_FRAMEWORK_VERSION",

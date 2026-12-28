@@ -67,7 +67,7 @@ from pathlib import Path
 
 from packaging.version import InvalidVersion, Version
 
-from pipecat_context_hub.services.index.reopening import open_index_for_export
+from pipecat_context_hub.services.index.reopening import open_index_for_reading
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.env_loading import load_env_layers
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
@@ -217,7 +217,7 @@ def _read_metadata(config: HubConfig, data_dir: Path) -> dict[str, str]:
         # open failure (missing, empty, incompatible, corrupt) into
         # IndexUnavailableError. Report no metadata so each check below
         # records its own failure instead of the whole run dying on a traceback.
-        store = open_index_for_export(storage)
+        store = open_index_for_reading(storage)
     except IndexUnavailableError as exc:
         print(f"  (index unreadable: {exc})", file=sys.stderr)
         return {}

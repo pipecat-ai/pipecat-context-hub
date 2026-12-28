@@ -1,0 +1,82 @@
+# Task: Optional Postgres storage for the index
+
+**Status**: In review
+**Component**: services/index, shared/config, cli
+**Assigned to**: vr000m
+**Priority**: High
+**Branch**: claude/project-thread-teki3y
+**Created**: 2026-12-28
+
+## Objective
+
+Let the hub keep its index in Postgres 18 with pgvector when `PIPECAT_HUB_DATABASE_URL` is
+set. When it is not, nothing changes: Chroma and SQLite, no new dependency, same behaviour.
+
+## Context
+
+Several hubs that share one database start faster and all see a new index at the same moment.
+The same storage is useful to someone who already runs Postgres locally. Adding it as an option
+to the local hub first tests it on real indexes before anything depends on it.
+
+Only the storage is in scope. Several versions side by side, freezing a version, and how a
+shared hub is hosted are not.
+
+## Requirements
+
+- One setting chooses the storage for `refresh`, `serve`, the query commands and the dashboard
+  scripts. The password in it never reaches a log, an error or a tool answer.
+- The driver is an optional extra. Without it, the error says what to install.
+- Keyword results are identical to today's. Vector results are the exact nearest records.
+- `serve` answers normally during a refresh, and no search mixes two indexes.
+- A refresh that fails or is stopped leaves the index in use unchanged.
+- Two refreshes cannot write to one database at once, also from two machines.
+
+## Design
+
+- **A build for each refresh.** `chunk_<n>` (text and metadata), `vec_<n>` (vectors) and
+  `post_<n>` (words with positions) hold one complete index. A refresh copies the live build,
+  changes the copy and publishes it by updating one row (`live`) in one transaction. The
+  build before it is kept for searches that are still running; older ones are dropped.
+- **Separate tables, not partitions of shared ones.** Dropping a build is then a plain
+  `DROP TABLE` that never locks the live one.
+- **The writer** (`PostgresIndexStore`) uses one connection that holds an advisory lock. An
+  unpublished build that it finds when it opens is an interrupted refresh, and is continued.
+- **The reader** (`PostgresServingIndex`) looks up the live build once for each search and
+  stays on it. It needs neither the refresh lock nor reopening.
+- **Vectors are compared one by one.** At 28,000 records this takes about 30 ms, and an HNSW
+  index lost matches in filtered searches.
+- **Keywords** use FTS5's tokenizer, run in memory, and FTS5's BM25 formula written in SQL.
+- **The deprecation map** stays a file in the data directory, separate from the one that the
+  embedded index uses.
+
+## Results
+
+Measured on 2026-12-28 with Postgres 18.6 and pgvector 0.8.6 in a container on a 4-core Linux
+machine, with the default corpus (28,392 records). The reranker was not available there.
+
+| Check | Result |
+|---|---|
+| Keyword search, 56 queries with each of 6 filters | Same records, order and scores as SQLite in all 336 |
+| Vector search, same queries | Every record that both returned had the same content and score. The lists differ where Chroma's approximate index misses a near match |
+| Median and slowest keyword search | 13 to 26 ms and 456 ms (SQLite: 1 to 3 ms and 11 ms) |
+| Median and slowest vector search | 21 to 32 ms and 41 ms (Chroma: 13 to 71 ms and 828 ms) |
+| Full `refresh` into an empty database | 28,392 records, no errors, 725 s (670 s into Chroma and SQLite) |
+| `refresh` with nothing to update | 19 s, of which about 7 s copies the live build |
+| 2,029 calls to `serve --transport http` while a refresh ran and published | No errors; median 82 ms |
+| `refresh --force` killed after 40 s | The live index was unchanged, and the next refresh continued |
+| Database stopped and started under a running `serve` | A tool error after 10 s, then answers again without a restart |
+
+## Known limits
+
+- `refresh` has to run on each machine that serves, because of the deprecation map file.
+- The `metadata.db` read contract covers only the embedded index.
+- Keyword searches are slower than SQLite's (see Results).
+- `get_hub_status` shows the database's host name to every client. A hub open to others may want
+  to hide it.
+
+## Acceptance Criteria
+
+- [x] The same tests pass on both kinds of storage, on Postgres 18 with pgvector.
+- [x] CI runs them against a Postgres service.
+- [x] A real `refresh`, `status`, search and `serve` work with the index in Postgres.
+- [x] `serve` answers every call during a `refresh`.

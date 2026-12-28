@@ -475,7 +475,7 @@ class _ServingStub:
     one_state = staticmethod(contextlib.nullcontext)
 
     def __init__(self, data_dir: Any = "/tmp/hub") -> None:
-        self.data_dir = data_dir
+        self.location = str(data_dir)
 
     def get_index_stats(self) -> dict[str, Any]:
         return {"total": 1, "counts_by_type": {"doc": 1}, "commit_shas": []}
@@ -926,7 +926,7 @@ class TestGetHubStatusRerankerFields:
 
     def _stub_store(self) -> Any:
         class _Stub:
-            data_dir = "/tmp/hub"
+            location = "/tmp/hub"
             one_state = staticmethod(contextlib.nullcontext)
 
             def get_index_stats(self) -> dict[str, Any]:
@@ -1083,7 +1083,7 @@ class TestGetHubStatusCoverageOverMcp:
     @staticmethod
     def _store(counts: Any) -> Any:
         class _Stub:
-            data_dir = "/tmp/hub"
+            location = "/tmp/hub"
             one_state = staticmethod(contextlib.nullcontext)
 
             def get_index_stats(self) -> dict[str, Any]:
@@ -1852,7 +1852,7 @@ class TestCorpusHintOverMcp:
         from datetime import timedelta
 
         store = MagicMock()
-        store.data_dir = "/tmp/hub"
+        store.location = "/tmp/hub"
         store.get_index_stats.return_value = {"total": 10, "counts_by_type": {}}
         store.get_all_metadata.return_value = {
             "last_refresh_at": (datetime.now(UTC) - timedelta(days=stale_days)).isoformat()
@@ -1979,7 +1979,7 @@ class TestCorpusHintOverMcp:
 
     async def test_store_lacking_the_method_gives_no_key(self):
         class _Stub:
-            data_dir = "/tmp/hub"
+            location = "/tmp/hub"
 
             def get_index_stats(self) -> dict[str, Any]:
                 return {"total": 0, "counts_by_type": {}}

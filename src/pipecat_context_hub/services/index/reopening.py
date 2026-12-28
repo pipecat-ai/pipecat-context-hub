@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from pipecat_context_hub.shared.index_lock import (
@@ -31,12 +32,13 @@ from pipecat_context_hub.shared.index_lock import (
     refresh_generation,
     refresh_in_progress,
 )
-from pipecat_context_hub.shared.interfaces import IndexUnavailableError
+from pipecat_context_hub.shared.interfaces import IndexUnavailableError, ManagedIndex
 from pipecat_context_hub.shared.paths import redact_home_in_text, shown_path
 from pipecat_context_hub.shared.support_links import bug_report_hint
 from pipecat_context_hub.shared.types import IndexQuery, IndexResult
 
 if TYPE_CHECKING:
+    from pipecat_context_hub.services.index.postgres import PostgresServingIndex
     from pipecat_context_hub.services.index.store import IndexStore
     from pipecat_context_hub.shared.config import StorageConfig
 
@@ -55,9 +57,9 @@ def open_ready_index_store(storage: StorageConfig) -> IndexStore:
     """Open the index for reading and check it can answer queries.
 
     The one reader open path: ``serve``'s first open and every reopen, each
-    one-shot CLI query, and (through :func:`open_index_for_export`) the
+    one-shot CLI query and (both through :func:`open_index_for_reading`) the
     dashboard scripts. The caller holds :func:`refresh_excluded` (``serve``
-    and the CLI hold it around more than this open).
+    holds it around more than this open).
     Raises ``IndexUnavailableError`` (after closing whatever came up) when the
     index is missing, incompatible, unreadable, mid-compaction, or empty (either
     half); its message is the home-redacted operator guidance, ending with the
@@ -101,13 +103,49 @@ def open_ready_index_store(storage: StorageConfig) -> IndexStore:
     return store
 
 
-def open_index_for_export(storage: StorageConfig) -> IndexStore:
-    """:func:`open_ready_index_store` for the dashboard scripts' bulk reads.
+def open_serving_index(storage: StorageConfig) -> ManagedIndex:
+    """The index handle for ``serve``, in the configured storage.
 
-    Unlike it, this takes :func:`refresh_excluded` itself (its callers are
-    standalone scripts that hold nothing else), so a running refresh raises
-    ``RefreshInProgressError``.
+    It may still be unopened: call ``open_now()`` before the first read.
     """
+    if storage.database_url is not None:
+        return open_postgres_reader(storage)
+    return ReopeningIndexStore(storage.data_dir, lambda: open_ready_index_store(storage))
+
+
+def open_postgres_reader(storage: StorageConfig) -> PostgresServingIndex:
+    """Connect to the configured database, or raise ``IndexUnavailableError``."""
+    index: PostgresServingIndex = load_postgres_backend().PostgresServingIndex(storage)
+    return index
+
+
+def load_postgres_backend() -> ModuleType:
+    """The Postgres module, whose driver is an optional extra."""
+    try:
+        from pipecat_context_hub.services.index import postgres
+    except ImportError as exc:
+        raise IndexUnavailableError(
+            f"PIPECAT_HUB_DATABASE_URL is set, but the Postgres driver cannot be loaded ({exc}). "
+            'Install it with: pip install "pipecat-ai-context-hub[postgres]"'
+        ) from exc
+    return postgres
+
+
+def open_index_for_reading(storage: StorageConfig) -> IndexStore | PostgresServingIndex:
+    """The ready index in the configured storage, for the one-shot commands and the
+    dashboard scripts.
+
+    Embedded storage is opened under :func:`refresh_excluded`, so a running
+    refresh raises ``RefreshInProgressError``. Postgres stays readable during one.
+    """
+    if storage.database_url is not None:
+        index = open_postgres_reader(storage)
+        try:
+            index.open_now()
+        except BaseException:
+            index.close()
+            raise
+        return index
     with refresh_excluded(storage.data_dir):
         return open_ready_index_store(storage)
 
@@ -194,6 +232,11 @@ class ReopeningIndexStore:
     def data_dir(self) -> Path:
         """The index data directory. Never opens the index."""
         return self._data_dir
+
+    @property
+    def location(self) -> str:
+        """The data directory, as ``get_hub_status`` reports it."""
+        return str(self._data_dir)
 
     def add_open_listener(self, listener: Callable[[], None]) -> None:
         """Run *listener* after every later (re)open, still under the refresh hold.

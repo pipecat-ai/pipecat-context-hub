@@ -7,6 +7,7 @@ Part of the [Pipecat Context Hub README](README.md). This file owns the `PIPECAT
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PIPECAT_HUB_DATA_DIR` | `~/.pipecat-context-hub` | Index, clones, and metadata location. Consumers of the metadata contract must honour it |
+| `PIPECAT_HUB_DATABASE_URL` | *(unset)* | Keep the index in this Postgres database instead of in Chroma and SQLite files. See [Keeping the index in Postgres](#keeping-the-index-in-postgres) |
 | `PIPECAT_HUB_EXTRA_REPOS` | *(empty)* | Comma-separated repo slugs to ingest alongside defaults (case-insensitive: a case variant of a slug already listed is ignored, the first spelling wins) |
 | `PIPECAT_HUB_FRAMEWORK_VERSION` | `latest` | Pin the framework repo to a specific git tag (e.g. `v0.0.96`), `latest` for its newest release tag, or `head` (or `main`) for its default branch |
 | `PIPECAT_HUB_TAINTED_REPOS` | *(empty)* | Comma-separated repo slugs to skip entirely (matched case-insensitively) |
@@ -35,6 +36,53 @@ machine-global equivalent described in
 Settings resolve from real environment variables, then a project `.env`, then
 `~/.config/pipecat-context-hub/config.toml` (first writer wins). Details and examples:
 [Config precedence](#config-precedence-env-vars-env-and-configtoml).
+
+## Keeping the index in Postgres
+
+By default the index is a set of Chroma and SQLite files in the data directory, and
+nothing needs setting up. To keep it in Postgres instead, set
+`PIPECAT_HUB_DATABASE_URL`. You need Postgres with the
+[pgvector](https://github.com/pgvector/pgvector) extension; the hub is tested on
+Postgres 18 with pgvector 0.8.
+
+```bash
+# 1. A local database, if you don't have one
+docker run -d --name pipecat-hub-db -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_PASSWORD=hub -e POSTGRES_DB=pipecat_hub \
+  -v pipecat-hub-db:/var/lib/postgresql pgvector/pgvector:pg18
+
+# 2. The hub with the Postgres driver
+uv tool install "pipecat-ai-context-hub[postgres]"
+
+# 3. Build the index there, and use it
+export PIPECAT_HUB_DATABASE_URL=postgresql://postgres:hub@127.0.0.1:5432/pipecat_hub
+pipecat-context-hub refresh
+pipecat-context-hub serve
+```
+
+Every command then uses the database, so set the variable for your MCP client too (in
+its `env` block, or in `config.toml`). Unset it to go back to the files, which
+are left as they were. The two are separate: a `refresh` updates only the one in use.
+
+- **The address can hold a password.** The hub shows only the host, port and database
+  name, in logs and in `get_hub_status`.
+- **The first `refresh` creates what it needs**: the `vector` extension, if it is
+  missing (an administrator may have to run `CREATE EXTENSION vector`), and a schema
+  named `pipecat_hub`. Reading needs no rights to write.
+- **A `refresh` never disturbs searches.** It fills a separate copy and switches to it at
+  the end, in one step. If it is interrupted, the index in use is unchanged and the next
+  `refresh` continues. The previous copy is kept until the next refresh, so allow for three
+  copies during a refresh, at about 300 MB each for the default repos.
+- **`refresh --reset-index`** also builds a new copy, from nothing. It does not touch the
+  files in the data directory.
+- **Results** are the same as with the files for keyword search. For meaning-based search,
+  Postgres compares every record and Chroma uses an approximation, so Postgres can find a
+  close match that Chroma misses.
+- **The data directory is still used**, for the clones of the repos and for the list of
+  deprecated APIs. So run `refresh` on each machine that runs `serve`: another machine's
+  `serve` finds the index, but `check_deprecation` reports that its data is missing.
+- **The [index metadata contract](index-contract.md) covers only the files.** Tools that read
+  `metadata.db` directly do not see an index in Postgres.
 
 ## Config precedence: env vars, `.env`, and `config.toml`
 

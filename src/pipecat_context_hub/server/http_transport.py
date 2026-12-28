@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from pipecat_context_hub.server.search_limit import SearchLimit
-    from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
+    from pipecat_context_hub.shared.interfaces import ManagedIndex
 
 logger = logging.getLogger(__name__)
 
@@ -623,7 +623,7 @@ async def _serve(
     *,
     binding: HttpBinding,
     search_limit: SearchLimit,
-    index_store: ReopeningIndexStore,
+    index_store: ManagedIndex,
     signals: ShutdownSignals,
 ) -> NoReturn:
     loop = asyncio.get_running_loop()
@@ -717,7 +717,7 @@ def serve_http(
     *,
     binding: HttpBinding,
     search_limit: SearchLimit,
-    index_store: ReopeningIndexStore,
+    index_store: ManagedIndex,
     signals: ShutdownSignals,
 ) -> None:
     """Serve *server* over stateless HTTP until a signal, then end the process.
