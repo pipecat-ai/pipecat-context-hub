@@ -11,10 +11,10 @@ for semantic relevance after RRF merge, significantly improving result quality
   800 characters or so, and reads the one with the most distinct query words
   (the start on a tie). A later part begins with a one-line label, such as the
   function name or file path, within the same 1,000 characters.
-  The choice goes by exact words, so a paraphrase that shares no words with the
-  code still scores the start. So does a query with no English letters or digits,
-  such as one in Japanese. Previews in tool results always show the start of the
-  chunk.
+  Only words of three or more English letters or digits count, and they must
+  match exactly, apart from case. So a paraphrase that shares no such words with
+  the code still scores the start, and so does a query that has none, such as one
+  in Japanese. Previews in tool results always show the start of the chunk.
 - **First run:** `uv run pipecat-context-hub refresh` downloads the model (size
   depends on selection — see table below)
 - **Disable:** `PIPECAT_HUB_RERANKER_ENABLED=0` env var
