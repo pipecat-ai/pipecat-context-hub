@@ -289,12 +289,18 @@ def test_no_fixed_window_beats_the_choice() -> None:
         path = rng.choice(["", "src/bot.py", _LONG_NAME])
         prefix = f"# {path}"[:159] + "\n" if path else ""
         text = best_window(_chunk(content, "code", path=path), query)
-        chosen = len(_whole_words(text) & wanted)
         spans = [(m.start(), m.end(), m.group()) for m in re.finditer(r"[a-z]{3,}", content)]
+
+        # Counted in the whole chunk: a cut "zebras" in the window looks like "zebra".
+        def matches(start: int, end: int) -> int:
+            return len(wanted & {word for low, high, word in spans if start <= low and high <= end})
+
+        body = text if content.startswith(text) else text.removeprefix(prefix)
+        at = content.index(body)
+        chosen = matches(at, at + len(body))
         for start in range(0, len(content), 800):
             end = start + 1000 - (len(prefix) if start else 0)
-            inside = {word for low, high, word in spans if start <= low and high <= end}
-            assert chosen >= len(inside & wanted), start
+            assert chosen >= matches(start, end), start
 
 
 @pytest.mark.parametrize("length", [801, 1000, 5000])
