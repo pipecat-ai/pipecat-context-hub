@@ -30,9 +30,9 @@ This changelog retains repository and Context Hub package history.
 ### Changed
 - **Search finds matches that come late in a long function, class or page.** The reranker scored
   only the first 1,000 characters of each result, so a correct hit whose match came later was pushed
-  down or out. It now scores the 1,000-character part that shares the most words with the query. In
-  tests that searched for a comment or sentence past that point, the right result was in the top 5
-  for 93% to 99% of queries, up from 12% to 36%. Paraphrased questions improved little, and
+  down or out. It now also looks at later parts and scores the one that shares the most words with
+  the query. In tests that searched for a comment or sentence past that point, the right result was
+  in the top 5 for 93% to 99% of queries, up from 12% to 36%. Paraphrased questions improved little, and
   previews still show the start of a result. No re-index is needed.
 
 ### Security

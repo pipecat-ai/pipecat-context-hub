@@ -654,8 +654,8 @@ the indexed pipecat version; re-verify against the current registry if they drif
     and expect `TTSService.append_to_audio_context` first, with
     `low_confidence` `false`. The text is a comment about 1,700 characters into
     that method. Until the reranker chose its window, it scored only the first
-    1,000 characters, so the method was missing from the top 10 and
-    `low_confidence` was `true`. If upstream removed the comment, take another
+    1,000 characters. Rank before: not in the top 10, with `low_confidence` `true`.
+    Rank after: 1, with `low_confidence` `false`. If upstream removed the comment, take another
     query from the JSON report of `just benchmark-rerank-window`. Unit
     counterpart: `test_frozen_live_failure_smoke_item_67`.
 
