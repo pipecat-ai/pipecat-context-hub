@@ -65,10 +65,24 @@ its `env` block, or in `config.toml`). Unset it to go back to the files, which
 are left as they were. The two are separate: a `refresh` updates only the one in use.
 
 - **The address can hold a password.** The hub shows only the host, port and database
-  name, in logs and in `get_hub_status`.
+  name, in logs and in `get_hub_status`. Percent-encode special characters in the password
+  (`@` as `%40`, `/` as `%2F`); an address where they are not is refused.
+- **Connect directly, not through a pooler in transaction mode** (PgBouncer, or the "pooled"
+  address that some hosts offer). A `refresh` holds a session lock so that no other one
+  writes at the same time, and such a pooler does not keep it with the session.
 - **The first `refresh` creates what it needs**: the `vector` extension, if it is
   missing (an administrator may have to run `CREATE EXTENSION vector`), and a schema
-  named `pipecat_hub`. Reading needs no rights to write.
+  named `pipecat_hub`. A user that may not create schemas needs that one made for it:
+  `CREATE SCHEMA pipecat_hub AUTHORIZATION <user>`. Reading needs no rights to write, but each `refresh` creates new
+  tables, so a separate read-only user needs default privileges too. Run this once, after the
+  first `refresh` and as the user that runs it:
+
+  ```sql
+  GRANT USAGE ON SCHEMA pipecat_hub TO reader;
+  GRANT SELECT ON ALL TABLES IN SCHEMA pipecat_hub TO reader;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA pipecat_hub GRANT SELECT ON TABLES TO reader;
+  ```
+
 - **A `refresh` never disturbs searches.** It fills a separate copy and switches to it at
   the end, in one step. If it is interrupted, the index in use is unchanged and the next
   `refresh` continues. The previous copy is kept until the next refresh, so allow for three

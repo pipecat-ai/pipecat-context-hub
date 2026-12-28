@@ -169,12 +169,15 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   password.
 - **`The index database at … cannot be used right now`** — the message ends with the reason
   Postgres gave. A running `serve` recovers by itself once the database is back.
+- **`may not read the index at …`** — the user in the address lacks rights on the tables,
+  often after a `refresh` created new ones. See the grants in the configuration guide.
 - **`holds no index yet`** — run `refresh` with the variable set. An index in the data
   directory is not copied.
 - **`needs the pgvector extension`** — install pgvector on the server, then run
   `CREATE EXTENSION vector` in that database as an administrator.
 - **`Another refresh is already writing to …`** — a refresh is running, perhaps on another
-  machine. Wait for it to finish.
+  machine. Wait for it to finish. If none is, check that the address is not a pooler in
+  transaction mode, which can keep the lock of a `refresh` that has ended.
 
 ## HTTP server (`serve --transport http`)
 

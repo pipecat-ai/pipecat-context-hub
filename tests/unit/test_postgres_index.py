@@ -329,6 +329,10 @@ class TestBuilds:
         store.publish()  # nothing was indexed: refused
         store.close()
         assert _ids(_keyword(serving(), "text")) == ["old"]
+        # Dropped as well: the next refresh continues from the live build, not from nothing.
+        store = pg.PostgresIndexStore(storage)
+        assert _ids(_keyword(store, "text")) == ["old"]
+        store.close()
         _publish(storage, [_make_record("new", "new text")], reset=True)
         assert _ids(_keyword(serving(), "text")) == ["new"]
 
@@ -415,6 +419,98 @@ class TestBuilds:
         store.close()
         assert _ids(_keyword(index, "text")) == ["old"]
 
+    def test_reader_connects_soon_after_an_outage(
+        self, storage: StorageConfig, serving: Any
+    ) -> None:
+        """The pool's own retries wait ever longer, and block every other attempt."""
+        index = serving()
+        assert index._pool.reconnect_timeout <= pg._CONNECT_TIMEOUT_SECS
+
+    def test_database_made_anew(self, storage: StorageConfig, serving: Any, database: str) -> None:
+        """Its builds are numbered from 1 again, which must not pass for the old ones."""
+        _publish(storage, [_make_record("a", "text"), _make_record("b", "text")])
+        index = serving()
+        calls: list[int] = []
+        index.open_now()
+        index.add_open_listener(lambda: calls.append(1))
+        assert index.get_index_stats()["total"] == 2
+        with psycopg.connect(database, autocommit=True) as conn:
+            conn.execute("DROP SCHEMA pipecat_hub CASCADE")
+        _publish(storage, [_make_record("c", "text")])
+        assert index.unavailable_reason() is None and calls == [1]
+        assert index.get_index_stats()["total"] == 1
+
+    def test_writer_needs_only_its_schema(self, storage: StorageConfig, database: str) -> None:
+        """With the schema made for it, the user needs no rights on the database."""
+        role = f"writer_{uuid.uuid4().hex[:12]}"
+        name = sql.Identifier(role)
+        with psycopg.connect(database, autocommit=True) as conn:
+            conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'writer'").format(name))
+            try:
+                conn.execute(sql.SQL("CREATE SCHEMA pipecat_hub AUTHORIZATION {}").format(name))
+                url = conninfo.make_conninfo(database, user=role, password="writer")
+                writer = storage.model_copy(update={"database_url": SecretStr(url)})
+                _publish(writer, [_make_record("new", "text")])
+            finally:
+                conn.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(name))
+                conn.execute(sql.SQL("DROP ROLE {}").format(name))
+
+    def test_connections_notice_a_dead_peer(self, storage: StorageConfig, serving: Any) -> None:
+        """Otherwise a call hangs for minutes, and a refresh that vanished keeps its lock."""
+        _publish(storage, [_make_record("old", "text")])
+        read = serving()._with_connection(lambda conn: conn.info.get_parameters())
+        store = pg.PostgresIndexStore(storage)
+        try:
+            written = store._conn.info.get_parameters()
+            server = store._conn.execute("SHOW tcp_keepalives_idle").fetchone()
+        finally:
+            store.close()
+        for parameters in (read, written):
+            assert parameters["keepalives_idle"] == "30"
+            assert parameters["tcp_user_timeout"] == "20000"
+        assert server in {("30",), ("0",)}  # 0: a Unix socket, which has none
+
+    def test_reader_without_rights(self, storage: StorageConfig, database: str) -> None:
+        """A read-only user gets a reason, and the documented grants outlast a refresh."""
+        _publish(storage, [_make_record("old", "text")])
+        role = sql.Identifier(f"reader_{uuid.uuid4().hex[:12]}")
+        with psycopg.connect(database, autocommit=True) as conn:
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'reader'").format(role))
+            try:
+                url = conninfo.make_conninfo(
+                    database, user=role.as_string()[1:-1], password="reader"
+                )
+                reader = storage.model_copy(update={"database_url": SecretStr(url)})
+                with pytest.raises(IndexUnavailableError, match="may not read the index"):
+                    reopening.open_index_for_reading(reader)
+                for grant in (
+                    "GRANT USAGE ON SCHEMA pipecat_hub TO {}",
+                    "GRANT SELECT ON ALL TABLES IN SCHEMA pipecat_hub TO {}",
+                    "ALTER DEFAULT PRIVILEGES IN SCHEMA pipecat_hub GRANT SELECT ON TABLES TO {}",
+                ):
+                    conn.execute(sql.SQL(grant).format(role))
+                _publish(storage, [_make_record("new", "text")])
+                index = reopening.open_index_for_reading(reader)
+                try:
+                    assert _ids(_keyword(index, "text")) == ["old", "new"]
+                finally:
+                    index.close()
+            finally:
+                conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
+                conn.execute(sql.SQL("DROP ROLE {}").format(role))
+
+    def test_long_query_is_not_planned_for_long(self, storage: StorageConfig, serving: Any) -> None:
+        """Choosing a join order for each word took seconds for a query of 300 words."""
+        words = " ".join(f"w{i}" for i in range(300))
+        _publish(storage, [_make_record("all", words), _make_record("one", "w1")])
+        index = serving()
+        limits = index._with_connection(
+            lambda conn: conn.execute("SHOW join_collapse_limit").fetchall()
+        )
+        assert limits == [("1",)]
+        assert _ids(_keyword(index, words)) == ["all"]
+
     def test_closed_index_answers_no_more(self, storage: StorageConfig, serving: Any) -> None:
         _publish(storage, [_make_record("old", "text")])
         index = serving()
@@ -499,13 +595,34 @@ class TestAddress:
             (f"postgresql://u:{_SECRET}@db:6000/hub?sslmode=require", "postgresql://db:6000/hub"),
             (f"host=db dbname=hub password={_SECRET}", "postgresql://db:5432/hub"),
             (f"nonsense {_SECRET}", "postgresql://(invalid address)"),
+            # Not percent-encoded, so that libpq reads the rest of the password as the
+            # host, the port or the database name.
+            (f"postgresql://u:x@{_SECRET}@db/hub", "postgresql://(invalid address)"),
+            (f"postgresql://u:x/{_SECRET}@db/hub", "postgresql://(invalid address)"),
+            (f"postgresql://u:12/{_SECRET}@db/hub", "postgresql://(invalid address)"),
+            (f"postgresql://u:{_SECRET}/x@db/hub", "postgresql://(invalid address)"),
+            # Encoded, or not in the password: fine.
+            (f"postgresql://u:%40%2F{_SECRET}@db/hub", "postgresql://db:5432/hub"),
+            ("postgresql:///hub?host=/run/pg&user=me@corp", "postgresql:///run/pg:5432/hub"),
+            ("postgresql://a:1,b:2/hub", "postgresql://a,b:1,2/hub"),
         ],
     )
     def test_description(self, url: str, shown: str) -> None:
         assert pg.describe_database(url) == shown
 
+    def test_address_can_set_its_own_keepalives(self) -> None:
+        options = pg._connect_options("postgresql://db/hub?keepalives_idle=5")
+        assert "keepalives_idle" not in options
+        assert options["keepalives_interval"] == 10
+
     @pytest.mark.parametrize(
-        "url", [f"nonsense {_SECRET}", f"postgresql://u:{_SECRET}@127.0.0.1:1/x"]
+        "url",
+        [
+            f"nonsense {_SECRET}",
+            f"postgresql://u:{_SECRET}@127.0.0.1:1/x",
+            f"postgresql://u:x@{_SECRET}@127.0.0.1:1/x",
+            f"postgresql://u:{_SECRET}/x@127.0.0.1:1/x",
+        ],
     )
     def test_unusable_address(self, url: str, tmp_path: Path, monkeypatch: Any) -> None:
         """Every entry point exits 2 with a reason, and no password."""

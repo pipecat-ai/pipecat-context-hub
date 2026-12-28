@@ -29,6 +29,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -66,13 +67,20 @@ _FORMAT = 1
 # assumption, so that one database can later hold several versions.
 _ADDRESS = "local"
 _CONNECT_TIMEOUT_SECS = 10
+# Notice within about a minute that the other end is gone. The system's defaults take
+# minutes to hours, for a firewall that forgets idle connections or a changed network.
+_KEEPALIVE = {
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 20_000,  # milliseconds; for a query that is under way (Linux only)
+}
 _POOL_SIZE = 8
 # A longer term cannot be a btree key (2,704 bytes at most), so it is hashed.
 _MAX_TERM_BYTES = 1000
 _BATCH = 1000
 
 _SETUP = (
-    "CREATE SCHEMA IF NOT EXISTS pipecat_hub",
     """CREATE TABLE IF NOT EXISTS pipecat_hub.build (
         id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         address text NOT NULL,
@@ -107,12 +115,14 @@ _BUILD_TABLES = (
         indexed_at timestamptz NOT NULL,
         metadata_json text NOT NULL,
         len int NOT NULL)""",
-    # Stored inline (PLAIN): fetching each vector out of line made a scan of
-    # them about three times slower.
     """CREATE TABLE {vec} (
         id bigint PRIMARY KEY,
         filters jsonb NOT NULL,
-        embedding vector STORAGE PLAIN NOT NULL)""",
+        embedding vector NOT NULL)""",
+    # Stored inline (PLAIN): fetching each vector out of line made a scan of
+    # them about three times slower. CREATE TABLE takes STORAGE only since
+    # Postgres 16.
+    "ALTER TABLE {vec} ALTER COLUMN embedding SET STORAGE PLAIN",
     """CREATE TABLE {post} (
         term text NOT NULL,
         id bigint NOT NULL,
@@ -140,11 +150,42 @@ _RECORD = sql.SQL(
 )
 
 
-def describe_database(url: str) -> str:
-    """*url* without the user name, password or options, for logs and status."""
+def _address_parts(url: str) -> dict[str, Any] | None:
+    """The parts of *url*, or None if it is not an address whose host, port and
+    database name are safe to show.
+
+    An ``@`` or ``/`` that is not percent-encoded ends the password early, and
+    libpq then reads the rest of it as the host, the port or the database name.
+    """
     try:
         info = conninfo_to_dict(url)
     except psycopg.Error:
+        return None
+    ports = str(info.get("port") or "").split(",")
+    if not all(port.isdecimal() for port in ports if port):
+        return None
+    if url.startswith(("postgresql://", "postgres://")):
+        authority, _, rest = url.partition("://")[2].partition("/")
+        if authority.count("@") > 1 or "@" in rest.partition("?")[0]:
+            return None
+    return info
+
+
+def _connect_options(url: str) -> dict[str, Any]:
+    """How every connection to *url* is made. The address can set its own keepalives."""
+    given = conninfo_to_dict(url)
+    return {
+        "autocommit": True,
+        "prepare_threshold": None,
+        "connect_timeout": _CONNECT_TIMEOUT_SECS,
+        **{key: value for key, value in _KEEPALIVE.items() if key not in given},
+    }
+
+
+def describe_database(url: str) -> str:
+    """*url* without the user name, password or options, for logs and status."""
+    info = _address_parts(url)
+    if info is None:
         return "postgresql://(invalid address)"
     host, port = info.get("host") or "localhost", info.get("port") or 5432
     return f"postgresql://{host}:{port}/{info.get('dbname') or ''}"
@@ -177,14 +218,13 @@ def _parse_url(storage: StorageConfig) -> tuple[str, str]:
     if storage.database_url is None:
         raise ValueError("no database URL is configured")
     url = storage.database_url.get_secret_value()
-    try:
-        conninfo_to_dict(url)
-    except psycopg.Error:
-        # Not chained: the parser's message can quote the value.
+    if _address_parts(url) is None:
+        # Without the reason: the parser's message can quote the value.
         raise IndexUnavailableError(
             "PIPECAT_HUB_DATABASE_URL is not a valid Postgres address. "
-            "Expected postgresql://user:password@host:5432/database"
-        ) from None
+            "Expected postgresql://user:password@host:5432/database, with special "
+            "characters in the password percent-encoded (@ as %40, / as %2F)"
+        )
     return url, describe_database(url)
 
 
@@ -271,8 +311,11 @@ class _BuildReader:
         build: int,
         run: Callable[[sql.Composed, Sequence[Any]], list[tuple[Any, ...]]],
         tokenizer: _Tokenizer,
+        published_at: datetime | None = None,
     ) -> None:
         self.build = build
+        #: Tells builds apart that have the same number, as when the database was made anew.
+        self.version = (build, published_at)
         self._run = run
         self._tokenizer = tokenizer
         self._tables = _names(build)
@@ -481,22 +524,26 @@ class _BuildReader:
         return page
 
 
-def _live_build(conn: _Conn) -> int | None:
-    """The live build, or None when there is none that this version can read."""
+def _live_build(conn: _Conn) -> tuple[int, datetime] | None:
+    """The live build and when it was published, or None when there is none that this
+    version can read."""
     try:
         row = conn.execute(
-            "SELECT b.id FROM pipecat_hub.live l JOIN pipecat_hub.build b ON b.id = l.build"
+            "SELECT b.id, b.published_at FROM pipecat_hub.live l JOIN pipecat_hub.build b ON b.id = l.build"
             " WHERE l.address = %s AND b.format = %s",
             (_ADDRESS, _FORMAT),
         ).fetchone()
     except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
         return None  # nothing was ever written here
-    return None if row is None else int(row[0])
+    return None if row is None else (int(row[0]), row[1])
 
 
 def _configure(conn: _Conn) -> None:
     # Compiling these short queries costs more than running them.
     conn.execute("SET jit = off")
+    # Join in the order written: a keyword search joins one table for each word, and
+    # looking for a better order took 0.6 s for 150 words, against 4 ms to run it.
+    conn.execute("SET join_collapse_limit = 1")
 
 
 class PostgresIndexStore:
@@ -517,12 +564,7 @@ class PostgresIndexStore:
         self._tokenizer = _Tokenizer()
         self._published = False
         try:
-            self._conn: _Conn = psycopg.connect(
-                url,
-                autocommit=True,
-                prepare_threshold=None,
-                connect_timeout=_CONNECT_TIMEOUT_SECS,
-            )
+            self._conn: _Conn = psycopg.connect(url, **_connect_options(url))
         except psycopg.Error as exc:
             raise _unavailable(self.location, exc) from exc
         try:
@@ -537,6 +579,9 @@ class PostgresIndexStore:
     def _prepare(self, reset: bool) -> None:
         conn = self._conn
         _configure(conn)
+        # The server's side too: it holds the lock until it notices that this machine is gone.
+        for name in ("keepalives_idle", "keepalives_interval", "keepalives_count"):
+            conn.execute(f"SET tcp_{name} = {_KEEPALIVE[name]:d}")
         row = conn.execute(
             "SELECT pg_try_advisory_lock(hashtextextended('pipecat_hub:' || %s, 0))", (_ADDRESS,)
         ).fetchone()
@@ -555,6 +600,9 @@ class PostgresIndexStore:
                     f"could not be created: {str(exc).strip()}. Install pgvector on the server, "
                     "then run `CREATE EXTENSION vector` in this database as an administrator."
                 ) from exc
+        # Also looked up first: even with IF NOT EXISTS it needs CREATE on the database.
+        if not conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'pipecat_hub'").fetchone():
+            conn.execute("CREATE SCHEMA pipecat_hub")
         for statement in _SETUP:
             conn.execute(statement)
 
@@ -572,7 +620,11 @@ class PostgresIndexStore:
                 self._drop(build)
         if resumed is not None:
             logger.warning("Continuing an earlier refresh that did not finish")
-        build_id = resumed if resumed is not None else self._create(None if reset else live)
+        build_id = (
+            resumed
+            if resumed is not None
+            else self._create(None if reset or live is None else live[0])
+        )
         self._reader = _BuildReader(build_id, self._run, self._tokenizer)
         self._next_id = int(self._reader.rows("SELECT coalesce(max(id), 0) + 1 FROM {chunk}")[0][0])
         #: As in ``IndexStore``: no skip marker may vouch for missing vectors.
@@ -764,13 +816,17 @@ class PostgresIndexStore:
         """Make this build the live one, in one transaction.
 
         An empty build is refused: a refresh that could not reach its sources
-        must not replace a working index. The build it replaces is kept, because
-        searches may still be reading it; older ones are dropped.
+        must not replace a working index. It is dropped too, so that the next
+        refresh starts from the live build and keeps the records of a source it
+        cannot reach. The build it replaces is kept, because searches may still be
+        reading it; older ones are dropped.
         """
+        build = self._reader.build
         if self._reader.stats()["total"] == 0:
+            with self._using():
+                self._drop(build)
             logger.warning("Nothing was indexed, so the live index was not replaced")
             return
-        build = self._reader.build
         with self._using() as conn:
             for table in _names(build).values():
                 conn.execute(sql.SQL("VACUUM (ANALYZE) {}").format(table))
@@ -863,8 +919,8 @@ class PostgresServingIndex:
         self._data_dir = storage.data_dir
         self._tokenizer = _Tokenizer()
         self._listeners: list[Callable[[], None]] = []
-        self._seen: int | None = None
-        self._counts: dict[str, tuple[int, Any]] = {}
+        self._seen: object = None
+        self._counts: dict[str, tuple[object, Any]] = {}
         self._lock = threading.Lock()
         self._held = threading.local()
         self._closed = False
@@ -875,13 +931,12 @@ class PostgresServingIndex:
             max_size=_POOL_SIZE,
             open=False,
             timeout=_CONNECT_TIMEOUT_SECS,
+            # The pool retries at growing intervals and starts no other attempt
+            # meanwhile. Give up early, so that the next call after an outage connects.
+            reconnect_timeout=_CONNECT_TIMEOUT_SECS,
             configure=_configure,
             check=ConnectionPool.check_connection,
-            kwargs={
-                "autocommit": True,
-                "prepare_threshold": None,
-                "connect_timeout": _CONNECT_TIMEOUT_SECS,
-            },
+            kwargs=_connect_options(url),
         )
         try:
             # Reports why a connection fails; the pool only says that it timed out.
@@ -906,10 +961,10 @@ class PostgresServingIndex:
 
         Raises ``IndexUnavailableError`` with the reason for the caller.
         """
-        build = self._live_reader().build
+        version = self._live_reader().version
         with self._lock:
-            changed = self._seen is not None and self._seen != build
-            self._seen = build
+            changed = self._seen is not None and self._seen != version
+            self._seen = version
         if not changed:
             return
         for listener in self._listeners:
@@ -958,6 +1013,14 @@ class PostgresServingIndex:
             raise IndexUnavailableError(
                 "The Pipecat context index was replaced during this call. Retry it."
             ) from exc
+        except psycopg.errors.InsufficientPrivilege as exc:
+            # Each refresh creates new tables, so a grant on the old ones is not enough.
+            raise IndexUnavailableError(
+                f"The database user may not read the index at {self.location}: "
+                f"{exc.diag.message_primary}. Grant it USAGE on the schema pipecat_hub and "
+                "SELECT on its tables, with default privileges for the tables of later "
+                "refreshes (docs/configuration.md)."
+            ) from exc
         except (psycopg.OperationalError, psycopg.InterfaceError, PoolTimeout) as exc:
             raise _unavailable(self.location, exc) from exc
 
@@ -965,10 +1028,11 @@ class PostgresServingIndex:
         held: _BuildReader | None = getattr(self._held, "reader", None)
         if held is not None:
             return held
-        build = self._with_connection(_live_build)
-        if build is None:
+        live = self._with_connection(_live_build)
+        if live is None:
             raise _not_built(self.location)
-        return _BuildReader(build, self._run, self._tokenizer)
+        build, published_at = live
+        return _BuildReader(build, self._run, self._tokenizer, published_at)
 
     def snapshot(self) -> _Snapshot:
         return _Snapshot(self)
@@ -1003,8 +1067,8 @@ class PostgresServingIndex:
         reader = self._live_reader()
         with self._lock:
             cached = self._counts.get(name)
-        if cached is None or cached[0] != reader.build:
-            cached = (reader.build, count(reader))
+        if cached is None or cached[0] != reader.version:
+            cached = (reader.version, count(reader))
             with self._lock:
                 self._counts[name] = cached
         result: dict[str, _V] = copy.deepcopy(cached[1])
