@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import logging
 from collections.abc import Callable, Set
+from concurrent.futures import Executor
 from typing import Any, TypeVar
 
 from pipecat_context_hub.shared.corpus_hint import (
@@ -42,6 +45,7 @@ async def handle_get_hub_status(
     *,
     configured_repos: Set[str],
     tainted_repos: Set[str],
+    executor: Executor | None = None,
 ) -> str:
     """Return index health metadata: freshness, record counts, commit SHAs, repo coverage.
 
@@ -53,12 +57,24 @@ async def handle_get_hub_status(
     (``config.sources.repo_sets()``, on both front doors). Required, with no
     default, as in ``cli_query._QueryRuntime``. An unreadable per-repo count
     leaves the three repo-status fields empty.
+
+    The index reads run together on one thread of *executor* (the default
+    pool when ``None``).
     """
     # Import here to use the same version string as the server.
     from pipecat_context_hub.server.main import _SERVER_VERSION
 
-    stats: dict[str, Any] = index_store.get_index_stats()
-    metadata: dict[str, str] = index_store.get_all_metadata()
+    def read_index() -> tuple[dict[str, Any], dict[str, str], frozenset[str] | None]:
+        with index_store.one_state():
+            return (
+                index_store.get_index_stats(),
+                index_store.get_all_metadata(),
+                indexed_repos(index_store),
+            )
+
+    stats, metadata, indexed = await asyncio.get_running_loop().run_in_executor(
+        executor, contextvars.copy_context().run, read_index
+    )
 
     duration = _parse(metadata.get("last_refresh_duration_seconds"), float)
     commits_ahead = _parse(metadata.get("indexed_framework_commits_ahead"), int)
@@ -67,8 +83,6 @@ async def handle_get_hub_status(
         # Caller didn't wire a provider — we don't actually know why
         # reranking is off, so leave disabled_reason unset.
         reranker_status = RerankerStatus(enabled=False)
-
-    indexed = indexed_repos(index_store)
 
     output = HubStatusOutput(
         server_version=_SERVER_VERSION,

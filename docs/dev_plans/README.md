@@ -9,6 +9,7 @@
 ## Completed Tasks
 | Date | Type | Name | Status | Assignee | Branch | Plan |
 |---|---|---|---|---|---|---|
+| 2026-12-26 | feature | Stateless HTTP transport for `serve` (opt-in; stdio stays the default), with a search limit and lower reranker memory use | Complete | vr000m | `feature/stateless-http-transport` | `20261226-feature-stateless-http-transport.md` |
 | 2026-11-17 | fix | `search_docs` misses cross-provider additions (speaker diarization, 1.16); document the limitation and add an advisory server-instructions paragraph (no ranking change; table compaction deferred to a follow-up plan) | Complete (PR #170 open; 7 review-gauntlet rounds) | vr000m | `fix/search-docs-cross-provider-recall` | `20261117-fix-search-docs-cross-provider-recall.md` |
 | 2026-11-17 | fix | `check_deprecation` gives no signal for bare member names (e.g. `trigger_user_turn_stopped`); hint with qualified candidates, never assert | Complete (4/4 phases implemented; 6-round review gauntlet run; PR #169 open) | vr000m | `fix/check-deprecation-bare-member-names` | `20261117-fix-check-deprecation-bare-member-names.md` |
 | 2026-11-13 | fix | Raise OpenTelemetry API security floor for CVE-2026-126360 | Complete (PR #165) | vr000m | `fix/opentelemetry-api-cve-2026-126360` | `20261113-fix-opentelemetry-api-cve-2026-126360.md` |

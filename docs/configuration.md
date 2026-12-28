@@ -14,9 +14,17 @@ Part of the [Pipecat Context Hub README](README.md). This file owns the `PIPECAT
 | `PIPECAT_HUB_STALE_AFTER_DAYS` | `7` | Index age (days) after which tool responses carry an `index_staleness` field with a refresh hint. `0` disables |
 | `PIPECAT_HUB_RERANKER_ENABLED` | `1` | Set to `0` to disable cross-encoder reranking |
 | `PIPECAT_HUB_RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Swap reranker model. Allowed: `cross-encoder/ms-marco-MiniLM-L-6-v2` (~91 MB), `cross-encoder/ms-marco-MiniLM-L-12-v2` (~134 MB), `cross-encoder/ms-marco-TinyBERT-L-2-v2` (~18 MB) |
-| `PIPECAT_HUB_IDLE_TIMEOUT_SECS` | `1800` | Idle backstop: exit `serve` if no MCP request arrives for this many seconds. **Auto-disabled** when `serve` has reliable client-death detection (direct-parent launch, or `uv run` with a resolvable grandparent) — it would otherwise reap a warm hub mid-session. Stays armed when detection is unavailable (Windows, parent-watch disabled, unresolved grandparent). Set an explicit value (incl. `0`) to override the auto-decision. |
-| `PIPECAT_HUB_PARENT_WATCH_INTERVAL` | `2.0` | Hidden tuning knob (primarily for tests): poll interval (seconds) for the parent-death watchdog. Floored at `0.1s` when non-zero. Set to `0` to disable the watchdog. |
+| `PIPECAT_HUB_IDLE_TIMEOUT_SECS` | `1800` | stdio only. Idle backstop: exit `serve` if no MCP request arrives for this many seconds. **Auto-disabled** when `serve` has reliable client-death detection (direct-parent launch, or `uv run` with a resolvable grandparent) — it would otherwise reap a warm hub mid-session. Stays armed when detection is unavailable (Windows, parent-watch disabled, unresolved grandparent). Set an explicit value (incl. `0`) to override the auto-decision. |
+| `PIPECAT_HUB_PARENT_WATCH_INTERVAL` | `2.0` | stdio only. Hidden tuning knob (primarily for tests): poll interval (seconds) for the parent-death watchdog. Floored at `0.1s` when non-zero. Set to `0` to disable the watchdog. |
 | `PIPECAT_HUB_WARMUP` | `1` | Pre-warm embedding + cross-encoder at `serve` boot so the first MCP query doesn't pay the cold-start cost on supported POSIX hosts. Set to `0` to skip (faster boot, slower first query). |
+| `PIPECAT_HUB_MAX_CONCURRENT_SEARCHES` | `8` | `serve --transport http` only: search calls running at once, and reranks running at once. At least `1` |
+| `PIPECAT_HUB_SEARCH_WAIT_SECS` | `5` | `serve --transport http` only: seconds a search waits for a free slot before the client is asked to retry. `0` does not wait |
+| `PIPECAT_HUB_SHUTDOWN_WAIT_SECS` | `8` | `serve --transport http` only: seconds from SIGTERM or Ctrl-C to exit, at most, for running calls to finish and the index to close; about one more second can follow for cleanup. `0` exits at once and may leave the index open |
+
+The HTTP transport, address and port are set only by `serve` options (`--transport`,
+`--host`, `--port`, `--allowed-host`), so a config file cannot turn an agent's stdio
+server into an HTTP one. An invalid value of the three variables above is ignored
+with a warning.
 
 See [`.env.example`](../.env.example) for curated repo bundles (by topic and by
 vendor: NVIDIA, Google, AWS, other providers) you can copy into your `.env`, and [`config.toml.example`](../config.toml.example) for the

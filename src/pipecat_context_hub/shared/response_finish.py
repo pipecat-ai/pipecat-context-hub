@@ -1,8 +1,9 @@
-"""The one post-handler step both front doors run on a tool's JSON response.
+"""What both front doors add to a tool's JSON response, in two steps.
 
 MCP's ``call_tool`` (``server/main.py``) and the CLI's ``_invoke``
-(``cli_query.py``) both call :func:`finish_response`, so the two give identical
-JSON by construction. A new post-handler step belongs here, not in either door.
+(``cli_query.py``) both call :func:`read_index_notes` before the tool reads the
+index, and :func:`finish_response` on its result, so the two give identical
+JSON by construction. Anything new to add belongs here, not in either door.
 
 ``shared/`` imports nothing from ``services/`` at runtime; the index store is
 typed under ``TYPE_CHECKING`` only.
@@ -10,11 +11,14 @@ typed under ``TYPE_CHECKING`` only.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Set
+from collections.abc import Set
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from pydantic import BaseModel
+
 from pipecat_context_hub.shared.corpus_hint import attach_corpus_hint, corpus_hint
-from pipecat_context_hub.shared.staleness import annotate_response
+from pipecat_context_hub.shared.staleness import annotate_response, staleness_info
 
 if TYPE_CHECKING:
     from pipecat_context_hub.shared.interfaces import ServingIndex
@@ -23,29 +27,46 @@ if TYPE_CHECKING:
 _UNFINISHED_TOOLS = frozenset({"get_hub_status"})
 
 
-def finish_response(
+@dataclass(frozen=True)
+class IndexNotes:
+    """What a response will say about the index."""
+
+    staleness: dict[str, Any] | None = None
+    hint: dict[str, Any] | None = None
+
+
+def read_index_notes(
     index_store: ServingIndex,
     *,
     tool: str,
-    args: Mapping[str, Any],
-    result_json: str,
+    request: BaseModel,
     configured_repos: Set[str],
     tainted_repos: Set[str],
-) -> tuple[str, dict[str, Any] | None]:
-    """The finished JSON and the corpus hint for one tool call.
+) -> IndexNotes:
+    """The staleness footer and the corpus hint for one tool call. Never raises.
 
-    Computes the corpus hint, adds the staleness footer (``annotate_response``),
-    then attaches the hint. ``get_hub_status`` comes back untouched. The hint
-    is returned too, so the CLI can let its stderr poor-results hint yield to
-    it. Never raises (neither step does).
+    Call it before the tool reads the index. A refresh can finish during the
+    call, and notes read afterwards would describe the new index: results from
+    the old one would then look fresh. Read first, the notes can only be too
+    old, so at worst fresh results carry a note that no longer holds.
+
+    *request* is the parsed input, not the raw arguments, because the hint
+    searches its text and only the input model limits the length of that.
     """
     if tool in _UNFINISHED_TOOLS:
-        return result_json, None
-    hint = corpus_hint(
-        index_store,
-        tool=tool,
-        args=args,
-        configured_repos=configured_repos,
-        tainted_repos=tainted_repos,
+        return IndexNotes()
+    return IndexNotes(
+        staleness=staleness_info(index_store),
+        hint=corpus_hint(
+            index_store,
+            tool=tool,
+            args=request.model_dump(),
+            configured_repos=configured_repos,
+            tainted_repos=tainted_repos,
+        ),
     )
-    return attach_corpus_hint(annotate_response(result_json, index_store), hint), hint
+
+
+def finish_response(result_json: str, notes: IndexNotes) -> str:
+    """*result_json* with *notes* added, footer first. Never raises."""
+    return attach_corpus_hint(annotate_response(result_json, notes.staleness), notes.hint)

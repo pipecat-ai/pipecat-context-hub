@@ -9,7 +9,11 @@ Tests cover:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -19,7 +23,20 @@ import pytest
 
 from pipecat_context_hub.server.main import _SERVER_VERSION
 from pipecat_context_hub.services.index.fts import FTSIndex
+from pipecat_context_hub.services.index.reopening import (
+    REOPEN_PENDING_MESSAGE,
+    ReopeningIndexStore,
+)
+from pipecat_context_hub.services.index.store import IndexStore
+from pipecat_context_hub.shared.config import StorageConfig
+from pipecat_context_hub.shared.index_lock import (
+    REFRESH_IN_PROGRESS_MESSAGE,
+    REFRESH_LOCK,
+    IndexLock,
+    RefreshInProgressError,
+)
 from pipecat_context_hub.shared.types import ChunkedRecord, HubStatusOutput
+from tests.unit._concurrency import WAIT, Gate, until
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -375,6 +392,55 @@ class TestHandleGetHubStatus:
         assert "counts_by_type" in parsed
 
 
+class TestHubStatusReadsOffTheLoop:
+    @pytest.mark.parametrize("own_executor", [True, False])
+    async def test_every_index_read_runs_in_one_worker_thread(self, own_executor: bool):
+        from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
+
+        gate = Gate()
+        threads: list[threading.Thread] = []
+
+        def read(value: Any, *, block: bool = False) -> Any:
+            def run() -> Any:
+                threads.append(threading.current_thread())
+                if block:
+                    gate.block()
+                return value
+
+            return run
+
+        store = MagicMock()
+        store.get_index_stats.side_effect = read(
+            {"total": 0, "counts_by_type": {}, "commit_shas": []}, block=True
+        )
+        store.get_all_metadata.side_effect = read({})
+        store.get_counts_by_repo.side_effect = read({})
+        store.data_dir = Path("/tmp/test")
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="status-test") as executor:
+            task = asyncio.ensure_future(
+                handle_get_hub_status(
+                    {},
+                    store,
+                    configured_repos=frozenset(),
+                    tainted_repos=frozenset(),
+                    executor=executor if own_executor else None,
+                )
+            )
+            try:
+                await until(gate.entered.is_set)
+                assert not gate.finished.is_set()
+            finally:
+                gate.release.set()
+            await asyncio.wait_for(task, WAIT)
+
+        assert len(threads) == 3
+        assert len(set(threads)) == 1
+        assert threads[0] is not threading.current_thread()
+        assert threads[0].name.startswith("status-test") is own_executor
+        assert not gate.timed_out
+
+
 # ---------------------------------------------------------------------------
 # Catalog coverage fields (indexed / configured-no-records / not-indexed groups)
 # ---------------------------------------------------------------------------
@@ -410,6 +476,8 @@ class _StatusStore:
     def __init__(self, counts: Any) -> None:
         self._counts = counts
 
+    one_state = staticmethod(contextlib.nullcontext)
+
     def get_index_stats(self) -> dict[str, Any]:
         return {"total": 0, "counts_by_type": {}, "commit_shas": []}
 
@@ -426,6 +494,7 @@ class _NoCountsStore:
     """Like ``_StatusStore`` but lacking ``get_counts_by_repo`` entirely."""
 
     data_dir = Path("/tmp/hub")
+    one_state = staticmethod(contextlib.nullcontext)
 
     def get_index_stats(self) -> dict[str, Any]:
         return {"total": 0, "counts_by_type": {}, "commit_shas": []}
@@ -450,6 +519,104 @@ async def _status(store: Any, **kwargs: Any) -> HubStatusOutput:
     from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
 
     return HubStatusOutput.model_validate_json(await handle_get_hub_status({}, store, **kwargs))
+
+
+_STATUS_READS = ["get_index_stats", "get_all_metadata", "get_counts_by_repo"]
+
+
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize(
+    "point",
+    ["never", "before", *(f"{when} {read}" for read in _STATUS_READS for when in ("in", "after"))],
+)
+async def test_a_status_describes_one_index_wherever_a_refresh_falls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str, running: bool
+) -> None:
+    """A whole refresh between two reads gave old counts with the new timestamp."""
+    lock = IndexLock(tmp_path / "hub", REFRESH_LOCK, exclusive=True)
+    pending = iter([True])
+
+    def reached(here: str) -> None:
+        if here == point and next(pending, False):
+            lock.acquire()
+            if not running:
+                lock.release()
+
+    opened = iter(range(3))
+
+    def opener() -> Any:
+        number = next(opened)
+        answers: dict[str, dict[str, Any]] = {
+            "get_index_stats": {"total": number, "counts_by_type": {}},
+            "get_all_metadata": {"last_refresh_at": str(number)},
+            "get_counts_by_repo": {f"repo/{number}": 1},
+        }
+        inner = MagicMock()
+        for name, answer in answers.items():
+
+            def read(name: str = name, answer: dict[str, Any] = answer) -> dict[str, Any]:
+                reached(f"in {name}")
+                return answer
+
+            getattr(inner, name).side_effect = read
+        return inner
+
+    store = ReopeningIndexStore(tmp_path / "hub", opener)
+    for name in _STATUS_READS:
+
+        def finished(name: str = name, read: Any = getattr(store, name)) -> Any:
+            answer = read()
+            reached(f"after {name}")
+            return answer
+
+        monkeypatch.setattr(store, name, finished)
+
+    async def states() -> set[str]:
+        output = await _status(store, configured_repos=frozenset(), tainted_repos=frozenset())
+        (repo,) = output.indexed_repos
+        return {str(output.total_records), str(output.last_refresh_at), repo.split("/")[1]}
+
+    try:
+        store.open_now()
+        reached("before")
+        if point == "never":
+            assert await states() == {"0"}
+        elif point == "before" and not running:
+            assert await states() == {"1"}
+        else:
+            with pytest.raises(RefreshInProgressError) as refused:
+                await states()
+            message = REFRESH_IN_PROGRESS_MESSAGE if running else REOPEN_PENDING_MESSAGE
+            assert str(refused.value) == message
+            lock.release()
+            assert await states() == {"1"}, "the retry reads the new index"
+        assert store.close(WAIT), "the reads gave the index back"
+    finally:
+        lock.release()
+
+
+async def test_both_front_doors_give_the_same_status(tmp_path: Path) -> None:
+    config = StorageConfig(data_dir=tmp_path / "hub")
+    index = IndexStore(config, create=True)
+    try:
+        record = _make_record("code", "c1").model_copy(
+            update={"repo": "acme/one", "embedding": [1.0, 0.0]}
+        )
+        await index.upsert([record])
+        index.set_metadata("last_refresh_at", "2026-02-26T10:00:00+00:00")
+        serving = ReopeningIndexStore(config.data_dir, lambda: IndexStore(config))
+        nothing: frozenset[str] = frozenset()
+
+        one_shot = await _status(index, configured_repos=nothing, tainted_repos=nothing)
+        served = await _status(serving, configured_repos=nothing, tainted_repos=nothing)
+
+        assert served == one_shot
+        assert one_shot.total_records == 1
+        assert one_shot.last_refresh_at == "2026-02-26T10:00:00+00:00"
+        assert one_shot.indexed_repos == ["acme/one"]
+        assert serving.close(WAIT)
+    finally:
+        index.close()
 
 
 class TestHubStatusCoverageFields:

@@ -9,9 +9,11 @@ system is offline.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import math
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -43,6 +45,7 @@ class CrossEncoderReranker:
         model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2",
         top_n: int = 20,
         enabled: bool = False,
+        max_concurrent: int | None = None,
     ) -> None:
         if model_name not in _ALLOWED_MODELS:
             logger.warning(
@@ -57,6 +60,13 @@ class CrossEncoderReranker:
         self._model: _CrossEncoderModel | None = None  # Lazy-loaded CrossEncoder instance
         self._available = enabled  # False if model fails to load
         self._lock = threading.Lock()
+        # The cap is the pool's size; ``None`` is the event loop's default pool.
+        # Threads of their own also save memory, because ONNX Runtime keeps
+        # working memory for every thread that has run the model: 8 reranks at
+        # once took 4.1 GB spread over the loop's 88 threads and 1.9 GB on 8.
+        self._threads: ThreadPoolExecutor | None = None
+        if max_concurrent is not None:
+            self._threads = ThreadPoolExecutor(max_concurrent, thread_name_prefix="rerank")
 
     @property
     def enabled(self) -> bool:
@@ -121,7 +131,9 @@ class CrossEncoderReranker:
         """Async cross-encoder reranking. Returns candidates unchanged if disabled."""
         if not self.enabled or not candidates:
             return candidates
-        return await asyncio.to_thread(self._score, candidates, query)
+        return await asyncio.get_running_loop().run_in_executor(
+            self._threads, contextvars.copy_context().run, self._score, candidates, query
+        )
 
     def ensure_model(self) -> None:
         """Pre-download the model (called during ``refresh`` CLI command).

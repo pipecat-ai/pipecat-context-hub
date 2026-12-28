@@ -1,18 +1,28 @@
 """Unit tests for the ONNX Runtime inference backend.
 
 These pin the contracts that make the sentence-transformers → ONNX swap safe:
-repo-id resolution for bare model names, and a cache probe that does not
-mistake a pre-migration cache for a usable one. Neither test loads a model.
+repo-id resolution for bare model names, a cache probe that does not mistake a
+pre-migration cache for a usable one, and separate session settings for the
+embedding model and the reranker.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pytest
 
 from pipecat_context_hub.services.onnx_backend import (
     ONNX_WEIGHTS,
+    OnnxCrossEncoder,
+    OnnxTextEncoder,
+    _OnnxSession,
+    _Topology,
     is_model_cached,
     resolve_repo_id,
 )
@@ -282,3 +292,106 @@ class TestTopologyConfigIsRead:
         with patch("pipecat_context_hub.services.onnx_backend._fetch", side_effect=fake_fetch):
             topology = _load_topology("some/cls-model")
         assert topology.mean_pooling is False
+
+
+_EMBEDDING = "all-MiniLM-L6-v2"
+_RERANKER = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+
+@pytest.fixture
+def ort_session() -> Iterator[MagicMock]:
+    """Build sessions without model files; yields the ``InferenceSession`` mock."""
+    backend = "pipecat_context_hub.services.onnx_backend"
+    topology = _Topology(max_seq_length=256, mean_pooling=True, normalize=True)
+    with (
+        patch(f"{backend}._download", return_value="unused"),
+        patch(f"{backend}._pad_token", return_value="[PAD]"),
+        patch(f"{backend}._load_topology", return_value=topology),
+        patch("tokenizers.Tokenizer"),
+        patch("onnxruntime.InferenceSession") as session,
+    ):
+        yield session
+
+
+def _threads_given_to_ort(session: MagicMock) -> int:
+    return session.call_args.kwargs["sess_options"].intra_op_num_threads
+
+
+class TestSessionSettings:
+    """The reranker is tuned on its own; embedding, and so ``refresh``, is not."""
+
+    @pytest.mark.parametrize(("cpus", "threads"), [(16, 4), (2, 2), (None, 1)])
+    def test_embedding_keeps_batch_32_and_up_to_4_threads(
+        self, ort_session: MagicMock, cpus: int | None, threads: int
+    ):
+        with patch("os.cpu_count", return_value=cpus):
+            encoder = OnnxTextEncoder(_EMBEDDING)
+        assert encoder._backend.batch_size == 32
+        assert encoder._backend.intra_op_threads == threads
+        assert _threads_given_to_ort(ort_session) == threads
+
+    def test_reranker_uses_batch_4_and_up_to_4_threads(self, ort_session: MagicMock):
+        with patch("os.cpu_count", return_value=16):
+            model = OnnxCrossEncoder(_RERANKER)
+        assert model._backend.batch_size == 4
+        assert model._backend.intra_op_threads == 4
+        assert _threads_given_to_ort(ort_session) == 4
+
+    def test_reranker_service_loads_the_model_with_those_settings(self, ort_session: MagicMock):
+        """``serve`` and the CLI reach the model only through this path."""
+        reranker = CrossEncoderReranker(model_name=_RERANKER, enabled=True)
+        with patch("os.cpu_count", return_value=16):
+            reranker.ensure_model()
+        model: Any = reranker._model
+        assert model._backend.batch_size == 4
+        assert model._backend.intra_op_threads == 4
+
+    def test_each_model_keeps_its_own_settings_in_one_process(self, ort_session: MagicMock):
+        with patch("os.cpu_count", return_value=16):
+            model = OnnxCrossEncoder(_RERANKER, batch_size=4, intra_op_threads=1)
+            encoder = OnnxTextEncoder(_EMBEDDING)
+        assert (model._backend.batch_size, model._backend.intra_op_threads) == (4, 1)
+        assert (encoder._backend.batch_size, encoder._backend.intra_op_threads) == (32, 4)
+
+    def test_explicit_reranker_settings_reach_the_session(self, ort_session: MagicMock):
+        model = OnnxCrossEncoder(_RERANKER, batch_size=7, intra_op_threads=3)
+        assert model._backend.batch_size == 7
+        assert _threads_given_to_ort(ort_session) == 3
+
+    def test_none_threads_means_the_session_default(self, ort_session: MagicMock):
+        with patch("os.cpu_count", return_value=16):
+            model = OnnxCrossEncoder(_RERANKER, batch_size=32, intra_op_threads=None)
+        assert model._backend.intra_op_threads == 4
+        assert _threads_given_to_ort(ort_session) == 4
+
+
+class TestBatching:
+    @pytest.mark.parametrize(("batch_size", "expected"), [(4, [4, 4, 1]), (32, [9]), (1, [1] * 9)])
+    def test_predict_chunks_by_the_sessions_batch_size(
+        self, ort_session: MagicMock, batch_size: int, expected: list[int]
+    ):
+        model = OnnxCrossEncoder(_RERANKER, batch_size=batch_size)
+        seen: list[int] = []
+
+        def run(batch: list[tuple[str, str]]) -> tuple[Any, None]:
+            seen.append(len(batch))
+            return np.array([[float(doc)] for _, doc in batch]), None
+
+        with patch.object(model._backend, "run", side_effect=run):
+            scores = model.predict([("q", str(n)) for n in range(9)])
+
+        assert seen == expected
+        assert scores == [float(n) for n in range(9)]
+
+    def test_embedding_still_batches_by_32(self, ort_session: MagicMock):
+        encoder = OnnxTextEncoder(_EMBEDDING)
+        seen: list[int] = []
+
+        def run(_self: _OnnxSession, batch: list[str]) -> tuple[Any, Any]:
+            seen.append(len(batch))
+            return np.ones((len(batch), 1, 2)), np.ones((len(batch), 1))
+
+        with patch.object(_OnnxSession, "run", run):
+            encoder.encode(["text"] * 70)
+
+        assert seen == [32, 32, 6]

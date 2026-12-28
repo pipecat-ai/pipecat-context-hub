@@ -78,6 +78,14 @@ _DEFAULT_PARENT_WATCH_INTERVAL = 2.0
 # misconfigured tiny value from CPU-spinning on os.getppid().
 _PARENT_WATCH_INTERVAL_FLOOR = 0.1
 
+# `serve --transport http` limits.
+_MAX_CONCURRENT_SEARCHES_ENV = "PIPECAT_HUB_MAX_CONCURRENT_SEARCHES"
+_DEFAULT_MAX_CONCURRENT_SEARCHES = 8
+_SEARCH_WAIT_ENV = "PIPECAT_HUB_SEARCH_WAIT_SECS"
+_DEFAULT_SEARCH_WAIT_SECS = 5.0
+_SHUTDOWN_WAIT_ENV = "PIPECAT_HUB_SHUTDOWN_WAIT_SECS"
+_DEFAULT_SHUTDOWN_WAIT_SECS = 8.0
+
 
 def _parse_tainted_refs(raw: str) -> dict[str, list[str]]:
     """Parse org/repo@ref entries from an env var.
@@ -96,6 +104,27 @@ def _parse_tainted_refs(raw: str) -> dict[str, list[str]]:
         refs = parsed.setdefault(repo_slug, [])
         if ref not in refs:
             refs.append(ref)
+    return parsed
+
+
+def _wait_secs(env: str, field: float, default: float) -> float:
+    """A wait in seconds: *env* if finite and at least 0, else the field."""
+    fallback = max(0.0, field) if math.isfinite(field) else default
+    raw = os.environ.get(env, "").strip()
+    if not raw:
+        return fallback
+    try:
+        parsed = float(raw)
+    except ValueError:
+        parsed = math.nan
+    if not (math.isfinite(parsed) and parsed >= 0):
+        logger.warning(
+            "Ignoring invalid %s=%r (need a finite number, at least 0); using %gs",
+            env,
+            raw,
+            fallback,
+        )
+        return fallback
     return parsed
 
 
@@ -287,8 +316,35 @@ class RerankerConfig(BaseModel):
 class ServerConfig(BaseModel):
     """MCP server settings."""
 
-    transport: Literal["stdio"] = Field(
-        default="stdio", description="Transport type (stdio only in v0)."
+    transport: Literal["stdio", "http"] = Field(
+        default="stdio", description="Transport type; `serve --transport` sets it."
+    )
+    host: str = Field(default="127.0.0.1", description="HTTP bind address (`serve --host`).")
+    port: int = Field(default=8000, description="HTTP port (`serve --port`).")
+    allowed_hosts: tuple[str, ...] = Field(
+        default=(), description="HOST[:PORT] values accepted over HTTP (`serve --allowed-host`)."
+    )
+    max_concurrent_searches: int = Field(
+        default=_DEFAULT_MAX_CONCURRENT_SEARCHES,
+        description=(
+            "HTTP only: searches, and reranks, running at once. "
+            "Override via PIPECAT_HUB_MAX_CONCURRENT_SEARCHES."
+        ),
+    )
+    search_wait_secs: float = Field(
+        default=_DEFAULT_SEARCH_WAIT_SECS,
+        description=(
+            "HTTP only: how long a search waits for a slot before it is turned away. "
+            "Override via PIPECAT_HUB_SEARCH_WAIT_SECS. 0 does not wait."
+        ),
+    )
+    shutdown_wait_secs: float = Field(
+        default=_DEFAULT_SHUTDOWN_WAIT_SECS,
+        description=(
+            "HTTP only: how long after a stop signal the process may still run, "
+            "for calls to finish and the index to close. "
+            "Override via PIPECAT_HUB_SHUTDOWN_WAIT_SECS. 0 does not wait."
+        ),
     )
     log_level: str = Field(default="INFO", description="Logging level.")
     idle_timeout_secs: float = Field(
@@ -400,6 +456,40 @@ class ServerConfig(BaseModel):
         if value == 0.0:
             return 0.0
         return max(value, _PARENT_WATCH_INTERVAL_FLOOR)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def effective_max_concurrent_searches(self) -> int:
+        """Resolved search limit: env var > field > default. At least 1."""
+        fallback = max(1, self.max_concurrent_searches)
+        raw = os.environ.get(_MAX_CONCURRENT_SEARCHES_ENV, "").strip()
+        if not raw:
+            return fallback
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 0
+        if parsed < 1:
+            logger.warning(
+                "Ignoring invalid %s=%r (need a whole number, at least 1); using %d",
+                _MAX_CONCURRENT_SEARCHES_ENV,
+                raw,
+                fallback,
+            )
+            return fallback
+        return parsed
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def effective_search_wait_secs(self) -> float:
+        """Resolved search wait: env var > field > default. 0 does not wait."""
+        return _wait_secs(_SEARCH_WAIT_ENV, self.search_wait_secs, _DEFAULT_SEARCH_WAIT_SECS)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def effective_shutdown_wait_secs(self) -> float:
+        """Resolved shutdown wait: env var > field > default. 0 does not wait."""
+        return _wait_secs(_SHUTDOWN_WAIT_ENV, self.shutdown_wait_secs, _DEFAULT_SHUTDOWN_WAIT_SECS)
 
 
 class SourceConfig(BaseModel):

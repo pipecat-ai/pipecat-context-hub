@@ -56,7 +56,7 @@ Retrieval:
 - **Keyword index:** SQLite FTS5 with porter tokenizer
 - **Reranking:** Reciprocal Rank Fusion + code-intent heuristics + cross-encoder
   (enabled by default) + result diversity penalties
-- **Transport:** stdio (MCP JSON-RPC)
+- **Transport:** stdio (default) or stateless HTTP (MCP JSON-RPC)
 
 ### Data Sources
 
@@ -151,6 +151,8 @@ src/pipecat_context_hub/
 └── server/
     ├── main.py                     # MCP server setup
     ├── transport.py                # stdio transport
+    ├── http_transport.py           # stateless HTTP transport, Host rules, shutdown
+    ├── search_limit.py             # cap on concurrent searches (HTTP only)
     └── tools/                      # Per-tool handler modules
 
 dashboard/
@@ -186,7 +188,7 @@ just dashboard-serve     # serve on localhost:8765
 
 ## Benchmarking
 
-Two benchmark modes:
+Benchmarks:
 
 - **Latency** (`tests/benchmarks/test_latency.py`) — component and end-to-end
   latency on a seeded local corpus
@@ -194,6 +196,11 @@ Two benchmark modes:
   result relevance against the current local index
 - **Runtime stability** (`tests/benchmarks/test_runtime_stability.py`) — repeated
   refresh/serve cycles, concurrent retrieval, RSS/thread/FD growth
+- **Rerank settings** (`tests/benchmarks/test_rerank_settings.py`) — reranker
+  batch size and thread count against latency, throughput and memory
+- **HTTP load** (`tests/benchmarks/test_http_load.py`) — starts
+  `serve --transport http` and runs concurrent clients against it, reporting
+  throughput, latency and memory
 
 ```bash
 # Retrieval quality (run after `pipecat-context-hub refresh`)
@@ -201,6 +208,16 @@ just benchmark-quality
 
 # Runtime stability (opt-in soak/leak pass)
 just benchmark-stability
+
+# Reranker settings and HTTP load (need a built index and cached models)
+just benchmark-rerank
+just benchmark-http-load
+
+# Reranker settings: change the seconds per setting (default 3; shorter runs are unreliable)
+PIPECAT_HUB_RERANK_BENCHMARK_SECS=10 just benchmark-rerank
+
+# HTTP load: change the seconds per step and the client counts
+PIPECAT_HUB_HTTP_LOAD_SECS=60 PIPECAT_HUB_HTTP_LOAD_CLIENTS=1,16 just benchmark-http-load
 
 # Persist a versioned report for comparison
 PIPECAT_HUB_BENCHMARK_OUTPUT=artifacts/benchmarks/quality-0.0.16.json just benchmark-quality

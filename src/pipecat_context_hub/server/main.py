@@ -5,14 +5,15 @@ from __future__ import annotations
 import logging
 import re
 import contextlib
+import contextvars
 import asyncio
 from collections.abc import Callable, Set
-from pathlib import Path
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypeVar
 
 from mcp import types
 from mcp.server.lowlevel import Server
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from pipecat_context_hub.server.tools.check_deprecation import (
     handle_check_deprecation,
@@ -20,15 +21,20 @@ from pipecat_context_hub.server.tools.check_deprecation import (
 )
 from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
 from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
-from pipecat_context_hub.services.index.locking import index_lock
+from pipecat_context_hub.server.search_limit import SearchBusyError, SearchLimit
 from pipecat_context_hub.server.dispatch import (
     BASE_TOOLS,
     HUB_STATUS_TOOL_TUPLE,
     get_tool_handler,
     iter_tool_definitions,
+    parse_arguments,
 )
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError, Retriever, ServingIndex
-from pipecat_context_hub.shared.response_finish import finish_response
+from pipecat_context_hub.shared.response_finish import (
+    IndexNotes,
+    finish_response,
+    read_index_notes,
+)
 from pipecat_context_hub.shared.support_links import (
     BUG_REPORT_ISSUE_URL,
     RETRIEVAL_QUALITY_ISSUE_URL,
@@ -48,6 +54,10 @@ _SERVER_VERSION = "0.10.2"
 # Tool name → (description, input schema, handler)
 _BASE_TOOLS = BASE_TOOLS
 _HUB_STATUS_TOOL = HUB_STATUS_TOOL_TUPLE
+
+_SHORT_WORK_THREADS = 4
+
+_T = TypeVar("_T")
 
 
 _UNSUBSTITUTED_PLACEHOLDER = re.compile(r"\{[A-Z][A-Z0-9_]*\}")
@@ -262,6 +272,7 @@ def create_server(
     *,
     configured_repos: Set[str],
     tainted_repos: Set[str],
+    search_limit: SearchLimit | None = None,
 ) -> Server:
     """Create and configure the MCP server with all tool handlers.
 
@@ -283,8 +294,23 @@ def create_server(
     ``get_hub_status`` and the corpus hint compare against them. Required, with
     no default, as in ``cli_query._QueryRuntime``: an empty set would silently
     misclassify every configured repo and let the hint suggest tainted ones.
+
+    *search_limit*, when given, caps how many search tool calls run at once;
+    a call it turns away is answered as a tool error.
     """
+    # Short index, lock and metadata work gets its own threads, so that
+    # searches filling the default pool cannot starve it.
+    short_work = ThreadPoolExecutor(
+        max_workers=_SHORT_WORK_THREADS, thread_name_prefix="hub-short-work"
+    )
+
+    def run_short(func: Callable[[], _T]) -> asyncio.Future[_T]:
+        return asyncio.get_running_loop().run_in_executor(
+            short_work, contextvars.copy_context().run, func
+        )
+
     tool_registry = tuple(iter_tool_definitions(include_hub_status=index_store is not None))
+    search_tools = {definition.name for definition in tool_registry if definition.is_search}
 
     async def list_tools(
         _ctx: Any, _params: types.PaginatedRequestParams | None
@@ -306,29 +332,18 @@ def create_server(
             ]
         )
 
-    async def _finish_response(name: str, args: dict[str, Any], result_json: str) -> str:
-        """``finish_response`` (the step the CLI door shares), in one worker thread.
-
-        Attaches the index_staleness footer and, for search tools, the corpus
-        hint. Skipped for get_hub_status (it *is* the staleness report) by
-        virtue of that branch returning before this is called, and a no-op
-        when no index_store was provided. Best-effort: neither step raises.
-        """
+    def read_notes(name: str, request: BaseModel) -> IndexNotes:
+        """``read_index_notes``, which the CLI door shares. Reads the index, so
+        run it off the event loop. No notes without an *index_store*."""
         if index_store is None:
-            return result_json
-        # Metadata reads acquire the cross-process generation lock.  Keep
-        # that synchronous wait out of the MCP event loop so an in-progress
-        # refresh cannot stall unrelated requests or watchdog progress.
-        finished, _hint = await asyncio.to_thread(
-            finish_response,
+            return IndexNotes()
+        return read_index_notes(
             index_store,
             tool=name,
-            args=args,
-            result_json=result_json,
+            request=request,
             configured_repos=configured_repos,
             tainted_repos=tainted_repos,
         )
-        return finished
 
     async def call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
         # Mark the call in-flight so the idle watchdog treats the whole
@@ -344,12 +359,14 @@ def create_server(
             args = params.arguments or {}
 
             if unavailable_reason is not None:
-                unavailable = unavailable_reason()
+                unavailable = await run_short(unavailable_reason)
                 if unavailable:
                     return types.CallToolResult(
                         content=[types.TextContent(type="text", text=unavailable)],
                         is_error=True,
                     )
+
+            request = parse_arguments(name, args)
 
             # get_hub_status has a different dispatch signature (needs index_store)
             if name == "get_hub_status" and index_store is not None:
@@ -360,6 +377,7 @@ def create_server(
                     status,
                     configured_repos=configured_repos,
                     tainted_repos=tainted_repos,
+                    executor=short_work,
                 )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=result_json)]
@@ -369,40 +387,27 @@ def create_server(
             # indexed framework version as the default for version-relative status.
             if name == "check_deprecation":
                 map_path = getattr(retriever, "_deprecation_map_path", None)
-                # Refresh holds the exclusive generation lock while replacing
-                # records, metadata, and the map. Keep the map load and
-                # provenance read in one shared-generation window so a request
-                # cannot pair a new map with old records (or vice versa).
-                data_dir = getattr(index_store, "data_dir", None)
-                lock = (
-                    # Metadata access synchronizes a long-lived writer store
-                    # when a refresh publishes in place; hold the exclusive
-                    # generation lock for the map + provenance pair so the
-                    # nested accessor can safely reopen before reading.
-                    index_lock(data_dir, exclusive=True)
-                    if isinstance(data_dir, Path)
-                    else contextlib.nullcontext()
-                )
 
-                def load_deprecation_context() -> tuple[Any, str | None]:
-                    with lock:
+                def load_deprecation_context() -> tuple[IndexNotes, Any, str | None]:
+                    # The map belongs to the index: a reopen reloads it.
+                    with (
+                        index_store.one_state()
+                        if index_store is not None
+                        else contextlib.nullcontext()
+                    ):
+                        notes = read_notes(name, request)
                         dep_map = (
                             DeprecationMap.load(map_path)
                             if map_path is not None
                             else getattr(retriever, "deprecation_map", None)
                         )
-                        return dep_map, resolve_framework_version(index_store, dep_map)
+                        return notes, dep_map, resolve_framework_version(index_store, dep_map)
 
-                # Both the lock wait and synchronous metadata/map reads must
-                # run off the event loop; refresh can hold this lock for
-                # several minutes.
-                dep_map, fw_version = await asyncio.to_thread(load_deprecation_context)
+                notes, dep_map, fw_version = await run_short(load_deprecation_context)
                 result_json = await handle_check_deprecation(args, dep_map, fw_version)
                 return types.CallToolResult(
                     content=[
-                        types.TextContent(
-                            type="text", text=await _finish_response(name, args, result_json)
-                        )
+                        types.TextContent(type="text", text=finish_response(result_json, notes))
                     ]
                 )
 
@@ -410,15 +415,18 @@ def create_server(
             if handler is None:
                 raise ValueError(f"Unknown tool: {name}")
 
-            result_json = await handler(args, retriever)
-            return types.CallToolResult(
-                content=[
-                    types.TextContent(
-                        type="text", text=await _finish_response(name, args, result_json)
-                    )
-                ]
-            )
-        except (ValidationError, IndexUnavailableError) as exc:
+            async def answer() -> str:
+                notes = await asyncio.to_thread(read_notes, name, request)
+                result_json = await handler(args, retriever)
+                return await asyncio.to_thread(finish_response, result_json, notes)
+
+            # The notes are inside the limit too, so a drain covers whole calls.
+            if search_limit is not None and name in search_tools:
+                text = await search_limit.run(answer)
+            else:
+                text = await answer()
+            return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
+        except (ValidationError, IndexUnavailableError, SearchBusyError) as exc:
             # IndexUnavailableError: the index became unusable mid-call (e.g. a
             # refresh started); its message tells the agent what to do.
             return types.CallToolResult(

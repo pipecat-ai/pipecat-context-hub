@@ -14,7 +14,7 @@ that client keeps its own MCP server config; `pipecat-context-hub install
 --print-config` prints this exact JSON without writing anything, if you'd
 rather generate it than copy it by hand.
 
-> **Note:** an MCP server is a subprocess the client spawns over stdio — it
+> **Note:** a stdio MCP server is a subprocess the client spawns — it
 > cannot restart *itself*. If you want the hub back after it exits, that is
 > the MCP client's job (most clients respawn on the next request). The hub's
 > contribution is to (a) stay alive for the whole session and (b) exit

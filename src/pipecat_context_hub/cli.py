@@ -7,6 +7,7 @@ subcommands registered from :mod:`pipecat_context_hub.cli_query`.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import hashlib
 import json
@@ -16,7 +17,7 @@ import os
 import shutil
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,7 +30,7 @@ from pipecat_context_hub.cli_install import register_install_command
 from pipecat_context_hub.cli_query import register_query_commands
 from pipecat_context_hub.cli_repos import register_repos_commands, repos_group
 from pipecat_context_hub.shared import env_loading
-from pipecat_context_hub.shared.config import HubConfig
+from pipecat_context_hub.shared.config import HubConfig, ServerConfig
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.repo_access import clone_failure_message
 from pipecat_context_hub.shared.index_lock import (
@@ -63,6 +64,7 @@ from pipecat_context_hub.shared.versioning import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from pipecat_context_hub.server.http_transport import ShutdownSignals
     from pipecat_context_hub.services.index.store import IndexStore
     from pipecat_context_hub.services.ingest.github_ingest import TagNotFoundError
     from pipecat_context_hub.shared.types import ChunkedRecord
@@ -237,6 +239,14 @@ def _require_free_disk(data_dir: Path, *, min_free: int | None = None) -> None:
 _REFRESH_LOCK_ATTEMPTS = 200
 _REFRESH_LOCK_RETRY_DELAY = 0.05
 
+# How long stdio `serve` waits, before it closes the index on exit, for a read that
+# is still running. A read takes milliseconds; the bound is for one that is stuck.
+_SERVE_CLOSE_WAIT_SECS = 5.0
+# The same when a watchdog ends stdio `serve`. Shorter than the 1 s that
+# `server/transport.py` gives this step before it exits without it.
+_WATCHDOG_CLOSE_WAIT_SECS = 0.5
+_INDEX_LEFT_OPEN = "Shutdown: index left open, a call is still using it."
+
 
 class _RefreshLockBusy(click.ClickException):
     """A retry-later refusal: exits 75 (EX_TEMPFAIL) like the query commands."""
@@ -336,7 +346,12 @@ def _debug_probe_enabled(env: dict[str, str] | None = None) -> bool:
     return source.get(env_loading.DEBUG_PROBE_ENV_VAR, "").strip() in _OPT_IN_ENABLED_VALUES
 
 
-def _prewarm_models(embedding_svc: object, cross_encoder: object | None) -> None:
+def _prewarm_models(
+    embedding_svc: object,
+    cross_encoder: object | None,
+    *,
+    stopping: Callable[[], bool] = lambda: False,
+) -> None:
     """Eagerly load retrieval models so the first MCP query is warm.
 
     Far cheaper than it once was: loading through ``sentence_transformers``
@@ -345,7 +360,11 @@ def _prewarm_models(embedding_svc: object, cross_encoder: object | None) -> None
     because it still moves that cost off the first query, and because
     ``PIPECAT_HUB_WARMUP=0`` is a documented escape hatch. Failures are logged
     and swallowed — the lazy-load paths still handle first-query loading.
+
+    *stopping* is asked before each load; once true, nothing more is loaded.
     """
+    if stopping():
+        return
     if not _warmup_enabled():
         _module_logger.info("Model pre-warm skipped: PIPECAT_HUB_WARMUP=0")
         return
@@ -355,7 +374,7 @@ def _prewarm_models(embedding_svc: object, cross_encoder: object | None) -> None
         _module_logger.info("Embedding model pre-warmed in %.1fs", time.monotonic() - warmup_start)
     except Exception:
         _module_logger.exception("Embedding model pre-warm failed; falling back to lazy load")
-    if cross_encoder is not None:
+    if cross_encoder is not None and not stopping():
         ce_start = time.monotonic()
         try:
             cross_encoder.ensure_model()  # type: ignore[attr-defined]
@@ -848,16 +867,146 @@ def _resolve_watch_and_idle_plan(
     return (plan.client_watch_pid, idle_timeout_secs)
 
 
+def _serve_options(command: Callable[..., None]) -> Callable[..., None]:
+    """The options ``serve`` and ``start`` share.
+
+    Every default is ``None`` (or empty), so that an HTTP option given without
+    ``--transport http`` can be told from one left alone.
+    """
+    options = (
+        click.option(
+            "--transport",
+            type=click.Choice(["stdio", "http"]),
+            help="How clients connect.  [default: stdio]",
+        ),
+        click.option(
+            "--host",
+            help="Address to listen on (--transport http only).  [default: 127.0.0.1]",
+        ),
+        click.option(
+            "--port",
+            type=click.IntRange(1, 65535),
+            help="Port to listen on (--transport http only).  [default: 8000]",
+        ),
+        click.option(
+            "--allowed-host",
+            "allowed_hosts",
+            multiple=True,
+            metavar="HOST[:PORT]",
+            help=(
+                "Host header to accept (--transport http only; repeatable). "
+                "Needed to listen on a non-loopback address."
+            ),
+        ),
+    )
+    for option in reversed(options):
+        command = option(command)
+    return command
+
+
+def _resolve_http_settings(
+    server: ServerConfig,
+    transport: str | None,
+    host: str | None,
+    port: int | None,
+    allowed_hosts: tuple[str, ...],
+) -> ServerConfig:
+    """Apply the ``serve`` options to *server*, refusing combinations that cannot work."""
+    transport = transport or server.transport
+    if transport != "http":
+        given = [
+            name
+            for name, is_given in (
+                ("--host", host is not None),
+                ("--port", port is not None),
+                ("--allowed-host", bool(allowed_hosts)),
+            )
+            if is_given
+        ]
+        if given:
+            raise click.ClickException(
+                f"{', '.join(given)} only applies to the HTTP server: add --transport http."
+            )
+        return server
+
+    from pipecat_context_hub.server.http_transport import bind_error, parse_allowed_host
+
+    host = server.host if host is None else host
+    try:
+        allowed = tuple(map(parse_allowed_host, allowed_hosts or server.allowed_hosts))
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    problem = bind_error(host, allowed, exposed=())
+    if problem:
+        raise click.ClickException(problem)
+    return server.model_copy(
+        update={
+            "transport": transport,
+            "host": host,
+            "port": server.port if port is None else port,
+            "allowed_hosts": allowed,
+        }
+    )
+
+
 @main.command()
+@_serve_options
 @click.pass_context
-def serve(ctx: click.Context) -> None:
-    """Start the MCP server (stdio transport)."""
+def serve(
+    ctx: click.Context,
+    transport: str | None,
+    host: str | None,
+    port: int | None,
+    allowed_hosts: tuple[str, ...],
+) -> None:
+    """Start the MCP server (stdio by default, or HTTP).
+
+    With --transport http, MCP is served at /mcp over stateless HTTP. The
+    endpoint has no authentication.
+    """
     # Capture PPID at the very top — before IndexStore/embedding/reranker
     # construction, which can take several seconds. If the client dies
     # during that startup window, os.getppid() has already flipped to 1
     # by the time run_stdio() snapshots it, and the watchdog would lock
     # in the already-reparented PID and never fire.
     _original_ppid = os.getppid()
+
+    config: HubConfig = ctx.obj["config"]
+    logger = logging.getLogger(__name__)
+    config = config.model_copy(
+        update={
+            "server": _resolve_http_settings(config.server, transport, host, port, allowed_hosts)
+        }
+    )
+
+    # HTTP: claim the port and take over the signals before the slow startup.
+    signals: ShutdownSignals | None = None
+    binding: HttpBinding | None = None
+    if config.server.transport == "http":
+        from pipecat_context_hub.server.http_transport import (
+            BindError,
+            HttpBinding,
+            ShutdownSignals,
+            bind,
+        )
+
+        try:
+            binding = bind(config.server.host, config.server.port, config.server.allowed_hosts)
+        except BindError as exc:
+            raise click.ClickException(str(exc)) from exc
+        ctx.call_on_close(binding.close)
+        # Until here the default signal handling applies: the sockets are bound, but
+        # no model or index is open. HTTP ends in os._exit, which skips click's
+        # cleanup and `finally`: what must also run then needs `atexit`.
+        signals = ShutdownSignals(config.server.effective_shutdown_wait_secs)
+        signals.install()
+        ctx.call_on_close(signals.uninstall)
+        # Only now, because writing to stderr can block.
+        if binding.exposed:
+            logger.warning(
+                "Listening on a non-loopback address. The endpoint has no authentication: "
+                "anyone who can reach it can use this server."
+            )
 
     # Quiet, offline-first model loading (must precede the heavy imports):
     # skips huggingface_hub's network revalidation of already-cached models
@@ -870,14 +1019,13 @@ def serve(ctx: click.Context) -> None:
     quiet_model_loading()
 
     from pipecat_context_hub.server.main import create_server
+    from pipecat_context_hub.server.search_limit import SearchLimit
     from pipecat_context_hub.server.transport import serve_stdio
     from pipecat_context_hub.services.embedding import EmbeddingService
     from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
     from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
     from pipecat_context_hub.shared.tracking import IdleTracker
 
-    config: HubConfig = ctx.obj["config"]
-    logger = logging.getLogger(__name__)
     logger.info("Starting server with transport=%s", config.server.transport)
     _log_serve_cwd()
     if _debug_probe_enabled():
@@ -888,9 +1036,11 @@ def serve(ctx: click.Context) -> None:
     # leave `uv` reparented to PID 1 (unresolvable) by the time startup
     # finishes, so the grandparent watch would never be installed. See
     # _resolve_watch_and_idle_plan.
-    client_watch_pid, idle_timeout_secs = _resolve_watch_and_idle_plan(
-        config, _original_ppid, logger
-    )
+    # An HTTP server belongs to no one client, so it has no watchdogs.
+    if signals is None:
+        client_watch_pid, idle_timeout_secs = _resolve_watch_and_idle_plan(
+            config, _original_ppid, logger
+        )
 
     # Advertise this server so a concurrent `refresh` can warn about it.
     # Best-effort: a lock failure must never stop the server from starting.
@@ -898,6 +1048,8 @@ def serve(ctx: click.Context) -> None:
         serve_lock = IndexLock(config.storage.data_dir, SERVE_LOCK, exclusive=False)
         serve_lock.acquire(attempts=5)
         ctx.call_on_close(serve_lock.release)
+        if signals is not None:
+            atexit.register(serve_lock.release)
     except (IndexLockedError, OSError):
         logger.debug("Could not take the serve lock; refresh won't see this server", exc_info=True)
 
@@ -957,6 +1109,7 @@ def serve(ctx: click.Context) -> None:
     # hinders the `refresh --reset-index` recovery path.
     try:
         embedding_svc = EmbeddingService(config.embedding)
+        search_slots = None if signals is None else config.server.effective_max_concurrent_searches
 
         # Optional cross-encoder reranker (env var or config). The config/cache
         # decision (and the operator's raw requested_model, surfaced by
@@ -973,6 +1126,7 @@ def serve(ctx: click.Context) -> None:
                 model_name=active_model,
                 top_n=config.reranker.top_n,
                 enabled=True,
+                max_concurrent=search_slots,
             )
             logger.info("Cross-encoder reranker enabled: %s", active_model)
 
@@ -1003,7 +1157,11 @@ def serve(ctx: click.Context) -> None:
                 hint,
             )
 
-        _prewarm_models(embedding_svc, cross_encoder)
+        _prewarm_models(
+            embedding_svc,
+            cross_encoder,
+            stopping=lambda: signals is not None and signals.requested,
+        )
 
         def _reranker_status() -> RerankerStatus:
             """Compute live reranker status at get_hub_status query time."""
@@ -1045,7 +1203,12 @@ def serve(ctx: click.Context) -> None:
         _load_deprecation_map()
         index_store.add_open_listener(_load_deprecation_map)
 
-        idle_tracker = IdleTracker()
+        idle_tracker = IdleTracker() if signals is None else None
+        search_limit = (
+            None
+            if search_slots is None
+            else SearchLimit(search_slots, config.server.effective_search_wait_secs)
+        )
         configured_repos, tainted_repos = config.sources.repo_sets()
 
         server = create_server(
@@ -1057,7 +1220,21 @@ def serve(ctx: click.Context) -> None:
             unavailable_reason=index_store.unavailable_reason,
             configured_repos=configured_repos,
             tainted_repos=tainted_repos,
+            search_limit=search_limit,
         )
+
+        if signals is not None and search_limit is not None and binding is not None:
+            from pipecat_context_hub.server.http_transport import serve_http
+
+            # Does not return: it closes the index and ends the process.
+            serve_http(
+                server,
+                binding=binding,
+                search_limit=search_limit,
+                index_store=index_store,
+                signals=signals,
+            )
+            return
 
         def _close_index_store_on_watchdog_shutdown() -> None:
             """Release index handles on any watchdog-triggered shutdown.
@@ -1068,10 +1245,12 @@ def serve(ctx: click.Context) -> None:
             A single-shot guard in `run_stdio` ensures at most one
             invocation. Since `os._exit(0)` then skips the outer
             `finally`, closing the store here keeps Chroma's SQLite
-            WAL / FTS handles from leaking on abrupt exit.
+            WAL / FTS handles from leaking on abrupt exit. An index that a
+            read still uses is left open, as on every other exit.
             """
             try:
-                index_store.close()
+                if not index_store.close(wait_secs=_WATCHDOG_CLOSE_WAIT_SECS):
+                    logger.warning(_INDEX_LEFT_OPEN)
             except Exception:
                 logger.exception("Failed to close index store on watchdog shutdown")
 
@@ -1090,14 +1269,19 @@ def serve(ctx: click.Context) -> None:
             exit_on_watchdog_shutdown=True,
         )
     finally:
-        index_store.close()
+        # The server's short-work threads outlive its event loop, so a read may
+        # still be using the index here. Python waits for them before it exits, so
+        # one that outlasts this wait is left to finish, with the index open.
+        if not index_store.close(wait_secs=_SERVE_CLOSE_WAIT_SECS):
+            logger.warning(_INDEX_LEFT_OPEN)
 
 
 @main.command()
+@_serve_options
 @click.pass_context
-def start(ctx: click.Context) -> None:
+def start(ctx: click.Context, /, **options: Any) -> None:
     """Start the MCP server (alias for `serve`)."""
-    ctx.invoke(serve)
+    ctx.invoke(serve, **options)
 
 
 class _PinPreflightWriter:

@@ -1663,7 +1663,7 @@ class TestCorpusHintCli(_HintCatalogMixin):
 
     def test_get_code_snippet_path_alone_never_hints(self, tmp_path: Path) -> None:
         result = _run_hinted(
-            ["get-code-snippet", "--path", "src/acme/service.py"],
+            ["get-code-snippet", "--path", "src/acme/service.py", "--line-start", "1"],
             _hint_store({}),
             tmp_path,
             handler_target=(

@@ -11,9 +11,6 @@ resolution-markers = [
     "(python_full_version < '3.12' and sys_platform == 'emscripten') or (python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32')",
 ]
 
-[manifest]
-constraints = [{ name = "starlette", specifier = ">=1.0.1" }]
-
 [[package]]
 name = "annotated-doc"
 version = "0.0.4"
@@ -1866,6 +1863,7 @@ dependencies = [
     { name = "click" },
     { name = "cryptography" },
     { name = "gitpython" },
+    { name = "h11" },
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "mcp" },
@@ -1874,10 +1872,12 @@ dependencies = [
     { name = "opentelemetry-api" },
     { name = "packaging" },
     { name = "pydantic" },
+    { name = "starlette" },
     { name = "tokenizers" },
     { name = "tomlkit" },
     { name = "tree-sitter" },
     { name = "tree-sitter-typescript" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
@@ -1905,9 +1905,10 @@ requires-dist = [
     { name = "click", specifier = ">=8.0,<9.0" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "gitpython", specifier = ">=3.2.1,<4.0" },
+    { name = "h11", specifier = ">=0.16,<1.0" },
     { name = "httpx", specifier = ">=0.27,<1.0" },
     { name = "huggingface-hub", specifier = ">=0.20,<2.0" },
-    { name = "mcp", specifier = ">=2.0,<3.0" },
+    { name = "mcp", specifier = ">=2.2,<3.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10,<2.0" },
     { name = "numpy", specifier = ">=1.24,<3.0" },
     { name = "onnxruntime", specifier = ">=1.17,<2.0" },
@@ -1917,11 +1918,13 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3,<10.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=1.0,<2.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5,<1.0" },
+    { name = "starlette", specifier = ">=1.3.1,<2.0" },
     { name = "tokenizers", specifier = ">=0.15,<1.0" },
     { name = "tomlkit", specifier = ">=0.15.2,<1.0" },
     { name = "tree-sitter", specifier = ">=0.25,<1.0" },
     { name = "tree-sitter-typescript", specifier = ">=0.23,<1.0" },
     { name = "typer", marker = "extra == 'dev'", specifier = ">=0.20.0,<1" },
+    { name = "uvicorn", specifier = ">=0.31.1,<1.0" },
 ]
 provides-extras = ["dev"]
 

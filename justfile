@@ -29,6 +29,17 @@ benchmark-stability-report out="artifacts/benchmarks/runtime-stability.json":
 benchmark-perf-report out="artifacts/benchmarks/chromadb-perf.json":
     PIPECAT_HUB_ENABLE_PERF_BENCHMARK=1 PIPECAT_HUB_PERF_OUTPUT={{out}} uv run pytest tests/benchmarks/test_chromadb_perf.py -m benchmark -v -s
 
+# Optional: PIPECAT_HUB_RERANK_BENCHMARK_SECS (seconds per setting, default 3).
+# Compare reranker batch sizes and thread counts (needs a built index and cached models)
+benchmark-rerank:
+    PIPECAT_HUB_ENABLE_RERANK_BENCHMARK=1 uv run pytest tests/benchmarks/test_rerank_settings.py -m benchmark -v -s
+
+# Optional: PIPECAT_HUB_HTTP_LOAD_SECS (seconds per step, default 20) and
+# PIPECAT_HUB_HTTP_LOAD_CLIENTS (client counts, default 1,4,16,100).
+# Load-test `serve --transport http` (needs a built index and cached models)
+benchmark-http-load:
+    PIPECAT_HUB_ENABLE_HTTP_LOAD_BENCHMARK=1 uv run pytest tests/benchmarks/test_http_load.py -m benchmark -v -s
+
 # Lint with ruff
 lint:
     uv run ruff check src/ tests/

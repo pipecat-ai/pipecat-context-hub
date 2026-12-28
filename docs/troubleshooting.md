@@ -110,7 +110,7 @@ Part of the [Pipecat Context Hub README](README.md).
   `refresh --force --reset-index` if the error message mentions a failed
   open) and try again. This is deliberate: prior versions started anyway
   and MCP clients hung on every query.
-- **Stale `serve` processes** — `serve` polls its parent PID every 2s
+- **Stale `serve` processes** — over stdio, `serve` polls its parent PID every 2s
   and exits cleanly when the MCP client disappears (look for
   `Shutting down: parent_died original_ppid=… current_ppid=1` in the
   trace). Under `uv run` (where the immediate parent is `uv`, not the
@@ -118,7 +118,8 @@ Part of the [Pipecat Context Hub README](README.md).
   `Shutting down: client_died client_pid=…`. If you still see orphans
   (older versions, an unrecognized lingering launcher, or Windows where
   the watchdog is disabled), `pkill -f "pipecat-context-hub serve"` is
-  safe to run between sessions.
+  safe to run between sessions. It also stops an HTTP server, which has no
+  watchdog and is meant to keep running.
 - **`Idle watchdog disabled: watching … for client exit` on boot** —
   this `INFO` line is expected and benign. It means `serve` has reliable
   client-death detection (direct parent, or `uv`/`uvx`/`poetry`/… with a
@@ -155,6 +156,35 @@ Part of the [Pipecat Context Hub README](README.md).
   configured but have no records, so run `refresh` and check its log for a
   failed clone (for a private repo, see "Private repos" in
   [configuration.md](configuration.md)).
+
+## HTTP server (`serve --transport http`)
+
+The options and limits are in [the command-line guide](cli.md#serving-over-http).
+
+- **`Cannot listen on '…' port …`** — something else uses the address, often an
+  earlier hub. Stop it or pass another `--port`.
+- **`Another server took the port while this one was starting.`** — two hubs
+  were started on one port at about the same time. Keep one.
+- **`Refusing to listen on '…'`** — the address is not a loopback one. Add
+  `--allowed-host`, or bind `127.0.0.1`. For `localhost`, the message shows the
+  network address that this machine's name lookup gives.
+- **A client gets 400** — the request repeats its `Host` header, its
+  headers are too long (over 64 KiB), or it is not valid HTTP or MCP.
+- **A client gets 421** — its `Host` header is not listed, or not valid. Pass the host name the
+  client uses (behind a proxy, the public one) with `--allowed-host`.
+- **A client gets 403** — the request has an `Origin` header that is not listed,
+  not valid or repeated, as when a web page on another host calls the hub.
+- **A tool returns `The Pipecat context hub is busy`** — every search slot stayed
+  taken for the whole search wait. Retry; if it happens often, see the search
+  settings in [configuration.md](configuration.md).
+- **A client stops connecting after `install`** — `install` replaced its HTTP
+  entry with a stdio one. Add the URL again.
+- **Ctrl-C does not stop it at once** — it is waiting for running calls or for
+  models to load, for at most the shutdown wait. Press Ctrl-C again after a second
+  to exit now.
+- **`Shutdown: index left open, the shutdown wait ran out.`** — a call, the
+  startup or the index close outlasted the shutdown wait, so the process exited
+  without closing the index. The server only reads the index, so nothing is lost.
 
 ## Windows
 

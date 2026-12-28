@@ -428,7 +428,8 @@ def _invoke(ctx: click.Context, tool: str, args: dict[str, Any], *, needs_embedd
     """
     from pydantic import ValidationError
 
-    from pipecat_context_hub.shared.response_finish import finish_response
+    from pipecat_context_hub.server.dispatch import parse_arguments
+    from pipecat_context_hub.shared.response_finish import finish_response, read_index_notes
 
     _quiet_query_logging(ctx)
     quiet_model_loading()
@@ -439,6 +440,16 @@ def _invoke(ctx: click.Context, tool: str, args: dict[str, Any], *, needs_embedd
     cleaned = {k: v for k, v in args.items() if v is not None and v != () and v != []}
     with _query_runtime(config, needs_embeddings=needs_embeddings) as runtime:
         try:
+            request = parse_arguments(tool, cleaned)
+            # The same corpus hint and staleness footer the MCP door adds, from the
+            # one shared step (status excluded: it *is* the staleness report).
+            notes = read_index_notes(
+                runtime.index_store,
+                tool=tool,
+                request=request,
+                configured_repos=runtime.configured_repos,
+                tainted_repos=runtime.tainted_repos,
+            )
             result = _dispatch(tool, cleaned, runtime)
         except (ValidationError, ValueError) as exc:
             echo(f"Error: {exc}", err=True)
@@ -471,20 +482,10 @@ def _invoke(ctx: click.Context, tool: str, args: dict[str, Any], *, needs_embedd
         reranker_uncached = _maybe_warn_reranker_not_cached(
             needs_embeddings, runtime.reranker_status
         ) or _maybe_warn_reranker_load_failed(needs_embeddings, runtime.cross_encoder)
-        # The same corpus hint and staleness footer the MCP door attaches, from
-        # the one shared step (status excluded: it *is* the staleness report).
-        # Inside the runtime block: the store must still be open to read its
-        # metadata. The poor-results stderr hint yields to a corpus hint: a
-        # vendor miss gets one hint, not two.
-        result, hint = finish_response(
-            runtime.index_store,
-            tool=tool,
-            args=cleaned,
-            result_json=result,
-            configured_repos=runtime.configured_repos,
-            tainted_repos=runtime.tainted_repos,
-        )
-        if hint is None:
+        result = finish_response(result, notes)
+        # The poor-results stderr hint yields to a corpus hint: a vendor miss
+        # gets one hint, not two.
+        if notes.hint is None:
             _maybe_warn_poor_results(
                 tool, needs_embeddings, payload, reranker_uncached=reranker_uncached
             )

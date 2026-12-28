@@ -112,8 +112,11 @@ jobs:
         # everywhere; its uid/mode/symlink rows are marked POSIX-only, as Windows
         # has no such permission bits. test_cli_repos.py builds its golden
         # consulted-cwd line from `Path` at runtime, and its uid/mode rows skip
-        # when `os.name != "posix"`. tests/integration/ is still excluded (its serve tests use
-        # POSIX-only select() on pipes); Linux CI runs everything.
+        # when `os.name != "posix"`. test_http_transport.py binds loopback sockets, and
+        # its index is a stub. It sends signals only with signal.raise_signal, in a
+        # child process or (one test) in the pytest process with its own handlers
+        # installed, which works on Windows. tests/integration/ is still excluded
+        # (its serve tests use POSIX-only select() on pipes); Linux CI runs everything.
         run: >-
           uv run pytest -v
           tests/unit/test_metadata_types.py
@@ -129,6 +132,7 @@ jobs:
           tests/unit/test_corpus_hint.py
           tests/unit/test_check_repo_catalog.py
           tests/unit/test_curate_repo_catalog.py
+          tests/unit/test_http_transport.py
 
   security:
     name: Security
@@ -159,7 +163,7 @@ jobs:
         # /api/v2/.../collections endpoint with a malicious model repo and
         # trust_remote_code=true. Affects 1.0.0-1.5.9 with no fixed release yet
         # (1.5.9 is the latest 1.x). Unreachable here: the hub runs the embedded
-        # PersistentClient only (no server, no HTTP endpoint, no listener) and
+        # PersistentClient only (no ChromaDB server or endpoint) and
         # never uses chromadb's embedding functions / trust_remote_code.
         #
         # The two torch advisories previously ignored here (PYSEC-2026-139 /

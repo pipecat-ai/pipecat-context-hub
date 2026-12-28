@@ -76,6 +76,14 @@ _CROSS_ENCODER_MAX_SEQ = 512
 # ingest batches without measurably affecting throughput.
 _BATCH_SIZE = 32
 
+# The reranker's own batch size and thread count, kept apart from the embedding
+# settings so that tuning it cannot change how ``refresh`` embeds. Batches of 4
+# pad less than batches of 32: about a third of the peak memory, and faster.
+# ``None`` means the session default; one thread slowed a single search by more
+# than 10% (``just benchmark-rerank``).
+_CROSS_ENCODER_BATCH_SIZE = 4
+_CROSS_ENCODER_THREADS: int | None = None
+
 
 def _pinned_revision(repo_id: str) -> str | None:
     """Return the immutable revision ``repo_id`` is pinned to, or ``None``.
@@ -278,11 +286,22 @@ def _load_topology(repo_id: str) -> _Topology:
 class _OnnxSession:
     """Shared tokenizer + ONNX session setup for both model kinds."""
 
-    def __init__(self, repo_id: str, max_length: int) -> None:
+    def __init__(
+        self,
+        repo_id: str,
+        max_length: int,
+        *,
+        batch_size: int = _BATCH_SIZE,
+        intra_op_threads: int | None = None,
+    ) -> None:
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
         self._repo_id = repo_id
+        self.batch_size = batch_size
+        self.intra_op_threads = (
+            min(4, os.cpu_count() or 1) if intra_op_threads is None else intra_op_threads
+        )
         tokenizer: Any = Tokenizer.from_file(_download(repo_id, _TOKENIZER))
         tokenizer.enable_truncation(max_length=max_length)
 
@@ -297,14 +316,15 @@ class _OnnxSession:
 
         # Cap intra-op threads rather than letting ORT scale to every core: the
         # hub shares a developer machine with an editor and language servers,
-        # and ORT's default fans out wide enough to hurt. Measured on an
-        # 18-core M-series (median, batch of 32): 1 thread 13.8ms, 2 threads
-        # 16.4ms, 4 threads 9.5ms, all cores 10.2ms — while single-query
-        # latency is flat at ~0.85ms across all settings. Four is the knee, and
-        # it beats the sentence-transformers/torch backend it replaced
-        # (18.9ms for a batch of 64 vs 15.4ms here).
+        # and ORT's default fans out wide enough to hurt. The default of at most
+        # four comes from the embedding model, measured on an 18-core M-series
+        # (median, batch of 32): 1 thread 13.8ms, 2 threads 16.4ms, 4 threads
+        # 9.5ms, all cores 10.2ms — while single-query latency is flat at
+        # ~0.85ms across all settings. Four is the knee. Those figures say
+        # nothing about the cross-encoder, whose own count
+        # (``_CROSS_ENCODER_THREADS``) is unset, so it gets the same default.
         options = ort.SessionOptions()
-        options.intra_op_num_threads = min(4, os.cpu_count() or 1)
+        options.intra_op_num_threads = self.intra_op_threads
         self._session = ort.InferenceSession(
             _download(repo_id, ONNX_WEIGHTS),
             sess_options=options,
@@ -376,17 +396,29 @@ class OnnxCrossEncoder:
     to that output, so stored scores are unchanged by this swap.
     """
 
-    def __init__(self, model_name: str) -> None:
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        batch_size: int = _CROSS_ENCODER_BATCH_SIZE,
+        intra_op_threads: int | None = _CROSS_ENCODER_THREADS,
+    ) -> None:
         self._repo_id = resolve_repo_id(model_name)
-        self._backend = _OnnxSession(self._repo_id, _CROSS_ENCODER_MAX_SEQ)
+        self._backend = _OnnxSession(
+            self._repo_id,
+            _CROSS_ENCODER_MAX_SEQ,
+            batch_size=batch_size,
+            intra_op_threads=intra_op_threads,
+        )
 
     def predict(self, sentences: list[tuple[str, str]]) -> list[float]:
         """Score query/document pairs, returning one raw logit per pair."""
         if not sentences:
             return []
         scores: list[float] = []
-        for start in range(0, len(sentences), _BATCH_SIZE):
-            logits, _ = self._backend.run(sentences[start : start + _BATCH_SIZE])
+        batch_size = self._backend.batch_size
+        for start in range(0, len(sentences), batch_size):
+            logits, _ = self._backend.run(sentences[start : start + batch_size])
             scores.extend(float(value) for value in np.asarray(logits).reshape(-1))
         return scores
 

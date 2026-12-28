@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import pytest
 from click.testing import CliRunner
+from mcp import types
 
 from pipecat_context_hub.cli import main
+from pipecat_context_hub.server.main import create_server
+from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.staleness import annotate_response, staleness_info
 
@@ -22,6 +29,21 @@ def _store_refreshed_days_ago(days: float) -> MagicMock:
     store.get_all_metadata.return_value = {"last_refresh_at": refreshed.isoformat()}
     store.get_index_stats.return_value = {"total": 10, "counts_by_type": {"doc": 10}}
     return store
+
+
+def _call_mcp(store: Any, tool: str) -> str:
+    retriever = MagicMock()
+    retriever.deprecation_map = None
+    retriever._deprecation_map_path = "map.json"
+    server = create_server(
+        retriever, store, configured_repos=frozenset(), tainted_repos=frozenset()
+    )
+    entry = server.get_request_handler("tools/call")
+    assert entry is not None
+    params = types.CallToolRequestParams(name=tool, arguments={"symbol": "X", "query": "X"})
+    call: Any = entry.handler(cast(Any, None), params)
+    result = asyncio.run(call)
+    return str(result.content[0].text)
 
 
 class TestStalenessInfo:
@@ -78,40 +100,38 @@ class TestStalenessInfo:
         assert staleness_info(_store_refreshed_days_ago(1)) is None
         assert staleness_info(_store_refreshed_days_ago(365)) is not None
 
+    def test_store_errors_mean_unknown(self):
+        store = MagicMock()
+        store.get_all_metadata.side_effect = RuntimeError("boom")
+        assert staleness_info(store) is None
+
+    def test_index_unavailable_is_skipped_quietly(self, caplog):
+        """A refresh starting just before the read is an expected race: nothing
+        is logged as an error."""
+        store = MagicMock()
+        store.get_all_metadata.side_effect = IndexUnavailableError("retry in 60-120 seconds")
+        with caplog.at_level("WARNING", logger="pipecat_context_hub.shared.staleness"):
+            assert staleness_info(store) is None
+        assert caplog.records == []
+
 
 class TestAnnotateResponse:
     def test_stale_injects_field(self):
-        out = annotate_response('{"hits": []}', _store_refreshed_days_ago(21))
-        payload = json.loads(out)
+        info = staleness_info(_store_refreshed_days_ago(21))
+        payload = json.loads(annotate_response('{"hits": []}', info))
         assert payload["hits"] == []
         assert payload["index_staleness"]["age_days"] >= 20
 
     def test_fresh_returns_input_unchanged(self):
         raw = '{"hits": []}'
-        assert annotate_response(raw, _store_refreshed_days_ago(1)) is raw
+        assert annotate_response(raw, None) is raw
 
-    def test_non_object_payload_unchanged(self):
-        raw = "[1, 2, 3]"
-        assert annotate_response(raw, _store_refreshed_days_ago(21)) == raw
-
-    def test_store_errors_never_break_the_response(self):
-        store = MagicMock()
-        store.get_all_metadata.side_effect = RuntimeError("boom")
-        raw = '{"hits": []}'
-        assert annotate_response(raw, store) == raw
-
-    def test_index_unavailable_is_skipped_quietly(self, caplog):
-        """A refresh starting between the handler and the footer is an expected
-        race: the response survives and nothing is logged as an error."""
-        store = MagicMock()
-        store.get_all_metadata.side_effect = IndexUnavailableError("retry in 60-120 seconds")
-        raw = '{"hits": []}'
-        with caplog.at_level("WARNING", logger="pipecat_context_hub.shared.staleness"):
-            assert annotate_response(raw, store) == raw
-        assert caplog.records == []
+    @pytest.mark.parametrize("raw", ["[1, 2, 3]", "not JSON"])
+    def test_other_payloads_are_unchanged(self, raw):
+        assert annotate_response(raw, {"age_days": 21}) == raw
 
     def test_no_parsed_shortcut_parameter(self):
-        """``annotate_response`` takes exactly ``(result_json, index_store)``.
+        """``annotate_response`` takes exactly ``(result_json, staleness)``.
 
         A prior revision accepted an optional ``parsed=`` dict so the CLI
         could skip a second ``json.loads`` of a string it had already
@@ -126,7 +146,7 @@ class TestAnnotateResponse:
         import inspect
 
         params = inspect.signature(annotate_response).parameters
-        assert list(params) == ["result_json", "index_store"]
+        assert list(params) == ["result_json", "staleness"]
 
 
 class TestBothFrontDoors:
@@ -158,32 +178,83 @@ class TestBothFrontDoors:
         assert "index_staleness" not in json.loads(result.stdout)
 
     def test_mcp_response_carries_footer_when_stale(self):
-        import asyncio
-
-        from pipecat_context_hub.server import main as server_main
-
-        store = _store_refreshed_days_ago(21)
-        retriever = MagicMock()
-        retriever.deprecation_map = None
-
-        async def run() -> str:
-            server = server_main.create_server(
-                retriever, store, configured_repos=frozenset(), tainted_repos=frozenset()
-            )
-            from mcp import types
-
-            entry = server.get_request_handler("tools/call")
-            assert entry is not None
-            result = await entry.handler(
-                cast(Any, None),
-                types.CallToolRequestParams(name="check_deprecation", arguments={"symbol": "X"}),
-            )
-            assert isinstance(result, types.CallToolResult)
-            content = result.content
-            block = content[0]
-            assert isinstance(block, types.TextContent)
-            return block.text
-
-        text = asyncio.run(run())
-        payload = json.loads(text)
+        payload = json.loads(_call_mcp(_store_refreshed_days_ago(21), "check_deprecation"))
         assert "refresh" in payload["index_staleness"]["hint"]
+
+
+class _Index:
+    """An index that a refresh can replace: 21 days old, then new."""
+
+    data_dir = "/tmp/hub"
+    one_state = staticmethod(contextlib.nullcontext)
+
+    def __init__(self) -> None:
+        self.age_days = 21
+
+    def refresh(self) -> None:
+        self.age_days = 0
+
+    def get_index_stats(self) -> dict[str, Any]:
+        return {"total": 10, "counts_by_type": {"doc": 10}}
+
+    def get_all_metadata(self) -> dict[str, str]:
+        refreshed = datetime.now(timezone.utc) - timedelta(days=self.age_days)
+        return {"last_refresh_at": refreshed.isoformat()}
+
+    def get_counts_by_repo(self) -> dict[str, int]:
+        return {}
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("door", "tool"),
+    [("mcp", "search_docs"), ("mcp", "check_deprecation"), ("cli", "search_docs")],
+)
+@pytest.mark.parametrize("refreshed", ["never", "before the call", "while the tool runs"])
+def test_results_from_an_old_index_never_look_fresh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, door: str, tool: str, refreshed: str
+) -> None:
+    """The footer was read after the search, so a refresh that finished while it
+    was reranking hid that its results came from a stale index."""
+    index = _Index()
+    ages: list[int] = []
+
+    def read_index() -> None:
+        ages.append(index.age_days)
+        if refreshed == "while the tool runs":
+            index.refresh()
+
+    async def search(_args: Any, _retriever: Any) -> str:
+        read_index()
+        return '{"hits": []}'
+
+    def load_map(_path: Any) -> DeprecationMap:
+        read_index()
+        return DeprecationMap()
+
+    if door == "mcp":
+        monkeypatch.setattr(DeprecationMap, "load", load_map)
+    if refreshed == "before the call":
+        index.refresh()
+
+    if door == "cli":
+        monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            "pipecat_context_hub.services.index.store.IndexStore", lambda *_, **__: index
+        )
+        monkeypatch.setattr(
+            "pipecat_context_hub.server.dispatch.get_tool_handler", lambda _name: search
+        )
+        result = runner.invoke(main, ["search-docs", "X"])
+        assert result.exit_code == 0, result.stderr
+        text = result.stdout
+    else:
+        monkeypatch.setattr(
+            "pipecat_context_hub.server.main.get_tool_handler", lambda _name: search
+        )
+        text = _call_mcp(index, tool)
+
+    assert ages == [0 if refreshed == "before the call" else 21]
+    assert ("index_staleness" in json.loads(text)) == (ages == [21])

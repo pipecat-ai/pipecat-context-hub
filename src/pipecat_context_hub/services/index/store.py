@@ -7,6 +7,7 @@ to the VectorIndex and FTSIndex backends.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Iterable
 from pathlib import Path
@@ -239,13 +240,29 @@ class IndexStore:
             )
         return vector_count
 
+    def snapshot(self) -> IndexStore:
+        """This store, which never replaces its index.
+
+        It does not notice a ``refresh`` that writes to that index meanwhile;
+        ``ReopeningIndexStore``, which ``serve`` uses, does.
+        """
+        return self
+
+    def vector_search_sync(self, query: IndexQuery) -> list[IndexResult]:
+        """:meth:`vector_search` on the calling thread."""
+        return self._vector.search(query)
+
     async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
         """Return results ranked by embedding similarity.
 
         Offloads the synchronous ChromaDB HNSW query to a thread so it
         doesn't block the event loop during concurrent MCP tool calls.
         """
-        return await asyncio.to_thread(self._vector.search, query)
+        return await asyncio.to_thread(self.vector_search_sync, query)
+
+    def keyword_search_sync(self, query: IndexQuery) -> list[IndexResult]:
+        """:meth:`keyword_search` on the calling thread."""
+        return self._fts.search(query)
 
     async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
         """Return results ranked by FTS5 keyword relevance.
@@ -253,7 +270,7 @@ class IndexStore:
         Offloads the synchronous SQLite FTS5 query to a thread so it
         doesn't block the event loop during concurrent MCP tool calls.
         """
-        return await asyncio.to_thread(self._fts.search, query)
+        return await asyncio.to_thread(self.keyword_search_sync, query)
 
     def set_metadata(self, key: str, value: str) -> None:
         """Store a key-value pair in persistent index metadata."""
@@ -271,9 +288,17 @@ class IndexStore:
         """Upsert and delete several metadata keys atomically in one commit."""
         self._fts.set_metadata_batch(pairs, delete_keys=delete_keys)
 
+    def one_state(self) -> contextlib.AbstractContextManager[None]:
+        """Nothing to hold: this store never replaces its index."""
+        return contextlib.nullcontext()
+
     def get_all_metadata(self) -> dict[str, str]:
         """Return all persistent index metadata as a dict."""
         return self._fts.get_all_metadata()
+
+    def keyword_data_version(self) -> int:
+        """Changes once another process writes the keyword half (counts, metadata)."""
+        return self._fts.data_version()
 
     def get_counts_by_repo(self) -> dict[str, int]:
         """Return record counts grouped by repo."""

@@ -36,6 +36,105 @@ framework checkout. Deprecation checks do not require GitHub CLI authentication.
 `check-deprecation` bare-name rule: A name that matches no registry symbol exactly but names deprecated members returns no verdict and lists them; query one of the listed symbols.
 Example: `check-deprecation trigger_user_turn_stopped` prints `deprecated: false`, `status: null`, a `note` and one entry in `candidates` (`BaseUserTurnStopStrategy.trigger_user_turn_stopped`, replacement `report_user_turn_stopped`). `status: null` with `candidates` is that hint; `status: null` with only a `note` means the deprecation map could not be loaded. Every response carries `candidates` and `candidates_total` (`null` when absent); at most 10 candidates are listed and `candidates_total` is the full count. An exact bare key such as `InputParams` keeps its verdict (`deprecated: true`) and attaches the other same-named members as candidates. A dotted name that matches neither an exact key nor under one (a lower-case owner such as `foo.bar`, or a name with more than 10 owners such as `model`) stays `current`, as does a dotted miss (not under a registry key, which keeps its verdict) with any segment that is not a plain identifier (an empty segment from a leading, trailing or doubled dot, surrounding whitespace, `()`, a hyphen, a Python keyword) and an empty name. Only a class-like owner (uppercase initial, optionally after leading underscores) whose member name has 1 to 10 owners is hinted. A dotted hint's `note` names the other owner(s) and says the queried symbol is deprecated only if its class inherits the member.
 
+## Serving over HTTP
+
+`serve` (alias `start`) speaks MCP over stdio unless you ask for HTTP, where one
+process serves many clients:
+
+```bash
+pipecat-context-hub serve --transport http    # http://127.0.0.1:8000/mcp
+```
+
+The endpoint has no authentication and no TLS: anyone who can reach it can use
+every tool. See the [threat model](security/threat-model.md).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--transport stdio\|http` | `stdio` | How clients connect |
+| `--host HOST` | `127.0.0.1` | Address to listen on |
+| `--port PORT` | `8000` | Port to listen on |
+| `--allowed-host HOST[:PORT]` | none | `Host` header to accept; repeatable |
+
+The last three apply to HTTP only: giving one without `--transport http` exits 1.
+
+`localhost`, `127.0.0.0/8` and `::1` are loopback addresses. Any other `--host`,
+including `0.0.0.0` and `::`, needs at least one `--allowed-host`, or `serve`
+exits 1; it also logs a warning that there is no authentication. The rule follows
+the addresses the name resolves to, so a `localhost` that the machine maps to a
+network address is treated like any other network address.
+
+`Host` and `Origin` headers are always checked, against DNS rebinding. This does
+not limit who can connect, because a client outside a browser can send any
+header.
+
+- On a loopback address, `127.0.0.1`, `localhost`, `[::1]` and the bound address
+  are accepted with or without a port. `--allowed-host` adds to them.
+- On any other address, only the `--allowed-host` values are accepted.
+- `--allowed-host HOST` accepts that host with any port. `HOST:PORT` accepts that
+  port only; with `:443` or `:80` it also accepts the host without a port.
+  In the option and in the request's headers, upper and lower case are the same,
+  `:08000` means `:8000`, and an IPv6 address can be written in any form.
+- An IPv6 address needs brackets. A scheme, a path, `*` or an empty value exits 1.
+- An unlisted `Host` gets 421 and an unlisted `Origin` gets 403. So does one that
+  is not a valid host or origin, such as `localhost:abc`. A request with
+  no `Origin`, or an empty one, is accepted. A repeated `Origin` gets 403 and a
+  repeated `Host` gets 400. These two faults, and values that are not valid, are
+  answered before an unlisted value is.
+
+The server keeps no sessions and serves both MCP 2026-07-28 and older,
+handshake-based clients. A request is a POST answered with JSON. GET gets 405
+from a 2026-07-28 client and an idle event stream from an older one. A request
+body over 4 MiB gets 413. A connection gets 400 and is closed once it has sent
+more than 64 KiB of headers that have not ended; somewhat longer headers can still
+pass when their end arrives in the read that crosses that limit. A connection that
+sends more than 64 KiB after a request, while the request is being answered, is
+closed without the answer. After a request with `Connection: close`, anything that
+arrives later closes the connection, with a 400 if the answer has not started.
+
+If a 2026-07-28 client disconnects before its answer, the call is cancelled, as
+that protocol asks: a search still waiting for a slot never starts, and a running
+one keeps its slot until its current work ends. For an older client a disconnect
+cancels nothing.
+
+The four search tools (`search_docs`, `search_examples`, `search_api`,
+`get_code_snippet`) share a limited number of slots. A search that finds none
+free waits, then returns a tool error asking the agent to retry. While a
+`refresh` runs, every new tool call returns the refresh retry message. A call that is
+still reading the index when a `refresh` starts also asks to retry, so that no
+answer mixes the old index with the new one. A search that has finished reading
+returns its results, all from the old index. (The server cannot notice a `refresh`
+that warned it is `continuing without a lock`.) The limit and the waits are [settings](configuration.md).
+
+SIGTERM or Ctrl-C stops new connections, turns away searches still waiting for a
+slot, lets running calls finish, closes the index and exits 0. All of this fits in
+the shutdown wait, counted from the signal: when it runs out, the process exits 0
+at most about a second later, whatever it is doing, even still loading models, and
+leaves the index open if it could not close it. A second signal more than a second
+after the first exits at once; one that comes sooner is ignored, because launchers
+such as `uv run` can deliver one stop request twice. Before the port is bound, while a
+`--host` name is looked up, there is nothing to close: SIGTERM ends the process at
+once, Ctrl-C ends it when the lookup returns, and the exit status is not 0.
+
+`serve` exits 1 if it cannot listen on the address or the HTTP server fails, and
+2 if the index is missing or unusable. Unlike the stdio server, it does not watch
+a parent process or stop when idle: it runs until you stop it.
+
+### Connecting a client
+
+Point the client at the URL:
+
+```bash
+claude mcp add --transport http -s user pipecat-context-hub http://127.0.0.1:8000/mcp
+codex mcp add pipecat-context-hub --url http://127.0.0.1:8000/mcp
+```
+
+If Claude Code already has a `pipecat-context-hub` entry, remove it first
+(`claude mcp remove pipecat-context-hub -s <scope>`).
+
+`pipecat-context-hub install` registers stdio only, and it **replaces** an entry
+named `pipecat-context-hub` that is not stdio. Do not run it for a client you
+have connected over HTTP, unless you want to switch that client back.
+
 ## Audit commands (session feedback)
 
 `audit` reviews how coding agents used Context Hub in real sessions. It reads local transcripts

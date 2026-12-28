@@ -12,8 +12,8 @@ Tests cover:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
-from unittest.mock import AsyncMock
+from typing import Any, Literal, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -47,6 +47,7 @@ from pipecat_context_hub.shared.types import (
     GetExampleInput,
     IndexQuery,
     IndexResult,
+    SearchApiInput,
     SearchDocsInput,
     SearchExamplesInput,
 )
@@ -113,6 +114,7 @@ def _mock_index_reader(
     mock = AsyncMock()
     mock.vector_search = AsyncMock(return_value=vector_results or [])
     mock.keyword_search = AsyncMock(return_value=keyword_results or [])
+    mock.snapshot = MagicMock(return_value=mock)
     return mock
 
 
@@ -552,28 +554,39 @@ class TestHybridRetrieverSearchDocs:
         assert len(output.hits) == 0
         assert output.evidence.confidence == 0.0
 
-    async def test_public_search_uses_generation_safe_hybrid_reader(self):
-        """The production reader's public hybrid operation is not bypassed."""
-        result = _make_result("hybrid", content="generation-safe result")
+    @pytest.mark.parametrize(
+        ("tool", "args", "reads"),
+        [
+            ("search_docs", SearchDocsInput(query="alpha"), 2),
+            ("search_docs", SearchDocsInput(query="alpha + beta + gamma + delta + eps"), 10),
+            ("search_examples", SearchExamplesInput(query="alpha"), 2),
+            ("search_api", SearchApiInput(query="alpha"), 2),
+            ("get_code_snippet", GetCodeSnippetInput(intent="alpha"), 2),
+            # Three cascade steps, none of which finds anything.
+            ("get_code_snippet", GetCodeSnippetInput(symbol="Alpha"), 6),
+        ],
+    )
+    async def test_every_read_of_a_search_uses_one_snapshot(self, tool, args, reads):
+        snapshots: list[Any] = []
 
-        class GenerationSafeReader:
+        class Snapshot:
             def __init__(self) -> None:
-                self.hybrid_calls = 0
-
-            async def hybrid_search(self, _query):
-                self.hybrid_calls += 1
-                return [result], []
+                self.reads = 0
 
             async def vector_search(self, _query):
-                raise AssertionError("vector fallback bypassed hybrid reader")
+                self.reads += 1
+                return []
 
-            async def keyword_search(self, _query):
-                raise AssertionError("keyword fallback bypassed hybrid reader")
+            keyword_search = vector_search
 
-        reader = GenerationSafeReader()
-        output = await HybridRetriever(reader).search_docs(SearchDocsInput(query="generation"))
-        assert output.hits
-        assert reader.hybrid_calls == 1
+        class ReplaceableReader:
+            def snapshot(self):
+                snapshots.append(Snapshot())
+                return snapshots[-1]
+
+        await getattr(HybridRetriever(cast(Any, ReplaceableReader())), tool)(args)
+
+        assert [snapshot.reads for snapshot in snapshots] == [reads]
 
 
 class TestHybridRetrieverGetDoc:
@@ -1539,37 +1552,6 @@ class TestDecomposeQuery:
 class TestMultiConceptSearch:
     """Tests for HybridRetriever multi-concept decomposition."""
 
-    async def test_multi_concept_uses_one_batched_generation_read(self):
-        """All concepts share one reader snapshot when the store supports batching."""
-
-        class BatchedReader:
-            def __init__(self):
-                self.queries = []
-
-            async def vector_search(self, query):
-                raise AssertionError("batched reader should use hybrid_search_many")
-
-            async def keyword_search(self, query):
-                raise AssertionError("batched reader should use hybrid_search_many")
-
-            async def hybrid_search(self, query):
-                raise AssertionError("batched reader should use hybrid_search_many")
-
-            async def hybrid_search_many(self, queries):
-                self.queries.append(queries)
-                return [
-                    ([_make_result(f"{query.query_text}-id", content=query.query_text)], [])
-                    for query in queries
-                ]
-
-        reader = BatchedReader()
-        retriever = HybridRetriever(reader)
-        output = await retriever.search_docs(SearchDocsInput(query="TTS + STT", limit=4))
-
-        assert len(reader.queries) == 1
-        assert [query.query_text for query in reader.queries[0]] == ["TTS", "STT"]
-        assert {hit.doc_id for hit in output.hits} == {"TTS-id", "STT-id"}
-
     async def test_multi_concept_returns_all_concepts(self):
         """Multi-concept query returns results from all concepts."""
         concept_map = {
@@ -1668,6 +1650,9 @@ class TestCandidatePool:
             ]
 
         class Reader:
+            def snapshot(self) -> Any:
+                return self
+
             async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
                 queries.append(query)
                 return results(vector_order, "vector", query.limit)
@@ -1699,18 +1684,10 @@ class TestCandidatePool:
         for limit in (5, 10, 20):
             assert ranked[limit] == ranked[50][:limit]
 
-    async def test_multi_concept_batched_read_gets_the_full_pool(self):
-        class BatchedReader:
-            def __init__(self) -> None:
-                self.limits: list[int] = []
-
-            async def hybrid_search_many(self, queries: list[IndexQuery]):
-                self.limits.extend(q.limit for q in queries)
-                return [([_make_result(f"{q.query_text}-id")], []) for q in queries]
-
-        reader = BatchedReader()
-        retriever = HybridRetriever(reader)  # type: ignore[arg-type]
+    async def test_multi_concept_reads_get_the_full_pool(self):
+        queries: list[IndexQuery] = []
+        retriever = HybridRetriever(self._reader(queries))
         output = await retriever.search_docs(SearchDocsInput(query="TTS + STT", limit=4))
 
-        assert reader.limits == [50, 50]
+        assert [q.limit for q in queries] == [50] * 4
         assert len(output.hits) == 2

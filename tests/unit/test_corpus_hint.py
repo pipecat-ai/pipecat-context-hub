@@ -7,6 +7,7 @@ corpus hint and ``get_hub_status``. Fixture indexes here are fakes exposing only
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import UTC, date, datetime
@@ -15,10 +16,12 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
+from click.testing import CliRunner
 from pydantic import BaseModel
 
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.shared.corpus_hint import (
+    _HINT_TEXT_ARGS,
     attach_corpus_hint,
     configured_no_records,
     corpus_hint,
@@ -28,9 +31,9 @@ from pipecat_context_hub.shared.corpus_hint import (
 )
 from pipecat_context_hub.shared.interfaces import DOCS_COUNT_KEY, IndexUnavailableError
 from pipecat_context_hub.shared.repo_catalog import Catalog, CatalogGroup, CatalogRepo
-from pipecat_context_hub.shared.response_finish import finish_response
+from pipecat_context_hub.shared.response_finish import finish_response, read_index_notes
 from pipecat_context_hub.shared.support_links import RETRIEVAL_QUALITY_ISSUE_URL
-from pipecat_context_hub.shared.types import ChunkedRecord
+from pipecat_context_hub.shared.types import ChunkedRecord, SearchDocsInput
 
 
 class _CountsIndex:
@@ -915,7 +918,7 @@ class TestFrozenRealQueries:
 
 
 class _FinishIndex(_CountsIndex):
-    """Counts plus the metadata ``annotate_response`` reads (a 30-day-old refresh)."""
+    """Counts plus the metadata ``staleness_info`` reads (a 30-day-old refresh)."""
 
     def get_all_metadata(self) -> dict[str, str]:
         return {"last_refresh_at": "2000-01-01T00:00:00+00:00"}
@@ -925,19 +928,35 @@ class _FinishIndex(_CountsIndex):
 
 
 def _finish(tool: str, result_json: str, counts: Any = None) -> tuple[str, Any]:
-    return finish_response(
+    notes = read_index_notes(
         cast(Any, _FinishIndex({} if counts is None else counts)),
         tool=tool,
-        args={"query": "nvidia voice agent"},
-        result_json=result_json,
+        request=SearchDocsInput(query="nvidia voice agent"),
         configured_repos=frozenset(),
         tainted_repos=frozenset(),
     )
+    return finish_response(result_json, notes), notes.hint
+
+
+def _call_tool(index: Any, tool: str, args: dict[str, Any]) -> Any:
+    from mcp import types
+
+    from pipecat_context_hub.server.main import create_server
+
+    server = create_server(
+        MagicMock(), index, configured_repos=frozenset(), tainted_repos=frozenset()
+    )
+    entry = server.get_request_handler("tools/call")
+    assert entry is not None
+    call: Any = entry.handler(
+        cast(Any, None), types.CallToolRequestParams(name=tool, arguments=args)
+    )
+    return asyncio.run(call)
 
 
 @pytest.mark.usefixtures("hint_catalog")
 class TestFinishResponse:
-    """The one post-handler step both front doors call (hint, footer, then attach)."""
+    """The one pair of steps both front doors call (read the notes, then attach them)."""
 
     def test_search_tool_gets_footer_then_hint(self) -> None:
         text, hint = _finish("search_docs", '{"hits": []}')
@@ -968,9 +987,90 @@ class TestFinishResponse:
 
         for module in (main, cli_query):
             src = inspect.getsource(module)
+            assert "read_index_notes(" in src, module.__name__
             assert "finish_response(" in src, module.__name__
-            for private_step in ("corpus_hint(", "attach_corpus_hint(", "annotate_response("):
+            for private_step in (
+                "corpus_hint(",
+                "attach_corpus_hint(",
+                "annotate_response(",
+                "staleness_info(",
+            ):
                 assert private_step not in src, (module.__name__, private_step)
+
+    @pytest.mark.parametrize("door", ["mcp", "cli"])
+    @pytest.mark.parametrize("excess", [0, 1])
+    @pytest.mark.parametrize(
+        ("tool", "field"),
+        [(tool, field) for tool, fields in _HINT_TEXT_ARGS.items() for field in fields],
+    )
+    def test_text_is_searched_only_once_its_length_is_accepted(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        door: str,
+        tool: str,
+        field: str,
+        excess: int,
+    ) -> None:
+        """A 4 MB query was searched for 60 aliases before its limit was checked:
+        2 s for a validation error, and 8 at once stalled the whole server."""
+        from pipecat_context_hub.cli import main
+        from pipecat_context_hub.server.dispatch import iter_tool_definitions
+        from pipecat_context_hub.shared import corpus_hint as module
+
+        (definition,) = (d for d in iter_tool_definitions() if d.name == tool)
+        schema = definition.input_schema["properties"][field]
+        (limit,) = (s["maxLength"] for s in schema.get("anyOf", [schema]) if "maxLength" in s)
+        args = {field: "x" * (limit + excess)}
+        if tool != "get_code_snippet":
+            args = {"query": "x"} | args
+        elif field in ("class_name", "module"):
+            args = {"symbol": "x"} | args
+
+        searched: list[str] = []
+        matchable = module._matchable
+
+        def spy(text: str) -> tuple[str, str]:
+            searched.append(text)
+            return matchable(text)
+
+        async def handler(_args: Any, _retriever: Any) -> str:
+            return '{"hits": []}'
+
+        index = MagicMock()
+        index.get_index_stats.return_value = {"total": 1, "counts_by_type": {}}
+        index.get_all_metadata.return_value = {}
+        monkeypatch.setattr(module, "_matchable", spy)
+        if door == "cli":
+            monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(tmp_path))
+            monkeypatch.setattr(
+                "pipecat_context_hub.services.index.store.IndexStore", lambda *_, **__: index
+            )
+            monkeypatch.setattr(
+                "pipecat_context_hub.server.dispatch.get_tool_handler", lambda _name: handler
+            )
+            command = [tool.replace("_", "-")]
+            for name, value in args.items():
+                command += [value] if name == "query" else [f"--{name.replace('_', '-')}", value]
+            result = CliRunner().invoke(main, command)
+            assert result.exit_code == excess, result.stderr
+            error = result.stderr if excess else ""
+        else:
+            monkeypatch.setattr(
+                "pipecat_context_hub.server.main.get_tool_handler", lambda _name: handler
+            )
+            answer = _call_tool(index, tool, args)
+            assert bool(answer.is_error) == bool(excess)
+            error = answer.content[0].text if excess else ""
+
+        if excess:
+            assert searched == []
+            index.get_all_metadata.assert_not_called()
+            assert f"at most {limit} characters" in error
+        else:
+            (text,) = searched
+            assert args[field] in text.split("\n")
+            index.get_all_metadata.assert_called_once_with()
 
     def test_both_front_doors_capture_repo_sets_through_one_accessor(self) -> None:
         # Two-door parity on the hint/status inputs rests on one expression, not two copies.
