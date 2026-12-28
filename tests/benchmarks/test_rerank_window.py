@@ -182,7 +182,7 @@ def _load_chunks(sqlite_path: Path) -> dict[str, list[ChunkedRecord]]:
 
 def _name(chunk: ChunkedRecord) -> str:
     parts = (chunk.metadata.get("class_name"), chunk.metadata.get("method_name"))
-    symbol = ".".join(part for part in parts if part)
+    symbol = ".".join(part for part in parts if isinstance(part, str) and part)
     return f"{chunk.path}:{symbol}" if symbol else chunk.path
 
 
@@ -254,15 +254,25 @@ def _head(chunk: ChunkedRecord, query: str) -> str:
     return chunk.content[:_CUT]
 
 
+def _shipped_window() -> _Choose:
+    """The function that ``cross_encoder`` really calls.
+
+    Read from the caller, not from ``rerank_window``, so that the benchmark
+    measures what ships even if ``cross_encoder`` stops using that function.
+    """
+    from pipecat_context_hub.services.retrieval import cross_encoder
+
+    choose: _Choose = vars(cross_encoder)["best_window"]
+    return choose
+
+
 class _Arms:
     """Runs searches with either window choice and records what the model got."""
 
     def __init__(self, retriever: Any, model: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         from pipecat_context_hub.services.retrieval import cross_encoder
 
-        # From the caller, not from ``rerank_window``: this arm must run what
-        # ships even if ``cross_encoder`` stops using that function.
-        self._shipped: _Choose = vars(cross_encoder)["best_window"]
+        self._shipped = _shipped_window()
         self._patch = lambda choose: monkeypatch.setattr(cross_encoder, "best_window", choose)
         self._retriever = retriever
         self._predict = model.predict
@@ -271,6 +281,8 @@ class _Arms:
         self.pairs: _Pairs = []
         self.chosen: list[tuple[ChunkedRecord, str, str]] = []
         self.ms = 0.0
+        self._running = 0
+        self._since = 0.0
         monkeypatch.setattr(model, "predict", self._recording_predict)
 
     def _recording_predict(self, sentences: _Pairs) -> list[float]:
@@ -287,11 +299,15 @@ class _Arms:
         self.pairs, self.chosen, self.ms = [], [], 0.0
 
         def timed(chunk: ChunkedRecord, text: str) -> str:
-            started = time.perf_counter()
+            with self._lock:  # time that overlapping calls share counts once
+                if not self._running:
+                    self._since = time.perf_counter()
+                self._running += 1
             result = choose(chunk, text)
-            elapsed = time.perf_counter() - started
             with self._lock:
-                self.ms += elapsed * 1000
+                self._running -= 1
+                if not self._running:
+                    self.ms += (time.perf_counter() - self._since) * 1000
                 self.chosen.append((chunk, text, result))
             return result
 
@@ -319,8 +335,8 @@ class _Arms:
             row.low_confidence[arm] = report.low_confidence
         row.window_ms = self.ms
         row.candidates = len(self.chosen)
-        words = re.findall(r"[a-z0-9]+", row.query.lower())
-        content_words = " ".join(word for word in words if word not in _COMMON_WORDS)
+        words = re.findall(r"[A-Za-z0-9]+", row.query)
+        content_words = " ".join(word for word in words if word.lower() not in _COMMON_WORDS)
         for chunk, _, chosen in self.chosen:
             head = chunk.content[:_CUT]
             if chosen != head:
@@ -403,8 +419,7 @@ def _model_cost(model: Any, sent: list[dict[str, _Pairs]]) -> dict[str, dict[str
 
 def _largest_chunk_ms(chunks: dict[str, list[ChunkedRecord]], query: str) -> float:
     """``best_window`` over a full candidate list of the largest indexed chunk."""
-    from pipecat_context_hub.services.retrieval.rerank_window import best_window
-
+    best_window = _shipped_window()
     largest = max((c for group in chunks.values() for c in group), key=lambda c: len(c.content))
     print(f"largest chunk: {len(largest.content)} characters")
     runs: list[float] = []
