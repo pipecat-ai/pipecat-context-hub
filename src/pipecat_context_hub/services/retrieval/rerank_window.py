@@ -47,8 +47,9 @@ def best_window(chunk: ChunkedRecord, query: str) -> str:
 
     The result is the start of the content unless a later window contains more
     distinct query words. The earliest window wins a tie. Only whole words
-    count, and every query word of up to ``_STEP_CHARS`` characters is whole in
-    at least one window.
+    count. Windows start at every multiple of ``_STEP_CHARS``, and also at each
+    query word that crosses one, so that every query word of up to
+    ``_STEP_CHARS`` characters is whole in at least one window.
     """
     content = chunk.content
     first = content[:WINDOW_CHARS]
@@ -76,16 +77,15 @@ def best_window(chunk: ChunkedRecord, query: str) -> str:
     size = WINDOW_CHARS - len(prefix)
     best, best_score = first, score(0, WINDOW_CHARS)
     reachable = len(set(words))
-    start = _STEP_CHARS
-    while best_score < reachable:
-        # Do not start inside a query word: the window before may have cut its end.
-        cut = bisect_right(ends, start)
-        if cut < len(starts) and starts[cut] < start and ends[cut] - starts[cut] <= _STEP_CHARS:
-            start = starts[cut]
-        found = score(start, start + size)
-        if found > best_score:
-            best, best_score = prefix + content[start : start + size], found
-        if start + size >= len(content):
+    for edge in range(_STEP_CHARS, len(content), _STEP_CHARS):
+        if best_score == reachable:
             break
-        start += _STEP_CHARS
+        # The window before may cut the end of a word that crosses this edge, so
+        # a window from the start of that word is scored too, never instead.
+        cut = bisect_right(ends, edge)
+        crossing = starts[cut] if cut < len(starts) else edge
+        for start in (min(crossing, edge), edge):
+            found = score(start, start + size)
+            if found > best_score:
+                best, best_score = prefix + content[start : start + size], found
     return best

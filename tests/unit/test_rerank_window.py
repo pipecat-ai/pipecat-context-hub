@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -249,6 +250,44 @@ def test_every_word_is_whole_in_some_window(length: int, path: str) -> None:
         text = best_window(_chunk(_with_word(3400, offset, word), "code", path=path), word)
         assert word in _whole_words(text), offset
         assert len(text) <= 1000, offset
+
+
+def test_window_from_a_crossing_word_does_not_replace_a_better_one() -> None:
+    content = _filler(3000)
+    for offset, word in ((785, "audioContextManager"), (820, "watchdog"), (1625, "enable")):
+        content = content[:offset] + word + content[offset + len(word) :]
+    content = content[:1632] + "engine" + content[1638:]
+    chunk = _chunk(content, "code", path=_LONG_NAME)
+    text = best_window(chunk, "audioContextManager watchdog enable engine")
+    assert {"watchdog", "enable", "engine"} <= _whole_words(text)
+
+
+def test_tie_at_an_edge_goes_to_the_crossing_word() -> None:
+    word = "z" * 60
+    content = _filler(3000)
+    content = content[:1590] + word + content[1650:2430] + "giraffe" + content[2437:]
+    text = best_window(_chunk(content, "code", path=_LONG_NAME), f"{word} giraffe")
+    assert _whole_words(text) & {word, "giraffe"} == {word}
+
+
+def test_no_fixed_window_beats_the_choice() -> None:
+    rng = random.Random(3)
+    vocabulary = ["zebra", "giraffe", "watchdog", "q" * 60, "z" * 300, "zebras", "other"]
+    query = "zebra giraffe watchdog " + "q" * 60 + " " + "z" * 300
+    wanted = _whole_words(query)
+    for _ in range(2000):
+        content = ""
+        while len(content) < 4000:
+            content += rng.choice(vocabulary) + "-" * rng.randint(1, 500)
+        path = rng.choice(["", "src/bot.py", _LONG_NAME])
+        prefix = f"# {path}"[:159] + "\n" if path else ""
+        text = best_window(_chunk(content, "code", path=path), query)
+        chosen = len(_whole_words(text) & wanted)
+        spans = [(m.start(), m.end(), m.group()) for m in re.finditer(r"[a-z]{3,}", content)]
+        for start in range(0, len(content), 800):
+            end = start + 1000 - (len(prefix) if start else 0)
+            inside = {word for low, high, word in spans if start <= low and high <= end}
+            assert chosen >= len(inside & wanted), start
 
 
 @pytest.mark.parametrize("length", [801, 1000, 5000])
