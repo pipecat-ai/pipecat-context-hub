@@ -278,7 +278,6 @@ class _Arms:
         self._patch = lambda choose: monkeypatch.setattr(cross_encoder, "best_window", choose)
         self._retriever = retriever
         self._predict = model.predict
-        self._memo: dict[tuple[str, str], float] = {}
         self._lock = threading.Lock()  # concepts are reranked on several threads
         self.pairs: _Pairs = []
         self.chosen: list[tuple[ChunkedRecord, str, str]] = []
@@ -290,11 +289,10 @@ class _Arms:
     def _recording_predict(self, sentences: _Pairs) -> list[float]:
         with self._lock:
             self.pairs.extend(sentences)
-            missing = [pair for pair in dict.fromkeys(sentences) if pair not in self._memo]
-        scores = self._predict(missing)
-        with self._lock:
-            self._memo.update(zip(missing, scores, strict=True))
-            return [self._memo[pair] for pair in sentences]
+        # Never reuse a score from the other arm: the batch it was padded in
+        # changes its last digits, which can break a tie that the server keeps.
+        scores: list[float] = self._predict(sentences)
+        return scores
 
     def search(self, query: str, content_type: str, arm: str) -> list[Any]:
         choose = self._shipped if arm == "window" else _head
@@ -323,7 +321,6 @@ class _Arms:
         """Fill in ``row`` and return the pairs that each arm sent to the model."""
         from pipecat_context_hub.services.retrieval.evidence import assemble_evidence
 
-        self._memo.clear()
         sent: dict[str, _Pairs] = {}
         candidates: list[list[str]] = []
         for arm in ("head", "window"):  # the shipped arm is last: ``row`` keeps its figures
