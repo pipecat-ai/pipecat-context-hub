@@ -4620,6 +4620,18 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
         assert resolve_framework_version(fake_store) == "1.5.0"
 
 
+class TestRepoMetadataKeys:
+    def test_each_key_names_its_repo(self) -> None:
+        slug = "Org/repo.name_1"
+        marker = cli_module._repo_sha_key(slug)
+        for key in (marker, *cli_module._repo_reingest_flag_keys(slug)):
+            assert cli_module._repo_slug_of_key(key) == slug
+            assert cli_module._repo_slug_of_sha_key(key) == (slug if key == marker else None)
+        for key in (cli_module._DOCS_HASH_KEY, "framework_version", "repo:", "repo:x", ""):
+            assert cli_module._repo_slug_of_key(key) is None
+            assert cli_module._repo_slug_of_sha_key(key) is None
+
+
 class TestPruneEnabledValues:
     """`_OPT_IN_ENABLED_VALUES` frozenset exactness and `_prune_enabled()`
     env-var parsing (dev plan docs/dev_plans/20260807-feature-global-config-toml.md,

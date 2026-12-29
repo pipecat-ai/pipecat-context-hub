@@ -163,11 +163,17 @@ def _repo_sha_key(slug: str) -> str:
     return f"repo:{slug}:commit_sha"
 
 
+def _repo_slug_of_key(key: str) -> str | None:
+    """The repo that any of the keys below or above is about, or None for another key."""
+    kind, _, rest = key.partition(":")
+    slug, _, _ = rest.rpartition(":")
+    return slug if kind == "repo" and slug else None
+
+
 def _repo_slug_of_sha_key(key: str) -> str | None:
     """The repo a :func:`_repo_sha_key` key names, or None for any other key."""
-    if key.startswith("repo:") and key.endswith(":commit_sha"):
-        return key[len("repo:") : -len(":commit_sha")]
-    return None
+    slug = _repo_slug_of_key(key)
+    return slug if slug is not None and key == _repo_sha_key(slug) else None
 
 
 def _repo_delete_pending_key(slug: str) -> str:
@@ -228,7 +234,7 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
 
     counts, metadata = store.get_counts_by_repo(), store.get_all_metadata()
     live = store.fallback_metadata()
-    repos = {key.split(":")[1] for key in metadata if key.startswith("repo:")}
+    repos = {slug for slug in map(_repo_slug_of_key, metadata) if slug is not None}
     for source in sorted({DOCS_COUNT_KEY, *repos, *counts}):
         docs = source == DOCS_COUNT_KEY
         marker = _DOCS_HASH_KEY if docs else _repo_sha_key(source)
