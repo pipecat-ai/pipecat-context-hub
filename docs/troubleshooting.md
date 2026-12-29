@@ -5,7 +5,8 @@ Part of the [Pipecat Context Hub README](README.md).
 - **Empty results** — run `uvx pipecat-ai-context-hub refresh` to populate the index
 - **Stale results** — run `uvx pipecat-ai-context-hub refresh --force` to re-ingest from latest upstream
 - **Index corruption** — run `uvx pipecat-ai-context-hub refresh --force --reset-index` to wipe and rebuild.
-  Only the data directory is removed: your machine-global
+  With Postgres storage no file is deleted: the new index is built beside the one in use and
+  then replaces it. Otherwise only the data directory is removed: your machine-global
   `~/.config/pipecat-context-hub/config.toml` and any project `.env` are
   preserved, and the reset aborts with an error rather than deleting a
   `PIPECAT_HUB_DATA_DIR` that happens to contain either one — including the

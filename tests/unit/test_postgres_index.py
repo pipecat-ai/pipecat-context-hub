@@ -3,7 +3,7 @@
 The database tests need a server with pgvector and a role that may create
 databases, for example::
 
-    docker run --rm -e POSTGRES_PASSWORD=test -p 5432:5432 pgvector/pgvector:pg18
+    docker run --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1:5432:5432 pgvector/pgvector:pg18
     export PIPECAT_HUB_TEST_DATABASE_URL=postgresql://postgres:test@localhost:5432/postgres
 
 They work in a database of their own, which they drop. Without the variable they
