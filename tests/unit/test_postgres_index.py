@@ -64,10 +64,11 @@ from pipecat_context_hub.shared.index_lock import (
     CLONES_LOCK,
     REFRESH_LOCK,
     SERVE_LOCK,
+    IndexLock,
     RefreshInProgressError,
     lock_path,
 )
-from pipecat_context_hub.shared.interfaces import IndexUnavailableError
+from pipecat_context_hub.shared.interfaces import FatalIndexError, IndexUnavailableError
 from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult, IngestResult
 from tests.unit.test_config import _REPO_ROOT, _import_script
 from tests.unit.test_index_store import _make_record, _random_embedding
@@ -2482,6 +2483,59 @@ class TestRefreshOnEachStorage:
         assert re.search(rf"^{_REPO} +updated ", output, re.M), output
         assert counts[_REPO] > 0
         assert re.search(rf"^{_REPO} +skipped ", refresh()[0], re.M)
+
+    @pytest.mark.parametrize("options", [(), ("--reset-index",)])
+    @pytest.mark.parametrize("ends", ["well", "no such tag", "bug", "index lost", "stopped"])
+    def test_every_way_out_closes_the_index(
+        self,
+        refresh: Callable[[], tuple[str, dict[str, int], dict[str, str]]],
+        monkeypatch: pytest.MonkeyPatch,
+        ends: str,
+        options: tuple[str, ...],
+    ) -> None:
+        """Once, and before the locks go. So the next refresh of the process can start."""
+        store = pg.PostgresIndexStore if os.environ.get("PIPECAT_HUB_DATABASE_URL") else IndexStore
+        events: list[str] = []
+        for owner, name in ((store, "close"), (IndexLock, "release")):
+
+            def noted(self: Any, name: str = name, call: Any = getattr(owner, name)) -> None:
+                events.append(name)
+                call(self)
+
+            monkeypatch.setattr(owner, name, noted)
+
+        def fail(error: BaseException) -> Callable[..., Any]:
+            def failing(*_: Any, **__: Any) -> Any:
+                raise error
+
+            return failing
+
+        with monkeypatch.context() as patched:
+            pin, code = "head", 0
+            if ends == "no such tag":
+                pin, code = "v9.9.9", 1
+                error = github_ingest.TagNotFoundError("no")
+                patched.setattr(GitHubRepoIngester, "clone_or_fetch", fail(error))
+            elif ends == "bug":
+                code = 1
+                patched.setattr(EmbeddingService, "ensure_model", fail(RuntimeError("bug")))
+            elif ends == "index lost":
+                code = EXIT_INDEX_UNREADY
+                patched.setattr(store, "get_index_stats", fail(FatalIndexError("lost")))
+            elif ends == "stopped":
+                code = 1
+                patched.setattr(DocsCrawler, "ingest", fail(KeyboardInterrupt()))
+                patched.setattr(DocsCrawler, "fetch_llms_txt", fail(KeyboardInterrupt()))
+            command = ["refresh", "--framework-version", pin, *options]
+            # Kept: its traceback refers to the index.
+            ended = CliRunner().invoke(cli.main, command)
+        assert ended.exit_code == code, ended.output
+        never_opened = ends == "no such tag" and options
+        assert events.count("close") == (0 if never_opened else 1), events
+        assert "close" not in events[events.index("release") :]
+        assert (
+            CliRunner().invoke(cli.main, ["refresh", "--framework-version", "head"]).exit_code == 0
+        )
 
     def test_a_repo_without_records_is_tried_each_time(
         self, refresh: Callable[[], tuple[str, dict[str, int], dict[str, str]]]

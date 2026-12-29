@@ -1556,6 +1556,12 @@ def refresh(
         config.storage.data_dir, logger, index_in_data_dir=config.storage.database_url is None
     )
 
+    def open_store(*, rebuild: bool, reset: bool = False) -> IndexStore | PostgresIndexStore:
+        """Open the index, and close it however this command ends, before its locks go."""
+        store = _open_index_store_or_exit(config, logger, rebuild=rebuild, reset=reset)
+        ctx.call_on_close(store.close)
+        return store
+
     # Fail fast on an incompatible on-disk index before spending a network
     # round-trip on the framework-pin pre-flight below. Skipped when
     # --reset-index will delete storage anyway — that branch opens the index
@@ -1564,7 +1570,7 @@ def refresh(
     # index (deliberate — see the pre-flight's own comment above).
     index_store: IndexStore | PostgresIndexStore
     if not reset_index:
-        index_store = _open_index_store_or_exit(config, logger, rebuild=force)
+        index_store = open_store(rebuild=force)
 
     # ----- 0. Validate an explicit framework pin -----
     # Resolve a concrete pin before any indexing work, so a typo costs one
@@ -1622,7 +1628,7 @@ def refresh(
             "Rebuilding the index from nothing; the live one stays in use until this refresh ends"
         )
         force = True
-        index_store = _open_index_store_or_exit(config, logger, rebuild=True, reset=True)
+        index_store = open_store(rebuild=True, reset=True)
     elif reset_index:
         logger.warning("Deleting local index storage before refresh")
         # The data dir can also hold the deprecation maps of indexes in Postgres,
@@ -1648,7 +1654,7 @@ def refresh(
         # Storage was just deleted, so this always opens a fresh index — the
         # IncompatibleIndexFormatError this guards against can't fire here,
         # but the same helper is reused for one open call site either way.
-        index_store = _open_index_store_or_exit(config, logger, rebuild=True)
+        index_store = open_store(rebuild=True)
 
     postgres = (
         cast("PostgresIndexStore", index_store) if config.storage.database_url is not None else None
@@ -2498,8 +2504,6 @@ def refresh(
         # remaining sources.
         _log_index_failure(config, logger, exc)
         raise SystemExit(EXIT_INDEX_UNREADY) from exc
-    finally:
-        index_store.close()
 
 
 def _stdout_can_encode(text: str) -> bool:
