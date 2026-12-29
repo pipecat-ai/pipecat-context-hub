@@ -6,7 +6,7 @@ Part of the [Pipecat Context Hub README](README.md). This file owns the `PIPECAT
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PIPECAT_HUB_DATA_DIR` | `~/.pipecat-context-hub` | Index, clones, and metadata location. Consumers of the metadata contract must honour it |
+| `PIPECAT_HUB_DATA_DIR` | `~/.pipecat-context-hub` | Location of the index, its metadata and the repo clones. With `PIPECAT_HUB_DATABASE_URL`, only of the clones and the list of deprecated APIs. Consumers of the metadata contract must honour it |
 | `PIPECAT_HUB_DATABASE_URL` | *(unset)* | Keep the index in this Postgres database instead of in Chroma and SQLite files. See [Keeping the index in Postgres](#keeping-the-index-in-postgres) |
 | `PIPECAT_HUB_EXTRA_REPOS` | *(empty)* | Comma-separated repo slugs to ingest alongside defaults (case-insensitive: a case variant of a slug already listed is ignored, the first spelling wins) |
 | `PIPECAT_HUB_FRAMEWORK_VERSION` | `latest` | Pin the framework repo to a specific git tag (e.g. `v0.0.96`), `latest` for its newest release tag, or `head` (or `main`) for its default branch |
@@ -158,8 +158,8 @@ are left as they were. The two are separate: a `refresh` updates only the one in
 - **The data directory is still used**, for the clones of the repos and for the list of
   deprecated APIs. So run `refresh` on each machine that runs `serve`: another machine's
   `serve` finds the index, but `check_deprecation` reports that its data is missing until
-  that machine has run `refresh` for the same Pipecat version. There is one such file for each
-  version, `deprecation_map_pg_<commit>.json`, of about 0.6 MB. Old ones are not deleted, because
+  that machine has run `refresh` for the same Pipecat commit. There is one such file for each
+  indexed Pipecat commit, `deprecation_map_pg_<commit>.json`, of about 0.6 MB. Old ones are not deleted, because
   another database may use them; you can delete them yourself.
 - **The [index metadata contract](index-contract.md) covers only the files.** Tools that read
   `metadata.db` directly do not see an index in Postgres.

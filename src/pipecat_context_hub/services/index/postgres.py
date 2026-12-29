@@ -460,7 +460,6 @@ class _BuildReader:
         self._execute = run
         self._tokenizer = tokenizer
         self._tables = _names(build)
-        #: The schema that holds pgvector.
         self.pgvector = pgvector
 
     def _run(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
