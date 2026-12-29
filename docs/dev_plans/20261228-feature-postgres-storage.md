@@ -43,13 +43,27 @@ shared hub is hosted are not.
   `DROP TABLE` that never locks the live one.
 - **The writer** (`PostgresIndexStore`) uses one connection that holds an advisory lock. An
   unpublished build that it finds when it opens is an interrupted refresh, and is continued.
-  First every source that it had not finished gets the live build's records back, so that a source
-  which cannot be fetched now is never lost. The markers that `refresh` writes before it deletes
-  a source tell which ones are finished.
-- **The reader** (`PostgresServingIndex`) looks up the live build once for each search and
-  stays on it. It needs neither the refresh lock nor reopening. A one-shot command and an export
-  stay on one build for all their reads. A read stops after 8 seconds unless Postgres sets
-  another limit, so slow searches cannot use up the connections.
+  It ignores the time limits that the role or the database sets, which are meant for readers.
+- **What may be published.** In a published build, each source is complete at the revision that
+  its marker names, or it is exactly as in the live build, marker included, or it is absent,
+  because it was removed on purpose or never was complete. No record is there without a marker.
+  One function (`_settle_sources`) makes this true, just before publishing and also when an
+  interrupted build is opened. It takes back from the live build what a refresh did not complete.
+  A repo's marker is written in the transaction that clears its pending flag, so finished sources
+  are not indexed again. Policy is checked there too: what is excluded by now is not taken back.
+- **A `--reset-index` build** has nothing to take back from. It is published without the sources
+  that failed, never with half of one, and the exit code is the usual one. A later plain `refresh`
+  fetches them (owner's decision, 2026-12-28).
+- **An empty build** replaces the live one only if every source was removed on purpose. Then no
+  build is live. If failures made it empty, the live one stays.
+- **The reader** (`PostgresServingIndex`) looks up the live build once for each tool call and
+  stays on it, for the deprecation map too. It needs neither the refresh lock nor reopening. A
+  one-shot command and an export stay on one build for all their reads.
+- **Slow searches** cannot block other calls. A read stops after 8 seconds unless Postgres sets
+  another limit, a search starts no read after 15 seconds, and searches together use at most six
+  of the eight connections.
+- **pgvector can be in any schema.** Each session looks up which one, and its search path is
+  `pg_catalog` and that schema only.
 - **Locks in the data directory.** Every refresh takes `clones.lock`, because refreshes share the
   clones. Only one that writes the embedded index takes `refresh.lock` as well.
 - **The address** is checked in one place (`_location`), against a strict pattern and then
@@ -91,7 +105,10 @@ machine, with the default corpus (28,392 records). The reranker was not availabl
 - A search that is still running after two more refreshes were published fails, and asks for a
   retry.
 - If a refresh is interrupted after it indexed a new Pipecat commit, and the next one cannot
-  fetch Pipecat, the published index reports the version of the commit before it.
+  fetch Pipecat, the commit before it is published again, because the version of the new one was
+  not recorded.
+- If every source fails in a `refresh --reset-index`, the live index stays, with the repos that
+  are excluded by now. The next plain `refresh` removes them.
 - The `metadata.db` read contract covers only the embedded index.
 - Keyword searches are slower than SQLite's (see Results).
 - `get_hub_status` shows the database's host name to every client. A hub open to others may want

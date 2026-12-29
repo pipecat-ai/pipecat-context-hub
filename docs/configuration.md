@@ -92,17 +92,28 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   ALTER DEFAULT PRIVILEGES IN SCHEMA pipecat_hub GRANT SELECT ON TABLES TO reader;
   ```
 
+  If pgvector is in a schema other than `public`, each user also needs `USAGE` on that one:
+  `GRANT USAGE ON SCHEMA <schema> TO reader`. The hub finds it there by itself.
+
 - **A `refresh` never disturbs searches.** It fills a separate copy and switches to it at
   the end, in one step. If it is interrupted, the index in use is unchanged and the next
-  `refresh` continues: it keeps the sources that were finished, and takes the others from the
-  index in use before it tries them again. The previous copy is kept until the next refresh, so allow for three
+  `refresh` continues, without indexing again the sources that were finished. The previous copy is kept until the next refresh, so allow for three
   copies during a refresh, at about 300 MB each for the default repos.
-- **`refresh --reset-index`** also builds a new copy, from nothing. It does not touch the
-  files in the data directory.
+- **A source is replaced whole or not at all.** If the docs or a repo cannot be fetched, or fail
+  while they are indexed, the new copy keeps what the index in use has of them, and the next
+  `refresh` tries again. A repo that you exclude or prune is removed. If that was the last one,
+  there is no index any more, and searches say so.
+- **`refresh --reset-index` can publish a partial index.** It also builds a new copy, but from
+  nothing, so a source that fails is missing afterwards, whole. The summary at the end marks it
+  `error`, and a later plain `refresh` fetches it. If every source fails, the index in use stays,
+  excluded repos included, until the next `refresh`. A reset does not touch the files in the data
+  directory.
 - **An index in the data directory stays available** while a `refresh` writes to Postgres. Two
   refreshes that share a data directory still run one at a time, because they share the clones.
-- **A read stops after 8 seconds**, so that slow searches cannot block the others. To choose
-  another limit, set `statement_timeout` for the user or the database in Postgres.
+- **A read stops after 8 seconds**, and a search that makes several of them starts no more after
+  15 seconds. `serve` runs at most six reads of searches at once, so that they never block status
+  and lookup calls. To choose another limit for one read, set `statement_timeout` for the user or
+  the database in Postgres. A `refresh` ignores the time limits that are set there.
 - **Results** are the same as with the files for keyword search. For meaning-based search,
   Postgres compares every record and Chroma uses an approximation, so Postgres can find a
   close match that Chroma misses.
@@ -142,7 +153,7 @@ Anything not set in any layer falls back to `HubConfig`'s field defaults
 
 One setting is different: `PIPECAT_HUB_DATABASE_URL` is ignored in a project
 `.env`, with a warning, and also in a config file that a `.env` names with
-`PIPECAT_HUB_CONFIG_FILE`. A repo you cloned could otherwise send the hub, and
+`PIPECAT_HUB_CONFIG_FILE`, also in the programs that the hub starts. A repo you cloned could otherwise send the hub, and
 the Postgres password stored on your machine (`~/.pgpass`, `PGPASSWORD`), to a
 server of its choice. Set it in the environment or in your own `config.toml`.
 

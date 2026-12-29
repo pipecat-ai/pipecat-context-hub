@@ -176,17 +176,19 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   client, because it can name the user and the server. A running `serve` recovers by itself once
   the database is back.
 - **`The index database took too long to answer`** — one read ran into the limit of 8 seconds, or
-  into the `statement_timeout` you set. Search for fewer or less common words, or check the load
+  into the `statement_timeout` you set, or a whole search took more than 15 seconds. Search for fewer or less common words, or check the load
   of the server.
 - **`an old one could not be deleted yet`** — the `refresh` succeeded. Something still reads an
   old copy of the index, and the next `refresh` deletes it.
 - **`may not read the index at …`** — the user in the address lacks rights on the tables,
-  often after a `refresh` created new ones. See the grants in the configuration guide.
+  often after a `refresh` created new ones, or on the schema that holds pgvector. See the grants in the configuration guide.
 - **`holds no index yet`** — run `refresh` with the variable set. An index in the data
-  directory is not copied.
+  directory is not copied. It also says this after a `refresh` removed the last source.
+- **The docs or a repo are missing after `refresh --reset-index`** — a reset starts from nothing
+  and publishes what it could fetch. Run a plain `refresh` to fetch the rest.
 - **`needs the pgvector extension`** — install pgvector on the server, then run
   `CREATE EXTENSION vector` in that database as an administrator.
-- **`Another refresh is already writing to …`** — a refresh is running, perhaps on another
+- **``Another `refresh` is already writing to …``** — a refresh is running, perhaps on another
   machine. Wait for it to finish. If none is, check that the address is not a pooler in
   transaction mode, which can keep the lock of a `refresh` that has ended.
 
