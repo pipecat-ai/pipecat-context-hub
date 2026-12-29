@@ -205,7 +205,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 ## Findings
 
 - **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
-- **Phase 2 result: every limit passed.** Measured on the code in b0fc743 (after the eighth review round), with 73 repositories indexed and pipecat at 8ffe5512. On the default repositories alone, four of the ten sampled sets are too small and the run fails. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+- **Phase 2 result: every limit passed.** Measured on the code in 57da4d0 (after the eighth review round and `/code-review`), with 73 repositories indexed and pipecat at 8ffe5512. On the default repositories alone, four of the ten sampled sets are too small and the run fails. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
 
 | Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
 |---|---|---|---|---|---|
@@ -226,7 +226,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 - **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
 - **Common words** alone moved 0% to 3% of windows.
-- **Cost:** `best_window` took 0.4 ms per search at the median and 1.5 ms at p95, 2.4 and 2.7 ms for five concepts, and 43 and 45 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 9.9 ms per pair before and 9.5 ms after, with 252 and 248 tokens.
+- **Cost:** `best_window` took 0.4 ms per search at the median and 1.8 ms at p95, 2.3 and 2.8 ms for five concepts, and 43 and 44 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 10.2 ms per pair before and 9.9 ms after, with 252 and 248 tokens.
 - **Load:** no measurable slowdown. `benchmark-http-load` at 16 clients for 15 seconds a step ran eight times, alternating between 8aaee82 (`main`) and 839a6ad in balanced order (branch, main, main, branch, then the reverse). The first run is left out, because the load average reached 100 during it:
 
   | Code | Runs | Searches/s, median (range) | Server CPU per search | The same two, one search in four with five concepts |
@@ -292,6 +292,11 @@ Found by the eighth review round and fixed in b8b1565 and b0fc743:
 
 The label rule was also questioned, because `readme` chunks get none. No ingester writes that type, so nothing changed.
 
+Found by `/code-review` after the eighth round and fixed in 57da4d0:
+
+- **Accented words.** The word pattern split a word at each accented letter, so a query with "début" matched "but" and could move the window to an unrelated part. Accented Latin letters and combining accents now belong to the word, and only words of ASCII letters and digits count. Text without accents is handled as before: 6,000 random comparisons with the old pattern showed no difference.
+- **A failed run.** The benchmark first missed the 50 ms limit on this fix, with 73 ms at p95 for the largest chunk. The machine was overloaded: timed alternately, the old pattern took 60.2 ms and the new one 61.8 ms. It passed with 44 ms once the load had dropped, with the same ranking table as before the fix.
+
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
@@ -302,10 +307,10 @@ Accepted, not fixed:
 
 ## Final Results
 
-Measured on b0fc743 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 839a6ad, which has the same code in `src/`.
+Measured on 57da4d0 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 839a6ad, before the accented-word fix, which adds about 3% to the time of choosing windows.
 
 - Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
 - Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up to first. One entered the top 5 and one left it.
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
-- Cost: 1.5 ms per search at p95; rerank time did not change, and the server used the same CPU time per search within 2%.
+- Cost: 1.8 ms per search at p95; rerank time did not change, and the server used the same CPU time per search within 2%.
 - Every acceptance limit passed.
