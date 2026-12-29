@@ -205,7 +205,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 ## Findings
 
 - **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
-- **Phase 2 result: every limit passed.** Measured on be73636 (after the eighth review round and three runs of `/code-review`), with 73 repositories indexed and pipecat at 8ffe5512. On the default repositories alone, four of the ten sampled sets are too small and the run fails. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+- **Phase 2 result: every limit passed.** Measured on be73636 (after the eighth review round and three runs of `/code-review`), with 73 repositories indexed and pipecat at 8ffe5512. On the default repositories alone, four of the ten sampled comment and sentence sets are too small and the run fails. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
 
 | Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
 |---|---|---|---|---|---|
@@ -219,6 +219,8 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 | code ts/js, before | 100 | 85% -> 85% (+0/-0) | 96% -> 96% (+0/-0) | 99% -> 99% (+0/-0) | 2% -> 2% |
 | docs, past | 100 | 15% -> 86% (+71/-0) | 36% -> 99% (+63/-0) | 48% -> 100% (+52/-0) | 11% -> 0% |
 | docs, before | 100 | 90% -> 90% (+0/-0) | 96% -> 97% (+1/-0) | 99% -> 99% (+0/-0) | 0% -> 0% |
+| class name + late word, past | 100 | 20% -> 76% (+58/-2) | 63% -> 94% (+33/-2) | 91% -> 99% (+9/-1) | 4% -> 0% |
+| question naming a method | 300 | 66% -> 66% (+2/-2) | 82% -> 82% (+0/-1) | 82% -> 82% (+0/-0) | 4% -> 4% |
 | handwritten | 27 | 7% -> 19% (+3/-0) | 26% -> 33% (+2/-0) | 41% -> 41% (+1/-1) | 15% -> 15% |
 | no answer (source, code, docs) | 36 | - | - | - | 100% -> 100% |
 
@@ -305,6 +307,13 @@ Found by a third `/code-review` and fixed in be73636:
 
 - **Common words (differs from the plan above).** The plan counts every word of three letters or more. Once a later window counted its label, that label gave it the class and method of the query for free, and one "and" or "what" that the start lacked was enough to win. `KrispVivaFilter.filter` fell from first to tenth for "how does KrispVivaFilter filter work and what does it call". A fixed list of 55 common words, the one the benchmark already had, no longer counts. For 600 questions that name a method (three phrasings over one new random sample of 200 methods; two of the phrasings were first used after the fix), first place against the first 1,000 characters went from 11 gained and 41 lost to 8 gained and 9 lost. The benchmark passed every limit; no set changed by more than one query. Smoke item 69 holds two live queries, frozen in `tests/fixtures/rerank_window/smoke_item_69.json`. The live ranking checks (35 with items 68 and 69) and the MCP client checks (51) passed on this fix.
 
+Added to the benchmark in 5759f37, because the last two bugs passed it:
+
+- **Two sets that use the names in a window's label.** "class name + late word, past" pairs a class name with a word that only one of its chunks has, past the cut. Its limit is that of the other sets past the cut: 80% in the top 5. "question naming a method" asks 300 questions in three forms, one for each method. Its limit is a net loss of 2% at top 1 and at top 5.
+- **They fail on the old code.** The first has 66% in the top 5 on 3645736, before the label fix. The second lost 14 of 300 first places on b409e98, before the common-word fix, with 6 allowed.
+- **The question set was changed after its first run.** With methods over 1,000 characters and a 3% limit it missed that bug: 7 lost, 9 allowed. It now takes methods over 1,500 characters. A second sample, not used for the change, also lost 14 on b409e98 and 3 on the current code.
+- **One timing limit failed in the run on 5759f37.** The largest chunk took 59.7 ms at p95, over the limit of 50, with a load average of 26 from other programs. Model time per pair had doubled for both texts, the unchanged one included. Every ranking limit passed. `src/` is the same as in be73636, which took 45 ms, so the timings under Findings are from be73636.
+
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
@@ -321,4 +330,4 @@ Measured on be73636, with pipecat 8ffe5512 indexed. The full table is under Find
 - Text before it: 7 of 500 queries slipped from first place to second or third, and one moved up to first. One entered the top 5, one left it, and the top 10 did not change.
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
 - Cost: 1.5 ms per search at p95; rerank time did not change, and the server used the same CPU time per search within 2%.
-- Every acceptance limit passed.
+- Every acceptance limit passed on be73636. The two sets added later passed too; one timing limit failed in that run, on a busy machine (Issues & Solutions).
