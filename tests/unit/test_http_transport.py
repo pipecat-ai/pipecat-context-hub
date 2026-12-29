@@ -1025,6 +1025,11 @@ run()
     assert "Another server took the port" in log
 
 
+# How early a correct wait can end: the clock moves in steps of about 16 ms on
+# Windows, the deadline can start from a reading one step old, and asyncio fires a
+# timer up to one step early.
+_CLOCK_SECS = 0.05
+
 # What may follow the deadline: the exit hooks, and time for a busy machine to end
 # the process. The states below would each last 45 seconds.
 _EXIT_SECS = http_transport._ATEXIT_TIMEOUT_SECS + 4.0
@@ -1089,7 +1094,7 @@ def test_the_process_ends_by_the_deadline_in_every_state(state: str, wait_secs: 
     assert "STOPPED-AT" in log
     assert took < wait_secs + _EXIT_SECS, log
     if state != "in an exit hook":
-        assert took >= wait_secs - http_transport._CLOSE_SECS, (
+        assert took >= wait_secs - http_transport._CLOSE_SECS - _CLOCK_SECS, (
             "running calls did not get the whole wait"
         )
         reported = "index left open" in log
