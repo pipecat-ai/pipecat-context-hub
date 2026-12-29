@@ -558,6 +558,109 @@ class TestBuilds:
         assert builds == (2,)  # the live one and the one before it
         assert tables == (6,)
 
+    @pytest.mark.parametrize("reset", [False, True])
+    @pytest.mark.parametrize(
+        ("live", "unfinished", "older_format"),
+        [
+            ([], 0, False),
+            ([], 1, False),
+            (["live"], 0, False),
+            (["live"], 2, False),
+            (["live", "previous"], 0, False),
+            (["live", "previous"], 1, False),
+            (["live", "previous"], 1, True),
+            (["live"], 0, True),
+        ],
+    )
+    @pytest.mark.parametrize("older", [0, 2])
+    def test_what_is_left_when_the_copy_starts(
+        self,
+        storage: StorageConfig,
+        database: str,
+        monkeypatch: pytest.MonkeyPatch,
+        live: list[str],
+        unfinished: int,
+        older_format: bool,
+        older: int,
+        reset: bool,
+    ) -> None:
+        """The live build and the one before it. Everything else only takes the space that
+        the copy needs, and a refresh that ran out of it never got to the clean-up."""
+        store = pg.PostgresIndexStore(storage)
+        store.discard()
+        store.close()
+        numbers = itertools.count(1)
+        with psycopg.connect(database, autocommit=True) as conn:
+
+            def build(*, address: str = "local", published: bool = True) -> int:
+                number = next(numbers)
+                conn.execute(
+                    "INSERT INTO pipecat_hub.build (id, address, format, published_at)"
+                    " VALUES (%s, %s, %s, CASE WHEN %s THEN now() END)",
+                    (number, address, pg._FORMAT - older_format, published),
+                )
+                for statement in pg._BUILD_TABLES:
+                    conn.execute(
+                        sql.SQL(statement).format(
+                            pgvector=sql.Identifier("public"), **pg._names(number)
+                        )
+                    )
+                return number
+
+            others = {build(address="other"), build(address="other", published=False)}
+            for _ in range(older):
+                build()
+            kept = {name: build() for name in reversed(live)}
+            for _ in range(unfinished):
+                build(published=False)
+            if live:
+                conn.execute(
+                    "INSERT INTO pipecat_hub.live VALUES ('local', %s, %s)",
+                    (kept["live"], kept.get("previous")),
+                )
+
+            def on_disk() -> set[int]:
+                rows = conn.execute("SELECT id FROM pipecat_hub.build").fetchall()
+                tables = conn.execute(
+                    "SELECT DISTINCT split_part(tablename, '_', 2)::bigint FROM pg_tables"
+                    " WHERE schemaname = 'pipecat_hub' AND tablename ~ '_[0-9]+$'"
+                ).fetchall()
+                assert sorted(rows) == sorted(tables)
+                return {number for (number,) in rows}
+
+            assert len(on_disk()) == 2 + older + len(live) + unfinished
+            seen: list[set[int]] = []
+            create = pg.PostgresIndexStore._create
+
+            def watched(store: Any, *args: Any) -> int:
+                seen.append(on_disk())
+                return create(store, *args)
+
+            monkeypatch.setattr(pg.PostgresIndexStore, "_create", watched)
+            pg.PostgresIndexStore(storage, reset=reset).close()
+        assert seen == [others | set(kept.values())]
+
+    def test_an_old_build_that_is_read_does_not_stop_a_refresh(
+        self, storage: StorageConfig, database: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An export can hold one for long. The others still go, and the limit on the wait
+        does not last."""
+        monkeypatch.setattr(pg, "_DROP_WAIT_MS", 50)
+        left = []
+        with monkeypatch.context() as patched:
+            patched.setattr(pg.PostgresIndexStore, "_drop_old_builds", lambda self: None)
+            for _ in range(3):
+                store = pg.PostgresIndexStore(storage)
+                left.append(store._reader.build)
+                store.close()
+        with psycopg.connect(database) as reader:
+            reader.execute(f"SELECT count(*) FROM pipecat_hub.chunk_{left[1]}")
+            store = pg.PostgresIndexStore(storage)
+            assert store._conn.execute("SHOW lock_timeout").fetchone() == ("0",)
+            store.close()
+            builds = {row[0] for row in reader.execute("SELECT id FROM pipecat_hub.build")}
+        assert builds == {left[1], store._reader.build}
+
     def test_ids_grow_only_with_the_records(self, storage: StorageConfig, database: str) -> None:
         """One repo fails at every refresh while another one changes. The restored records
         were numbered after the highest id, on top of the ids they had, so ids doubled."""

@@ -197,8 +197,8 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
 - **`The index database took too long to answer`** — one read ran into the limit of 8 seconds, or
   into the `statement_timeout` you set, or a whole search took more than 15 seconds. Search for fewer or less common words, or check the load
   of the server.
-- **`an old one could not be deleted yet`** — the `refresh` succeeded. Something still reads an
-  old copy of the index, and the next `refresh` deletes it.
+- **`An old copy of the index could not be deleted yet`** — this does not stop the `refresh`.
+  Something still reads that copy, and the next `refresh` deletes it.
 - **`may not read the index at …`** — the user in the address lacks rights on the tables,
   often after a `refresh` created new ones, or on the schema that holds pgvector. See the grants in the configuration guide.
 - **`holds no index yet`** — run `refresh` with the variable set. An index in the data

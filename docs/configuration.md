@@ -124,7 +124,7 @@ are left as they were. The two are separate: a `refresh` updates only the one in
 
 - **A `refresh` never disturbs searches.** It fills a separate copy and switches to it at
   the end, in one step. If it is interrupted, the index in use is unchanged. The next `refresh`
-  deletes the unfinished copy and starts again, so it also indexes again what the interrupted one
+  deletes what the interrupted one left and starts again, so it also indexes again what that one
   had finished. The previous copy is kept until the next refresh, so allow for three
   copies during a refresh, at about 300 MB each for the default repos.
 - **A source is replaced whole or not at all.** If the docs or a repo cannot be fetched, or fail

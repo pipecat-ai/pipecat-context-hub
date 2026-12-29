@@ -839,12 +839,8 @@ class PostgresIndexStore:
         # here on only the owners just checked can replace a table.
         self._refuse_unsafe_objects()
 
-        for (unfinished,) in conn.execute(
-            "SELECT id FROM pipecat_hub.build WHERE address = %s AND published_at IS NULL",
-            (_ADDRESS,),
-        ).fetchall():
-            logger.info("Dropping what a refresh that did not finish left")
-            self._drop(unfinished)
+        # Before the copy, which needs the space.
+        self._drop_old_builds()
         live = _live_build(conn, self.location)
         self._live = (
             None if live is None else _BuildReader(live[0], pgvector, self._run, self._tokenizer)
@@ -1233,27 +1229,30 @@ class PostgresIndexStore:
         self._drop_old_builds()
 
     def _drop_old_builds(self) -> None:
-        """Drop every build but the live one and the one before it.
+        """Drop every build but the live one and the one before it, which searches may still
+        be reading.
 
-        The new build is live by now, so a failure here must not fail the refresh.
-        The next one tries again.
+        The others are what an interrupted refresh left, published or not. A failure does
+        not stop the refresh, and the next one tries again.
         """
         with self._lock:
-            try:
-                self._conn.execute(f"SET lock_timeout = {_DROP_WAIT_MS:d}")
-                old = self._conn.execute(
-                    "SELECT b.id FROM pipecat_hub.build b JOIN pipecat_hub.live l USING (address)"
-                    " WHERE b.address = %s AND b.id <> l.build AND b.id IS DISTINCT FROM l.previous",
-                    (_ADDRESS,),
-                ).fetchall()
-                for (build,) in old:
-                    self._drop(build)
-            except psycopg.Error as exc:
-                logger.warning(
-                    "The new index is live, but an old one could not be deleted yet (%s). "
-                    "The next refresh tries again",
-                    str(exc).strip(),
-                )
+            old = self._conn.execute(
+                "SELECT b.id FROM pipecat_hub.build b LEFT JOIN pipecat_hub.live l USING (address)"
+                " WHERE b.address = %s AND b.id IS DISTINCT FROM l.build"
+                " AND b.id IS DISTINCT FROM l.previous",
+                (_ADDRESS,),
+            ).fetchall()
+            for (build,) in old:
+                try:
+                    with self._conn.transaction():
+                        self._conn.execute(f"SET LOCAL lock_timeout = {_DROP_WAIT_MS:d}")
+                        self._drop(build)
+                except psycopg.Error as exc:
+                    logger.warning(
+                        "An old copy of the index could not be deleted yet (%s). "
+                        "The next refresh tries again",
+                        str(exc).strip(),
+                    )
 
     # -- reads of the build being written ----------------------------------
 
