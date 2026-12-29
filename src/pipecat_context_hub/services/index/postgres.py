@@ -142,7 +142,7 @@ _BUILD_TABLES = (
     """CREATE TABLE {vec} (
         id bigint PRIMARY KEY,
         filters jsonb NOT NULL,
-        embedding vector NOT NULL)""",
+        embedding {pgvector}.vector NOT NULL)""",
     # Stored inline (PLAIN): fetching each vector out of line made a scan of
     # them about three times slower. CREATE TABLE takes STORAGE only since
     # Postgres 16.
@@ -423,6 +423,7 @@ class _BuildReader:
     def __init__(
         self,
         build: int,
+        pgvector: str,
         run: Callable[[sql.Composed, Sequence[Any]], list[tuple[Any, ...]]],
         tokenizer: _Tokenizer,
         published_at: datetime | None = None,
@@ -433,6 +434,8 @@ class _BuildReader:
         self._execute = run
         self._tokenizer = tokenizer
         self._tables = _names(build)
+        #: The schema that holds pgvector.
+        self.pgvector = pgvector
 
     def _run(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
         # A search text or filter can hold NUL, which a stored text never does.
@@ -463,11 +466,17 @@ class _BuildReader:
         rows = self._run(
             sql.SQL(
                 "WITH hit AS MATERIALIZED ("
-                " SELECT id, embedding <=> %s::vector AS distance FROM {vec}"
+                " SELECT id, embedding OPERATOR({pgvector}.<=>) %s::{pgvector}.vector AS distance"
+                " FROM {vec}"
                 " WHERE {where} ORDER BY distance, id LIMIT %s)"
                 " SELECT {record}, hit.distance"
                 " FROM hit JOIN {chunk} c USING (id) ORDER BY hit.distance, id"
-            ).format(where=where, record=_RECORD, **self._tables),
+            ).format(
+                where=where,
+                record=_RECORD,
+                pgvector=sql.Identifier(self.pgvector),
+                **self._tables,
+            ),
             [vector, *params, query.limit],
         )
         results = []
@@ -650,37 +659,36 @@ class _BuildReader:
         return page
 
 
-def _live_build(conn: _Conn) -> tuple[int, datetime] | None:
-    """The live build and when it was published, or None when there is none that this
-    version can read."""
+# The schema that holds pgvector. It can be any.
+_PGVECTOR_SCHEMA = sql.SQL(
+    "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace"
+    " WHERE e.extname = 'vector'"
+)
+
+
+def _live_build(conn: _Conn) -> tuple[int, datetime, str] | None:
+    """The live build, when it was published, and the schema that holds pgvector. None when
+    there is no build that this version can read."""
     try:
         row = conn.execute(
-            "SELECT b.id, b.published_at FROM pipecat_hub.live l JOIN pipecat_hub.build b ON b.id = l.build"
-            " WHERE l.address = %s AND b.format = %s",
+            # Without pgvector, a schema where nobody can put another `vector`.
+            sql.SQL(
+                "SELECT b.id, b.published_at, coalesce(({}), 'pg_catalog')"
+                " FROM pipecat_hub.live l JOIN pipecat_hub.build b ON b.id = l.build"
+                " WHERE l.address = %s AND b.format = %s"
+            ).format(_PGVECTOR_SCHEMA),
             (_ADDRESS, _FORMAT),
         ).fetchone()
     except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
         return None  # nothing was ever written here
-    return None if row is None else (int(row[0]), row[1])
-
-
-def _find_vector(conn: _Conn) -> bool:
-    """Look names up only in Postgres's own schema and the one that holds pgvector.
-
-    That can be any schema. Leaving out the others keeps an object that somebody else
-    made in one of them from being used in place of Postgres's or pgvector's own.
-    False, and nothing changes, if the database has no pgvector.
-    """
-    return bool(
-        conn.execute(
-            "SELECT set_config('search_path', 'pg_catalog, ' || quote_ident(n.nspname), false)"
-            " FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace"
-            " WHERE e.extname = 'vector'"
-        ).fetchone()
-    )
+    return None if row is None else (int(row[0]), row[1], str(row[2]))
 
 
 def _configure(conn: _Conn) -> None:
+    # First, and for every session: names without a schema mean Postgres's own objects, and
+    # never one that another user made in a schema that both can use. So pgvector's names
+    # are always written with its schema. Unless it is listed, pg_temp comes first.
+    conn.execute("SET search_path TO pg_catalog, pg_temp")
     # Compiling these short queries costs more than running them.
     conn.execute("SET jit = off")
     # Join in the order written: a keyword search joins one table for each word, and
@@ -690,7 +698,6 @@ def _configure(conn: _Conn) -> None:
 
 def _configure_reader(conn: _Conn) -> None:
     _configure(conn)
-    _find_vector(conn)
     # A limit that the address, the role or the database sets is left as it is.
     conn.execute(
         "SELECT set_config('statement_timeout', %s, false)"
@@ -746,18 +753,7 @@ class PostgresIndexStore:
             raise RefreshInProgressError(
                 f"Another `refresh` is already writing to {self.location}. Wait for it to finish."
             )
-        # Looked up first, because creating one that exists can still need
-        # rights that the role may lack.
-        if not _find_vector(conn):
-            try:
-                conn.execute("CREATE EXTENSION vector")
-                _find_vector(conn)
-            except psycopg.Error as exc:
-                raise IndexUnavailableError(
-                    f"The database at {self.location} needs the pgvector extension, and it "
-                    f"could not be created: {str(exc).strip()}. Install pgvector on the server, "
-                    "then run `CREATE EXTENSION vector` in this database as an administrator."
-                ) from exc
+        pgvector = self._find_pgvector()
         # Also looked up first: even with IF NOT EXISTS it needs CREATE on the database.
         if not conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'pipecat_hub'").fetchone():
             conn.execute("CREATE SCHEMA pipecat_hub")
@@ -781,21 +777,45 @@ class PostgresIndexStore:
         # What a source goes back to when this refresh does not complete it. After
         # `--reset-index` that is nothing: the new index lacks it.
         self._fallback = (
-            None if reset or live is None else _BuildReader(live[0], self._run, self._tokenizer)
+            None
+            if reset or live is None
+            else _BuildReader(live[0], pgvector, self._run, self._tokenizer)
         )
         build_id = (
             resumed
             if resumed is not None
-            else self._create(None if reset or live is None else live[0])
+            else self._create(None if reset or live is None else live[0], pgvector)
         )
-        self._reader = _BuildReader(build_id, self._run, self._tokenizer)
+        self._reader = _BuildReader(build_id, pgvector, self._run, self._tokenizer)
         self._find_next_id()
         logger.info("Writing index build %d in %s", build_id, self.location)
+
+    def _find_pgvector(self) -> str:
+        """The schema that holds pgvector, which is installed if it is missing."""
+        conn = self._conn
+        # Looked up first, because creating one that exists can still need
+        # rights that the role may lack.
+        found = conn.execute(_PGVECTOR_SCHEMA).fetchone()
+        if found is None:
+            try:
+                with conn.transaction():
+                    # Where this user's new objects go; pg_catalog refuses them.
+                    conn.execute("SET LOCAL search_path TO DEFAULT")
+                    conn.execute("CREATE EXTENSION vector")
+                found = conn.execute(_PGVECTOR_SCHEMA).fetchone()
+            except psycopg.Error as exc:
+                raise IndexUnavailableError(
+                    f"The database at {self.location} needs the pgvector extension, and it "
+                    f"could not be created: {str(exc).strip()}. Install pgvector on the server, "
+                    "then run `CREATE EXTENSION vector` in this database as an administrator."
+                ) from exc
+        assert found is not None  # nosec B101 - it was found, or it was just created
+        return str(found[0])
 
     def _find_next_id(self) -> None:
         self._next_id = int(self._reader.rows("SELECT coalesce(max(id), 0) + 1 FROM {chunk}")[0][0])
 
-    def _create(self, source: int | None) -> int:
+    def _create(self, source: int | None, pgvector: str) -> int:
         conn = self._conn
         with conn.transaction():
             row = conn.execute(
@@ -806,7 +826,7 @@ class PostgresIndexStore:
             build = int(row[0])
             tables = _names(build)
             for statement in _BUILD_TABLES:
-                conn.execute(sql.SQL(statement).format(**tables))
+                conn.execute(sql.SQL(statement).format(pgvector=sql.Identifier(pgvector), **tables))
             if source is not None:
                 for name, old in _names(source).items():
                     conn.execute(
@@ -1274,12 +1294,7 @@ class PostgresServingIndex:
             raise IndexUnavailableError(
                 "The Pipecat context index was replaced during this call. Retry it."
             ) from exc
-        except (
-            psycopg.errors.InsufficientPrivilege,
-            # Postgres does not find pgvector in a schema that the user may not use.
-            psycopg.errors.UndefinedObject,
-            psycopg.errors.UndefinedFunction,
-        ) as exc:
+        except psycopg.errors.InsufficientPrivilege as exc:
             # Each refresh creates new tables, so a grant on the old ones is not enough.
             _log_reason(self.location, exc)
             raise IndexUnavailableError(
@@ -1304,8 +1319,8 @@ class PostgresServingIndex:
         live = self._with_connection(_live_build)
         if live is None:
             raise _not_built(self.location)
-        build, published_at = live
-        return _BuildReader(build, self._run, self._tokenizer, published_at)
+        build, published_at, pgvector = live
+        return _BuildReader(build, pgvector, self._run, self._tokenizer, published_at)
 
     def snapshot(self) -> _Snapshot:
         call = _CALL.get()
@@ -1359,5 +1374,6 @@ class PostgresServingIndex:
 
         A page is large and can take long to send, so no time limit applies.
         """
-        reader = _BuildReader(self._live_reader().build, self._run_unlimited, self._tokenizer)
+        live = self._live_reader()
+        reader = _BuildReader(live.build, live.pgvector, self._run_unlimited, self._tokenizer)
         return reader.vector_page(offset=offset, limit=limit, include=include)

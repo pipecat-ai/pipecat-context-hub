@@ -327,7 +327,7 @@ class TestSameAnswersAsEmbedded:
                 sent.append(query.as_string())
                 return index._run(query, params)
 
-            reader = pg._BuildReader(index._live_reader().build, run, index._tokenizer)
+            reader = pg._BuildReader(index._live_reader().build, "public", run, index._tokenizer)
             reader.keyword_search(IndexQuery(query_text="a.a.b.a a.a.b.a b " * 20))
             assert sent[0].count('."post_') == 3  # a and b of the phrase, and b
         finally:
@@ -416,6 +416,71 @@ _READS: dict[str, Callable[[Any], Any]] = {
         index, "", filters={"content_type": "doc"}, filter_only=True
     ),
 }
+
+
+def _make_decoys(conn: Any, schema: str, *, pgvector: str) -> None:
+    """Put objects in *schema* that fail when used, and that fit the hub's queries better
+    than those of Postgres and pgvector if *schema* is searched as well."""
+    names = {"s": sql.Identifier(schema), "v": sql.Identifier(pgvector)}
+
+    def run(text: str, **more: sql.Composable) -> None:
+        conn.execute(sql.SQL(text).format(**names, **more))
+
+    def function(name: str, arguments: str, result: str) -> None:
+        run(
+            "CREATE FUNCTION {s}.{name}(" + arguments + ") RETURNS " + result + " LANGUAGE plpgsql"
+            " AS $$ BEGIN RAISE EXCEPTION 'a decoy was used'; END $$",
+            name=sql.Identifier(name),
+        )
+
+    function("quote_ident", "name", "text")
+    function("hashtextextended", "text, int", "bigint")
+    function("set_config", "name, text, boolean", "text")
+    function("set_config", "text, name, boolean", "text")
+    function("coalesce", "name, text", "text")
+    function("ln", "int", "float8")
+    for i, (left, operator, right) in enumerate(
+        [
+            ("name", "=", "varchar"),
+            ("int", "*", "numeric"),  # tf * 2.2
+            ("numeric", "/", "float8"),
+            ("float8", "*", "int"),
+            ("float8", "*", "numeric"),
+            ("numeric", "*", "float8"),
+            ("numeric", "+", "float8"),
+            ("float8", "+", "numeric"),
+            ("float8", "-", "numeric"),
+            ("int", "+", "numeric"),
+            ("jsonb", "@>", "text"),
+            ("{v}.vector", "<=>", "text"),
+            ("text", "<=>", "{v}.vector"),
+            *([("{v}.vector", "<=>", "{v}.vector")] if schema != pgvector else []),
+        ]
+    ):
+        function(f"decoy_{i}", f"{left}, {right}", "boolean" if operator in "=@>" else "float8")
+        run(
+            "CREATE OPERATOR {s}."
+            + operator
+            + " (LEFTARG = "
+            + left
+            + ", RIGHTARG = "
+            + right
+            + ", FUNCTION = {s}.{name})",
+            name=sql.Identifier(f"decoy_{i}"),
+        )
+    for name in ("text", "jsonb", "int4", "int8", "float8", *["vector"] * (schema != pgvector)):
+        run("CREATE TYPE {s}.{name} AS (x int)", name=sql.Identifier(name))
+    if schema != pgvector:
+        function("cast_vector", "pg_catalog.text", "{s}.vector")
+        run(
+            "CREATE CAST (pg_catalog.text AS {s}.vector)"
+            " WITH FUNCTION {s}.cast_vector(pg_catalog.text) AS IMPLICIT"
+        )
+        function("uncast_vector", "{s}.vector", "pg_catalog.text")
+        run(
+            "CREATE CAST ({s}.vector AS pg_catalog.text)"
+            " WITH FUNCTION {s}.uncast_vector({s}.vector) AS IMPLICIT"
+        )
 
 
 @needs_server
@@ -762,14 +827,51 @@ class TestBuilds:
                 conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
                 conn.execute(sql.SQL("DROP ROLE {}").format(role))
 
+    def test_the_hub_installs_pgvector_where_the_database_wants_it(
+        self, storage: StorageConfig, database: str, serving: Any
+    ) -> None:
+        """In the first schema of the user's own search path, though the hub never searches it."""
+        name = sql.Identifier(str(conninfo.conninfo_to_dict(database)["dbname"]))
+        try:
+            with psycopg.connect(database, autocommit=True) as conn:
+                conn.execute("DROP EXTENSION IF EXISTS vector CASCADE")
+                conn.execute("CREATE SCHEMA mine")
+                conn.execute(sql.SQL("ALTER DATABASE {} SET search_path = mine").format(name))
+            _publish(storage, [_make_record("a", "text")])
+            assert _ids(_vector(serving(), 0)) == ["a"]
+            with psycopg.connect(database) as conn:
+                row = conn.execute(
+                    "SELECT extnamespace::regnamespace::text FROM pg_extension"
+                    " WHERE extname = 'vector'"
+                ).fetchone()
+            assert row == ("mine",)
+        finally:
+            with psycopg.connect(database, autocommit=True) as conn:
+                conn.execute(sql.SQL("ALTER DATABASE {} RESET search_path").format(name))
+                conn.execute("DROP EXTENSION IF EXISTS vector CASCADE")
+                conn.execute("DROP SCHEMA IF EXISTS pipecat_hub, mine CASCADE")
+
     @pytest.mark.parametrize("schema", ["public", "Extra ext"])
-    def test_pgvector_in_any_schema(self, tmp_path: Path, schema: str) -> None:
-        """Both ends find it outside the search path, also as users with few rights. What
-        others put in a schema that everyone can write to is not used."""
+    def test_other_users_objects_are_never_used(
+        self, tmp_path: Path, schema: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """pgvector can be in any schema, and other users can write to that one and to
+        `public`. Functions, operators, types and casts that they made there, and that fit
+        a query better than Postgres's own, are not used. Users with few rights do."""
         assert _SERVER
-        users = {end: f"{end}_{uuid.uuid4().hex[:12]}" for end in ("writer", "reader")}
+        users = {end: f"{end}_{uuid.uuid4().hex[:12]}" for end in ("writer", "reader", "other")}
         name = f"pipecat_hub_test_{uuid.uuid4().hex[:12]}"
         where = sql.Identifier(schema)
+        first: dict[int, str] = {}
+        execute = psycopg.Connection.execute
+
+        def recorded(conn: Any, query: Any, *args: Any, **options: Any) -> Any:
+            if conn.info.user in users.values():
+                first.setdefault(id(conn), str(query))
+                sessions.append(conn)  # so that no id is used twice
+            return execute(conn, query, *args, **options)
+
+        sessions: list[Any] = []
 
         def storage_of(user: str) -> StorageConfig:
             url = conninfo.make_conninfo(_SERVER, dbname=name, user=users[user], password="x")
@@ -788,12 +890,31 @@ class TestBuilds:
                     for role in ends.values():
                         run("CREATE ROLE {role} LOGIN PASSWORD 'x'", role=role)
                     run("CREATE SCHEMA IF NOT EXISTS {where}", where=where)
-                    run("CREATE EXTENSION vector SCHEMA {where}", where=where)
-                    if schema != "public":
-                        run("CREATE TYPE public.vector AS (x int)")
                     run("GRANT USAGE ON SCHEMA {where} TO {writer}", where=where, **ends)
                     run("CREATE SCHEMA pipecat_hub AUTHORIZATION {writer}", **ends)
-                    _publish(storage_of("writer"), [_make_record("a", "text")])
+                    run("CREATE EXTENSION vector SCHEMA {where}", where=where)
+                    run(
+                        "GRANT CREATE, USAGE ON SCHEMA {where}, public TO {other}",
+                        where=where,
+                        **ends,
+                    )
+                    with psycopg.connect(
+                        conninfo.make_conninfo(url, user=users["other"], password="x"),
+                        autocommit=True,
+                    ) as other:
+                        for target in {"public", schema}:
+                            _make_decoys(other, target, pgvector=schema)
+
+                    monkeypatch.setattr(psycopg.Connection, "execute", recorded)
+                    records = [_make_record("a", "some text"), _make_record("b", "some text")]
+                    _publish(storage_of("writer"), records, {"repo:x:commit_sha": "1"})
+                    store = pg.PostgresIndexStore(storage_of("writer"))
+                    asyncio.run(store.delete_by_repo("pipecat-ai/pipecat"))
+                    store.restore("pipecat-ai/pipecat", ["repo:x:commit_sha"], from_live=True)
+                    assert _ids(_vector(store, 0)) == _ids(_vector(store, 0)) != []
+                    store.publish()
+                    store.close()
+
                     run("GRANT USAGE ON SCHEMA pipecat_hub TO {reader}", **ends)
                     run("GRANT SELECT ON ALL TABLES IN SCHEMA pipecat_hub TO {reader}", **ends)
                     if schema != "public":
@@ -804,15 +925,15 @@ class TestBuilds:
                         run("GRANT USAGE ON SCHEMA {where} TO {reader}", where=where, **ends)
                     index = pg.PostgresServingIndex(storage_of("reader"))
                     try:
-                        assert _ids(_vector(index, 0)) == ["a"]
-                        assert _ids(_keyword(index, "text")) == ["a"]
-                        path = index._with_connection(
-                            lambda conn: conn.execute("SHOW search_path").fetchone()
-                        )
-                        quoted = schema if schema == "public" else f'"{schema}"'
-                        assert path == (f"pg_catalog, {quoted}",)
+                        for filters in _FILTERS:
+                            _vector(index, 0, filters=filters)
+                            _keyword(index, "some.text text", filters=filters)
+                        for read in _READS.values():
+                            assert read(index)
                     finally:
                         index.close()
+                assert len(first) >= 3
+                assert set(first.values()) == {"SET search_path TO pg_catalog, pg_temp"}
             finally:
                 admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
                 for user in users.values():
