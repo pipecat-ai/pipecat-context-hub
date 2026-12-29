@@ -205,7 +205,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 ## Findings
 
 - **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
-- **Phase 2 result: every limit passed.** Measured on the code in b9bb384 (during the seventh review round), with pipecat 8ffe5512 indexed. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+- **Phase 2 result: every limit passed.** Measured on the code in b0fc743 (after the eighth review round), with 73 repositories indexed and pipecat at 8ffe5512. On the default repositories alone, four of the ten sampled sets are too small and the run fails. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
 
 | Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
 |---|---|---|---|---|---|
@@ -226,7 +226,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 - **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
 - **Common words** alone moved 0% to 3% of windows.
-- **Cost:** `best_window` took 1.5 ms per search at p95, 3.4 ms for five concepts and 45 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 11.2 ms per pair before and 11.3 ms after, with 252 and 248 tokens.
+- **Cost:** `best_window` took 0.4 ms per search at the median and 1.5 ms at p95, 2.4 and 2.7 ms for five concepts, and 43 and 45 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 9.9 ms per pair before and 9.5 ms after, with 252 and 248 tokens.
 - **Load:** no measurable slowdown. `benchmark-http-load` at 16 clients for 15 seconds a step ran eight times, alternating between 8aaee82 (`main`) and 839a6ad in balanced order (branch, main, main, branch, then the reverse). The first run is left out, because the load average reached 100 during it:
 
   | Code | Runs | Searches/s, median (range) | Server CPU per search | The same two, one search in four with five concepts |
@@ -235,7 +235,7 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
   | With the change | 3 | 7.6 (6.3 to 11.0) | 1.05 s | 3.6 (3.1 to 4.8), 2.23 s |
 
   Other programs used one to five cores during these runs, so searches per second mostly shows how busy the machine was. CPU per search is the better comparison. In the quietest pair, `main` reached 10.0 and 9.5 and the branch 11.0 and 9.1. Two earlier pairs with `main` always first had the branch slower (3.8 to 6.9 against 6.8 to 12.2), as did `benchmark-rerank` at batch size 4 (237 and 262 ms against 204 and 200 ms).
-- **Rerank time:** no difference when both texts alternate in one process: 189.8 ms before and 190.3 ms after (median of 96 calls each, on the candidates of the load benchmark's 24 single searches). This is the check that rules out the slower `benchmark-rerank` figures above.
+- **Rerank time:** no difference when both texts alternate in one process. On the candidates of the load benchmark's 24 single searches the median was 189.8 ms before and 190.3 ms after (96 calls each). On the 10 queries of `benchmark-rerank` it was 175.0 and 177.9 ms at batch size 4 (70 calls each), and 299.0 and 297.4 ms at 32 (50 calls each). Only 4 of the 200 texts in those 10 queries differ, so the slower `benchmark-rerank` figures above came from the machine, not from the text.
 - **MCP client:** 46 live checks pass on 839a6ad, installed as a separate tool and called over stdio by the MCP SDK's client: items 1 to 6, 10, 34 to 37 and 46 to 50, and the 30 ranking checks below. Items 34 to 37 and 46 to 48 ran one symbol each.
 - **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the index refreshed on 2026-12-12. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10, with `low_confidence` true, to first, with `low_confidence` false. Repeated on 4ce0195 with the same result.
 
@@ -283,6 +283,15 @@ Found by the seventh review round and fixed in 3f9d779 and b9bb384:
 - **Reranker model (differs from the plan above).** The plan says the benchmark uses the configured model. It always measures the default one, because the test setup removes `PIPECAT_HUB_*` settings and the limits were set for that model. The report now names it.
 - **Docs.** `docs/reranking.md` did not say that words under three characters do not count.
 
+Found by the eighth review round and fixed in b8b1565 and b0fc743:
+
+- **Benchmark index.** The benchmark needs more than the default repositories, and nothing said so. The instructions and the failure message do now, and the report lists the commit of every indexed repository.
+- **Medians.** The five-concept and largest-chunk timings had no median, and the single one used a rough formula. All three now give a median and p95.
+- **Timing evidence.** The first check of rerank time used other queries than `benchmark-rerank`. It now covers both.
+- **Smoke item 67.** It did not give the exact earlier rank, which was 17.
+
+The label rule was also questioned, because `readme` chunks get none. No ingester writes that type, so nothing changed.
+
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
@@ -293,7 +302,7 @@ Accepted, not fixed:
 
 ## Final Results
 
-Measured on b9bb384 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 839a6ad, which has the same code in `src/`.
+Measured on b0fc743 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 839a6ad, which has the same code in `src/`.
 
 - Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
 - Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up to first. One entered the top 5 and one left it.
