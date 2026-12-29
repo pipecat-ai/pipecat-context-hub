@@ -220,7 +220,8 @@ class StorageConfig(BaseModel):
     def postgres_deprecation_maps(self) -> list[Path]:
         """Every deprecation map here that belongs to an index in Postgres."""
         found = self.data_dir.glob("deprecation_map_pg_*.json")
-        return sorted(path for path in found if path.is_file())
+        # Not `Path.is_file`, which raises for a link that leads somewhere forbidden.
+        return sorted(path for path in found if os.path.isfile(path))
 
     @property
     def index_artifact_paths(self) -> tuple[Path, ...]:

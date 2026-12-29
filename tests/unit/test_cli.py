@@ -2158,19 +2158,20 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         before = [postgres_map.stat() for postgres_map in postgres_maps]
         (data_dir / "chroma").mkdir()
         (data_dir / "chroma" / "old.bin").write_text("old")
-        link = data_dir / "link"
+        links = [data_dir / name for name in ("link", "deprecation_map_pg_abc1234.json")]
         if sys.platform != "win32":
-            # Its target cannot even be looked at. Python 3.14 calls that "not a directory".
-            forbidden = tmp_path / "forbidden"
-            link.symlink_to(forbidden / "x")
-            is_dir = Path.is_dir
+            # Their target cannot even be looked at. Python 3.14 calls that "not a directory".
+            for link in links:
+                link.symlink_to(tmp_path / "forbidden" / "x")
+            for name in ("is_dir", "is_file"):
+                look = getattr(Path, name)
 
-            def refused(path: Path, **options: Any) -> bool:
-                if path == link:
-                    raise PermissionError(13, "Permission denied", str(path))
-                return is_dir(path, **options)
+                def refused(path: Path, look: Any = look, **options: Any) -> bool:
+                    if path in links:
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return bool(look(path, **options))
 
-            monkeypatch.setattr(Path, "is_dir", refused)
+                monkeypatch.setattr(Path, name, refused)
 
         monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
         monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(data_dir))
@@ -2186,7 +2187,7 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
             (stat.st_ino, stat.st_mtime_ns) for stat in before
         ]
         assert not (data_dir / "chroma").exists()
-        assert not link.is_symlink()
+        assert not any(link.is_symlink() for link in links)
         # Config file survives and still loads without error afterward.
         assert config_file.exists()
         load_global_config()
