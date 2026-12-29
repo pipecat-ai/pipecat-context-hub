@@ -656,7 +656,8 @@ def _delete_local_index_storage(data_dir: Path, *, keep: Collection[str] = ()) -
         )
     if keep:
         for path in [path for path in resolved_data_dir.iterdir() if path.name not in keep]:
-            if path.is_dir() and not is_reparse_link(path):
+            # The link first: `is_dir` follows it, and raises if it leads somewhere forbidden.
+            if not is_reparse_link(path) and path.is_dir():
                 shutil.rmtree(path, ignore_errors=True)
             else:
                 with contextlib.suppress(OSError):

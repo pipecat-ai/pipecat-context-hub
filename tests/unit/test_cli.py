@@ -2158,6 +2158,19 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         before = [postgres_map.stat() for postgres_map in postgres_maps]
         (data_dir / "chroma").mkdir()
         (data_dir / "chroma" / "old.bin").write_text("old")
+        link = data_dir / "link"
+        if sys.platform != "win32":
+            # Its target cannot even be looked at. Python 3.14 calls that "not a directory".
+            forbidden = tmp_path / "forbidden"
+            link.symlink_to(forbidden / "x")
+            is_dir = Path.is_dir
+
+            def refused(path: Path, **options: Any) -> bool:
+                if path == link:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return is_dir(path, **options)
+
+            monkeypatch.setattr(Path, "is_dir", refused)
 
         monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
         monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(data_dir))
@@ -2173,6 +2186,7 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
             (stat.st_ino, stat.st_mtime_ns) for stat in before
         ]
         assert not (data_dir / "chroma").exists()
+        assert not link.is_symlink()
         # Config file survives and still loads without error afterward.
         assert config_file.exists()
         load_global_config()
