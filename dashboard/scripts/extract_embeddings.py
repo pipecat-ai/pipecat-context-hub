@@ -1,5 +1,6 @@
 """Extract embeddings from ChromaDB, reduce to 3D with UMAP, export JSON for visualization."""
 
+import contextlib
 import json
 import os
 import sys
@@ -39,25 +40,26 @@ def main() -> None:
         index = open_index_for_reading(storage)
     except IndexUnavailableError as exc:
         sys.exit(f"Error: {exc}")
-    total = index.vector_count()
-    print(f"Collection has {total:,} records")
+    with contextlib.closing(index):
+        total = index.vector_count()
+        print(f"Collection has {total:,} records")
 
-    # Fetch all embeddings + metadata in batches
-    batch_size = 5000
-    all_ids: list[str] = []
-    all_embeddings: list[list[float]] = []
-    all_meta: list[dict] = []
-    all_docs: list[str] = []
+        # Fetch all embeddings + metadata in batches
+        batch_size = 5000
+        all_ids: list[str] = []
+        all_embeddings: list[list[float]] = []
+        all_meta: list[dict] = []
+        all_docs: list[str] = []
 
-    for offset in range(0, total, batch_size):
-        print(f"  Fetching {offset}–{min(offset + batch_size, total)}...")
-        result = index.get_vector_page(
-            offset=offset, limit=batch_size, include=["embeddings", "metadatas", "documents"]
-        )
-        all_ids.extend(result["ids"])
-        all_embeddings.extend(result["embeddings"])
-        all_meta.extend(result["metadatas"])
-        all_docs.extend(result["documents"])
+        for offset in range(0, total, batch_size):
+            print(f"  Fetching {offset}–{min(offset + batch_size, total)}...")
+            result = index.get_vector_page(
+                offset=offset, limit=batch_size, include=["embeddings", "metadatas", "documents"]
+            )
+            all_ids.extend(result["ids"])
+            all_embeddings.extend(result["embeddings"])
+            all_meta.extend(result["metadatas"])
+            all_docs.extend(result["documents"])
 
     print(f"Fetched {len(all_ids):,} records")
 

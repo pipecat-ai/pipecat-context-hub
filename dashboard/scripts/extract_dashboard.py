@@ -1,5 +1,6 @@
 """Extract dashboard statistics from ChromaDB and export as JSON for index.html."""
 
+import contextlib
 import json
 import os
 import sys
@@ -39,21 +40,22 @@ def main() -> None:
         index = open_index_for_reading(storage)
     except IndexUnavailableError as exc:
         sys.exit(f"Error: {exc}")
-    total = index.vector_count()
-    print(f"Collection has {total:,} records")
+    with contextlib.closing(index):
+        total = index.vector_count()
+        print(f"Collection has {total:,} records")
 
-    # Fetch all metadata + documents in batches
-    batch_size = 5000
-    all_meta: list[dict] = []
-    all_docs: list[str] = []
+        # Fetch all metadata + documents in batches
+        batch_size = 5000
+        all_meta: list[dict] = []
+        all_docs: list[str] = []
 
-    for offset in range(0, total, batch_size):
-        print(f"  Fetching {offset}–{min(offset + batch_size, total)}...")
-        result = index.get_vector_page(
-            offset=offset, limit=batch_size, include=["metadatas", "documents"]
-        )
-        all_meta.extend(result["metadatas"])
-        all_docs.extend(result["documents"])
+        for offset in range(0, total, batch_size):
+            print(f"  Fetching {offset}–{min(offset + batch_size, total)}...")
+            result = index.get_vector_page(
+                offset=offset, limit=batch_size, include=["metadatas", "documents"]
+            )
+            all_meta.extend(result["metadatas"])
+            all_docs.extend(result["documents"])
 
     print(f"Fetched {len(all_meta):,} records")
 

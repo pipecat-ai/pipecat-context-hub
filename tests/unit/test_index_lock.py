@@ -815,6 +815,21 @@ def test_dashboard_scripts_open_through_the_reader_path(
 
 
 @pytest.mark.parametrize("script", ["extract_dashboard", "extract_embeddings"])
+def test_dashboard_scripts_close_the_index(script: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With Postgres an open pool holds the process back for 20 seconds when it ends."""
+    from tests.unit.test_config import _REPO_ROOT, _import_script
+
+    module = _import_script(_REPO_ROOT / "dashboard" / "scripts" / f"{script}.py", script)
+    index = MagicMock()
+    index.vector_count.return_value = 1
+    index.get_vector_page.side_effect = RuntimeError("stopped")
+    monkeypatch.setattr(module, "open_index_for_reading", lambda storage: index)
+    with pytest.raises(RuntimeError, match="stopped"):
+        module.main()
+    index.close.assert_called_once()
+
+
+@pytest.mark.parametrize("script", ["extract_dashboard", "extract_embeddings"])
 def test_dashboard_scripts_report_an_incompatible_index_without_a_traceback(
     script: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
