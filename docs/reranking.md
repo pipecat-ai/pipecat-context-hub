@@ -14,7 +14,8 @@ for semantic relevance after RRF merge, significantly improving result quality
   label count for that part, but it must also have a query word that the start
   lacks.
   Only words of three or more English letters or digits count, and they must
-  match exactly, apart from case. A word with an accented letter does not count.
+  match exactly, apart from case. A word with an accented letter does not count,
+  and neither do common words such as "the", "how" and "use".
   So a paraphrase that shares no such words with
   the code still scores the start, and so does a query that has none, such as one
   in Japanese. Previews in tool results always show the start of the chunk.

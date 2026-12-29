@@ -28,6 +28,15 @@ _WORD_RE = re.compile(
     r"[A-Za-z0-9\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0300-\u036f\u1e00-\u1eff]{3,}"
 )
 
+# Almost every chunk has these, so they do not show which part matches. A later
+# window's label often repeats the names in the query, and then one "and" that
+# the start lacks would be enough to score a part that has nothing to do with it.
+COMMON_WORDS = frozenset(
+    "the and for with that this from are was not you your can how what when where which who why "
+    "has have had but its into than then them they there their will would should could does did "
+    "been being each other any all one out use used using only also more most some such".split()
+)
+
 
 def _prefix(chunk: ChunkedRecord) -> str:
     """One line naming the chunk, or ``""`` when its type has no name to give."""
@@ -58,15 +67,16 @@ def best_window(chunk: ChunkedRecord, query: str) -> str:
     a query word that the start lacks, so a label alone never wins. The start
     wins a tie; between later windows, the one with more query words below its
     label does, then the earliest. Only whole words of ASCII letters and digits
-    count. Windows start at every multiple of ``_STEP_CHARS``, and also at each
-    query word that crosses one, so that every query word of up to
-    ``_STEP_CHARS`` characters is whole in at least one window.
+    count, and ``COMMON_WORDS`` do not. Windows start at every multiple of
+    ``_STEP_CHARS``, and also at each query word that crosses one, so that every
+    query word of up to ``_STEP_CHARS`` characters is whole in at least one
+    window.
     """
     content = chunk.content
     first = content[:WINDOW_CHARS]
     if len(content) <= WINDOW_CHARS:
         return first
-    wanted = {word.lower() for word in _WORD_RE.findall(query) if word.isascii()}
+    wanted = {word.lower() for word in _WORD_RE.findall(query) if word.isascii()} - COMMON_WORDS
     if not wanted:
         return first
 

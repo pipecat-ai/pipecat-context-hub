@@ -675,6 +675,19 @@ the indexed pipecat version; re-verify against the current registry if they drif
     whose words are in the target's label or past character 1,000, but not all
     in its first 1,000 characters. Unit counterpart:
     `test_frozen_live_queries_smoke_item_68`, with the text of all three chunks.
+69. **Common words in a question (when `rerank_window.py` changes).** Run each
+    query with `search-api` and expect the target first, with `low_confidence`
+    `false`:
+
+    | Query | Expected first | Rank while common words counted |
+    |---|---|---|
+    | `how does KrispVivaFilter filter work and what does it call` | `KrispVivaFilter.filter` | 10 |
+    | `how does MiniMaxHttpTTSService run tts work and what does it call` | `MiniMaxHttpTTSService.run_tts` | 7 |
+
+    The label of a later window repeats the class and method, so an "and" that
+    the start lacks was enough to score an unrelated part. The ranks are for
+    pipecat at 8ffe5512. Unit counterpart:
+    `test_frozen_live_queries_smoke_item_69`, with the text of both chunks.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.

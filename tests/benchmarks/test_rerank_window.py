@@ -44,6 +44,7 @@ from typing import Any
 
 import pytest
 
+from pipecat_context_hub.services.retrieval.rerank_window import COMMON_WORDS
 from pipecat_context_hub.shared.types import ChunkedRecord
 
 _ENABLE_ENV = "PIPECAT_HUB_ENABLE_RERANK_WINDOW_BENCHMARK"
@@ -72,66 +73,6 @@ _MIN_HANDWRITTEN = 24
 _MIN_NO_ANSWER = 10
 _SIGNIFICANCE = 0.05
 _MAX_WINDOW_MS = 50.0
-
-_COMMON_WORDS = frozenset(
-    [
-        "the",
-        "and",
-        "for",
-        "with",
-        "that",
-        "this",
-        "from",
-        "are",
-        "was",
-        "not",
-        "you",
-        "your",
-        "can",
-        "how",
-        "what",
-        "when",
-        "where",
-        "which",
-        "who",
-        "why",
-        "has",
-        "have",
-        "had",
-        "but",
-        "its",
-        "into",
-        "than",
-        "then",
-        "them",
-        "they",
-        "there",
-        "their",
-        "will",
-        "would",
-        "should",
-        "could",
-        "does",
-        "did",
-        "been",
-        "being",
-        "each",
-        "other",
-        "any",
-        "all",
-        "one",
-        "out",
-        "use",
-        "used",
-        "using",
-        "only",
-        "also",
-        "more",
-        "most",
-        "some",
-        "such",
-    ]
-)
 
 _PY_COMMENT = re.compile(r"(?m)^[ \t]*# ([A-Z][^\n]{30,120})$")
 _JS_COMMENT = re.compile(r"(?m)^[ \t]*// ([A-Z][^\n]{30,120})$")
@@ -349,7 +290,7 @@ class _Arms:
         row.window_ms = self.ms
         row.candidates = len(self.chosen)
         words = re.findall(r"[A-Za-z0-9]+", row.query)
-        content_words = " ".join(word for word in words if word.lower() not in _COMMON_WORDS)
+        content_words = " ".join(word for word in words if word.lower() not in COMMON_WORDS)
         for chunk, _, chosen in self.chosen:
             head = chunk.content[:_CUT]
             if chosen != head:

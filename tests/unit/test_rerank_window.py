@@ -266,6 +266,25 @@ def test_later_tie_goes_to_more_words_below_the_label() -> None:
     assert "daily transport" in text
 
 
+@pytest.mark.parametrize(
+    "query", ["how does TTSService run and what does it use", "what are the other ones for", "and"]
+)
+def test_common_words_do_not_move_the_window(query: str) -> None:
+    """The label repeats the names in the query, so "and" alone used to win."""
+    metadata = {"module_path": "pipecat.a", "class_name": "TTSService", "method_name": "run"}
+    content = "# TTSService.run\nModule: pipecat.a\n" + _filler(3000)
+    content = content[:1900] + "how and what does the other" + content[1927:]
+    assert best_window(_chunk(content, "source", metadata=metadata), query) == content[:1000]
+
+
+def test_common_words_do_not_outweigh_the_word_that_matters() -> None:
+    query = "what does the zebra use and when"
+    content = _with_word(4000, 100, "what does the")
+    content = content[:1100] + "the use and when" + content[1116:]
+    content = content[:3000] + "zebra" + content[3005:]
+    assert "zebra" in best_window(_chunk(content), query)
+
+
 def _whole_words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]{3,}", text.lower()))
 
@@ -394,6 +413,15 @@ def test_frozen_live_failure_smoke_item_67() -> None:
     assert text.startswith("# pipecat.services.tts_service.TTSService.append_to_audio_context\n")
 
 
+def _frozen_chunk(name: str, query: str) -> ChunkedRecord:
+    """The real chunk that a live query of a smoke item has to find."""
+    path = Path(__file__).parent.parent / "fixtures" / "rerank_window" / name
+    real = json.loads(path.read_text(encoding="utf-8"))[query]
+    return _chunk(
+        real["content"], real["content_type"], path=real["path"], metadata=real["metadata"]
+    )
+
+
 @pytest.mark.parametrize(
     ("query", "late"),
     [
@@ -406,12 +434,22 @@ def test_frozen_live_failure_smoke_item_67() -> None:
 )
 def test_frozen_live_queries_smoke_item_68(query: str, late: set[str]) -> None:
     """Each target left the results when the label's words were counted wrongly."""
-    path = Path(__file__).parent.parent / "fixtures" / "rerank_window" / "smoke_item_68.json"
-    real = json.loads(path.read_text(encoding="utf-8"))[query]
-    chunk = _chunk(
-        real["content"], real["content_type"], path=real["path"], metadata=real["metadata"]
-    )
+    chunk = _frozen_chunk("smoke_item_68.json", query)
     assert not late & _whole_words(chunk.content[:1000])
     label, _, body = best_window(chunk, query).partition("\n")
     assert set(query.lower().split()) - late <= _whole_words(label)
     assert late <= _whole_words(body)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "how does KrispVivaFilter filter work and what does it call",
+        "how does MiniMaxHttpTTSService run tts work and what does it call",
+    ],
+)
+def test_frozen_live_queries_smoke_item_69(query: str) -> None:
+    """Each target fell from first place when "how" or "and" chose a later window."""
+    chunk = _frozen_chunk("smoke_item_69.json", query)
+    assert {"how", "and"} & _whole_words(chunk.content[1000:])
+    assert best_window(chunk, query) == chunk.content[:1000]
