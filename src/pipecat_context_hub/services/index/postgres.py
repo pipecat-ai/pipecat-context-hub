@@ -31,8 +31,9 @@ import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import datetime
-from pathlib import Path
 from typing import Any, TypeVar
 
 import psycopg
@@ -79,10 +80,15 @@ _KEEPALIVE = {
     "tcp_user_timeout": 20_000,  # milliseconds; for a query that is under way (Linux only)
 }
 _POOL_SIZE = 8
+# How many of them searches may hold together. The others are for the check before each
+# call and for lookups, which are fast, so slow searches never make those wait.
+_SEARCH_CONNECTIONS = 6
 # The longest that one read may run, unless the address, the role or the database sets
-# a limit of its own. Below the time that a call waits for a connection, so that slow
-# searches cannot make every other call fail.
+# a limit of its own.
 _READ_TIMEOUT_MS = 8000
+# A search of several concepts makes up to ten reads, and they wait for each other. This
+# long after the first one it starts no more.
+_SEARCH_TIMEOUT_SECS = 15.0
 # How long the clean-up after a refresh waits for someone who still reads an old build.
 _DROP_WAIT_MS = 5000
 # A longer term cannot be a btree key (2,704 bytes at most), so it is hashed.
@@ -265,6 +271,13 @@ def _not_built(location: str) -> IndexUnavailableError:
     return IndexUnavailableError(
         f"The database at {location} holds no index yet. Build it with: pipecat-context-hub refresh"
     )
+
+
+_CLOSED = "The Pipecat context hub is shutting down."
+_TOO_SLOW = (
+    "The index database took too long to answer, so this call was stopped. "
+    "Retry it, a search with fewer or less common words."
+)
 
 
 def _parse_url(storage: StorageConfig) -> tuple[str, str]:
@@ -680,7 +693,6 @@ class PostgresIndexStore:
         *reset* starts from an empty build. The live one stays until :meth:`publish`.
         """
         url, self.location = _parse_url(storage)
-        self._data_dir = storage.data_dir
         self._lock = threading.RLock()
         self._tokenizer = _Tokenizer()
         try:
@@ -815,10 +827,7 @@ class PostgresIndexStore:
     #: For ``IndexStore``'s callers. Here a record and its vector are written together.
     vector_empty = False
 
-    @property
-    def data_dir(self) -> Path:
-        """Where this machine keeps the repo clones and the deprecation map."""
-        return self._data_dir
+    # -- writes ------------------------------------------------------------
 
     async def upsert(self, records: list[ChunkedRecord]) -> int:
         """Insert or replace records. Returns how many were written with a vector."""
@@ -1093,27 +1102,55 @@ class PostgresIndexStore:
 
 
 class _Snapshot:
-    """The reads of one search, all from the build that was live at the first one."""
+    """Reads that all come from the build that was live at the first one."""
 
     def __init__(self, index: PostgresServingIndex) -> None:
-        self._index = index
+        self.index = index
         self._lock = threading.Lock()
         self._reader: _BuildReader | None = None
+        self._deadline: float | None = None
 
     def snapshot(self) -> _Snapshot:
         return self
 
-    def _pinned(self) -> _BuildReader:
+    def reader(self) -> _BuildReader:
         with self._lock:
             if self._reader is None:
-                self._reader = self._index._live_reader()
+                self._reader = self.index._latest_reader()
             return self._reader
 
     async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
-        return await asyncio.to_thread(lambda: self._pinned().vector_search(query))
+        return await self._search(lambda: self.reader().vector_search(query))
 
     async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
-        return await asyncio.to_thread(lambda: self._pinned().keyword_search(query))
+        def read() -> list[IndexResult]:
+            return self.reader().keyword_search(query)
+
+        if query.filter_only or "chunk_id" in query.filters:  # a lookup
+            return await asyncio.to_thread(read)
+        return await self._search(read)
+
+    async def _search(self, read: Callable[[], list[IndexResult]]) -> list[IndexResult]:
+        """Run *read* on one of the threads for searches, unless this search took too long."""
+        if self._deadline is None:
+            self._deadline = time.monotonic() + _SEARCH_TIMEOUT_SECS
+        deadline = self._deadline
+
+        def in_time() -> list[IndexResult]:
+            if time.monotonic() > deadline:
+                raise IndexUnavailableError(_TOO_SLOW)
+            return read()
+
+        try:
+            running = asyncio.get_running_loop().run_in_executor(self.index._searches, in_time)
+        except RuntimeError as exc:  # the threads are gone: close() was called
+            raise IndexUnavailableError(_CLOSED) from exc
+        return await running
+
+
+# The tool call, or the block of reads, that this code runs in. Threads and tasks that
+# are started with a copy of the context share its snapshot.
+_CALL: ContextVar[_Snapshot | None] = ContextVar("pipecat_hub_postgres_call", default=None)
 
 
 class PostgresServingIndex:
@@ -1121,21 +1158,20 @@ class PostgresServingIndex:
 
     It follows the live build, so it needs no reopening after a refresh and
     stays available during one. The build before the live one is kept, so a
-    search that a refresh overtakes still finishes on the build it began with.
+    call that a refresh overtakes still finishes on the build it began with.
     """
 
     def __init__(self, storage: StorageConfig) -> None:
         url, self.location = _parse_url(storage)
-        self._data_dir = storage.data_dir
         self._tokenizer = _Tokenizer()
-        self._listeners: list[Callable[[], None]] = []
-        self._seen: object = None
         self._pinned: _BuildReader | None = None
         self._counts: dict[str, tuple[object, Any]] = {}
         self._lock = threading.Lock()
-        self._switching = threading.Lock()
-        self._held = threading.local()
         self._closed = False
+        # Every search read runs here, so together they hold no more connections than this.
+        self._searches = ThreadPoolExecutor(
+            max_workers=_SEARCH_CONNECTIONS, thread_name_prefix="hub-postgres-search"
+        )
         # Opens on first use, and replaces connections that the server dropped.
         self._pool: ConnectionPool[_Conn] = ConnectionPool(
             url,
@@ -1157,41 +1193,11 @@ class PostgresServingIndex:
             raise _unavailable(self.location, exc) from exc
         self._pool.open()
 
-    @property
-    def data_dir(self) -> Path:
-        """Where this machine keeps the repo clones and the deprecation map."""
-        return self._data_dir
-
     # -- lifecycle ---------------------------------------------------------
 
-    def add_open_listener(self, listener: Callable[[], None]) -> None:
-        """Run *listener* whenever a different build has become live."""
-        self._listeners.append(listener)
-
     def open_now(self) -> None:
-        """Check that a build is live, and run the listeners if it is a new one.
-
-        Raises ``IndexUnavailableError`` with the reason for the caller.
-        """
-        version = self._live_reader().version
-        if self._seen is None:
-            self._seen = version
-        if self._seen == version:
-            return
-        # One thread at a time, or a slow listener could leave the state of an older
-        # build behind.
-        with self._switching, self.one_state():
-            version = self._live_reader().version
-            if self._seen == version:
-                return
-            for listener in self._listeners:
-                try:
-                    listener()
-                except IndexUnavailableError:
-                    raise  # not marked as seen, so the next call runs them again
-                except Exception:
-                    logger.warning("Index change listener failed", exc_info=True)
-            self._seen = version
+        """Check that a build is live. Raises ``IndexUnavailableError`` with the reason."""
+        self._live_reader()
 
     def pin(self) -> None:
         """Read only the build that is live now, for as long as this index is open.
@@ -1214,6 +1220,7 @@ class PostgresServingIndex:
         ``False`` if some were still running. They finish on their own connections.
         """
         self._closed = True
+        self._searches.shutdown(wait=False)
         deadline = time.monotonic() + max(wait_secs, 0.0)
         while (busy := self._busy()) and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -1239,7 +1246,7 @@ class PostgresServingIndex:
 
     def _with_connection(self, work: Callable[[_Conn], _T]) -> _T:
         if self._closed:
-            raise IndexUnavailableError("The Pipecat context hub is shutting down.")
+            raise IndexUnavailableError(_CLOSED)
         try:
             with self._pool.connection() as conn:
                 return work(conn)
@@ -1264,17 +1271,17 @@ class PostgresServingIndex:
             ) from exc
         except psycopg.errors.QueryCanceled as exc:
             _log_reason(self.location, exc)
-            raise IndexUnavailableError(
-                "The index database took too long to answer, so this call was stopped. "
-                "Retry it, a search with fewer or less common words."
-            ) from exc
+            raise IndexUnavailableError(_TOO_SLOW) from exc
         except (psycopg.Error, PoolTimeout) as exc:
             raise _unavailable(self.location, exc) from exc
 
     def _live_reader(self) -> _BuildReader:
-        held: _BuildReader | None = getattr(self._held, "reader", None) or self._pinned
-        if held is not None:
-            return held
+        """The build that this call reads."""
+        return self.snapshot().reader()
+
+    def _latest_reader(self) -> _BuildReader:
+        if self._pinned is not None:
+            return self._pinned
         live = self._with_connection(_live_build)
         if live is None:
             raise _not_built(self.location)
@@ -1282,7 +1289,8 @@ class PostgresServingIndex:
         return _BuildReader(build, self._run, self._tokenizer, published_at)
 
     def snapshot(self) -> _Snapshot:
-        return _Snapshot(self)
+        call = _CALL.get()
+        return call if call is not None and call.index is self else _Snapshot(self)
 
     async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
         return await self.snapshot().vector_search(query)
@@ -1292,13 +1300,16 @@ class PostgresServingIndex:
 
     @contextlib.contextmanager
     def one_state(self) -> Iterator[None]:
-        """Every read of this thread inside the block comes from one build."""
-        before = getattr(self._held, "reader", None)
-        self._held.reader = self._live_reader()
+        """Every read inside the block comes from one build, also in the threads and tasks
+        that it starts. Inside another such block, from the build of that one."""
+        token = _CALL.set(self.snapshot())
         try:
             yield
         finally:
-            self._held.reader = before
+            _CALL.reset(token)
+
+    #: It holds nothing between its reads, so it can surround a whole tool call.
+    one_call = one_state
 
     def get_all_metadata(self) -> dict[str, str]:
         return self._live_reader().metadata()

@@ -6,9 +6,7 @@ Concrete implementations are wired together during integration (T8).
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextlib import AbstractContextManager
-from pathlib import Path
 from typing import Any, Protocol
 
 from pipecat_context_hub.shared.types import (
@@ -77,13 +75,9 @@ class ServingIndex(IndexReader, Protocol):
     """
 
     @property
-    def data_dir(self) -> Path:
-        """Path to the index data directory."""
-        ...
-
-    @property
     def location(self) -> str:
-        """Where the index is, for ``get_hub_status``. Never contains a password."""
+        """Where the index is, for ``get_hub_status``: its directory, or the address of
+        its database without the user and the password."""
         ...
 
     def one_state(self) -> AbstractContextManager[object]:
@@ -115,8 +109,9 @@ class ServingIndex(IndexReader, Protocol):
 class ManagedIndex(ServingIndex, Protocol):
     """A :class:`ServingIndex` whose lifetime ``serve`` manages."""
 
-    def add_open_listener(self, listener: Callable[[], None]) -> None:
-        """Run *listener* whenever a refreshed index comes into use."""
+    def one_call(self) -> AbstractContextManager[object]:
+        """Surround a whole tool call, so that all its reads come from one index if this
+        storage can keep the old one. If not, it does nothing."""
         ...
 
     def open_now(self) -> None:

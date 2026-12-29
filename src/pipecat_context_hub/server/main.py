@@ -9,6 +9,7 @@ import contextvars
 import asyncio
 from collections.abc import Callable, Set
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from typing import Any, TypeVar
 
 from mcp import types
@@ -273,6 +274,8 @@ def create_server(
     configured_repos: Set[str],
     tainted_repos: Set[str],
     search_limit: SearchLimit | None = None,
+    one_call: Callable[[], AbstractContextManager[object]] = contextlib.nullcontext,
+    deprecation_map: Callable[[], DeprecationMap] | None = None,
 ) -> Server:
     """Create and configure the MCP server with all tool handlers.
 
@@ -297,6 +300,13 @@ def create_server(
 
     *search_limit*, when given, caps how many search tool calls run at once;
     a call it turns away is answered as a tool error.
+
+    *one_call* surrounds each tool call, *unavailable_reason* included (see
+    ``ManagedIndex.one_call``).
+
+    *deprecation_map*, when given, returns the map that belongs to the index this call
+    reads. Otherwise the retriever holds the map, and whoever replaces the index
+    replaces it too.
     """
     # Short index, lock and metadata work gets its own threads, so that
     # searches filling the default pool cannot starve it.
@@ -396,11 +406,13 @@ def create_server(
                         else contextlib.nullcontext()
                     ):
                         notes = read_notes(name, request)
-                        dep_map = (
-                            DeprecationMap.load(map_path)
-                            if map_path is not None
-                            else getattr(retriever, "deprecation_map", None)
-                        )
+                        dep_map: Any
+                        if deprecation_map is not None:
+                            dep_map = deprecation_map()
+                        elif map_path is not None:
+                            dep_map = DeprecationMap.load(map_path)
+                        else:
+                            dep_map = getattr(retriever, "deprecation_map", None)
                         return notes, dep_map, resolve_framework_version(index_store, dep_map)
 
                 notes, dep_map, fw_version = await run_short(load_deprecation_context)
@@ -437,6 +449,12 @@ def create_server(
             if idle_tracker is not None:
                 idle_tracker.end()
 
+    async def call_tool_on_one_index(
+        ctx: Any, params: types.CallToolRequestParams
+    ) -> types.CallToolResult:
+        with one_call():
+            return await call_tool(ctx, params)
+
     if idle_tracker is not None:
         _tracker = idle_tracker
 
@@ -451,7 +469,7 @@ def create_server(
             version=_SERVER_VERSION,
             instructions=_SERVER_INSTRUCTIONS,
             on_list_tools=list_tools,
-            on_call_tool=call_tool,
+            on_call_tool=call_tool_on_one_index,
             on_ping=ping_with_idle_touch,
         )
 
@@ -460,5 +478,5 @@ def create_server(
         version=_SERVER_VERSION,
         instructions=_SERVER_INSTRUCTIONS,
         on_list_tools=list_tools,
-        on_call_tool=call_tool,
+        on_call_tool=call_tool_on_one_index,
     )

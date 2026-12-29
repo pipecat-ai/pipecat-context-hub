@@ -32,7 +32,7 @@ from pipecat_context_hub.shared.index_lock import (
     refresh_generation,
     refresh_in_progress,
 )
-from pipecat_context_hub.shared.interfaces import IndexUnavailableError, ManagedIndex
+from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.paths import redact_home_in_text, shown_path
 from pipecat_context_hub.shared.support_links import bug_report_hint
 from pipecat_context_hub.shared.types import IndexQuery, IndexResult
@@ -103,7 +103,7 @@ def open_ready_index_store(storage: StorageConfig) -> IndexStore:
     return store
 
 
-def open_serving_index(storage: StorageConfig) -> ManagedIndex:
+def open_serving_index(storage: StorageConfig) -> ReopeningIndexStore | PostgresServingIndex:
     """The index handle for ``serve``, in the configured storage.
 
     It may still be unopened: call ``open_now()`` before the first read.
@@ -291,6 +291,11 @@ class ReopeningIndexStore:
         # the check at the end covers a refusal that the caller has swallowed.
         with self._using():
             yield
+
+    def one_call(self) -> contextlib.AbstractContextManager[None]:
+        # Holding the index for a slow search would delay a reopen. The generation
+        # refuses a read that no longer fits instead.
+        return contextlib.nullcontext()
 
     def get_index_stats(self) -> dict[str, Any]:
         return self._counted("stats", lambda store: store.get_index_stats())

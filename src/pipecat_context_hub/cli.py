@@ -67,6 +67,7 @@ from pipecat_context_hub.shared.versioning import (
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from pipecat_context_hub.server.http_transport import ShutdownSignals
     from pipecat_context_hub.services.index.postgres import PostgresIndexStore
+    from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
     from pipecat_context_hub.services.index.store import IndexStore
     from pipecat_context_hub.services.ingest.github_ingest import TagNotFoundError
     from pipecat_context_hub.shared.types import ChunkedRecord
@@ -1311,18 +1312,23 @@ def serve(
         retriever = HybridRetriever(index_store, embedding_svc, cross_encoder=cross_encoder)
 
         # Load deprecation map from disk if available. A refresh publishes it
-        # alongside the index, so it is reloaded on every index reopen too.
+        # alongside the index. The embedded index is reopened after one, which reloads
+        # the map too. An index in Postgres changes at any moment and several calls can
+        # read different builds, so each call loads the map that its own build names.
         from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
 
+        def _read_deprecation_map() -> DeprecationMap:
+            path = config.storage.deprecation_map_for(index_store.get_all_metadata)
+            return DeprecationMap.load(path)
+
         def _load_deprecation_map() -> None:
-            dep_map_path = config.storage.deprecation_map_for(index_store.get_all_metadata)
-            retriever.deprecation_map = DeprecationMap.load(dep_map_path)
+            retriever.deprecation_map = _read_deprecation_map()
             if retriever.deprecation_map.load_error:
                 logger.warning(
                     "Deprecation map %s (%s); check_deprecation cannot report "
                     "deprecations until `refresh` rebuilds it",
                     retriever.deprecation_map.load_error,
-                    shown_path(dep_map_path),
+                    shown_path(config.storage.deprecation_map_for(index_store.get_all_metadata)),
                 )
             if retriever.deprecation_map.entries:
                 logger.info(
@@ -1334,7 +1340,9 @@ def serve(
         except IndexUnavailableError as exc:
             logger.error("%s", exc)
             raise SystemExit(EXIT_INDEX_UNREADY) from exc
-        index_store.add_open_listener(_load_deprecation_map)
+        embedded = config.storage.database_url is None
+        if embedded:
+            cast("ReopeningIndexStore", index_store).add_open_listener(_load_deprecation_map)
 
         idle_tracker = IdleTracker() if signals is None else None
         search_limit = (
@@ -1354,6 +1362,8 @@ def serve(
             configured_repos=configured_repos,
             tainted_repos=tainted_repos,
             search_limit=search_limit,
+            one_call=index_store.one_call,
+            deprecation_map=None if embedded else _read_deprecation_map,
         )
 
         if signals is not None and search_limit is not None and binding is not None:

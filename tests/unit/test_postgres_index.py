@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextvars
 import hashlib
 import itertools
 import json
@@ -24,12 +25,14 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import pytest
 from click.testing import CliRunner
+from mcp import types
 from pydantic import SecretStr
 
 from pipecat_context_hub import cli, cli_query
@@ -486,19 +489,6 @@ class TestBuilds:
         with pytest.raises(IndexUnavailableError, match="replaced during this call"):
             _keyword(search, "text")
 
-    def test_listeners_run_once_for_each_new_build(
-        self, storage: StorageConfig, serving: Any
-    ) -> None:
-        _publish(storage, [_make_record("a", "text")])
-        index = serving()
-        calls: list[int] = []
-        index.open_now()
-        index.add_open_listener(lambda: calls.append(1))
-        assert index.unavailable_reason() is None and calls == []
-        _publish(storage, [_make_record("b", "text")])
-        assert index.unavailable_reason() is None and calls == [1]
-        assert index.unavailable_reason() is None and calls == [1]
-
     def test_second_refresh_is_refused(self, storage: StorageConfig, monkeypatch: Any) -> None:
         store = pg.PostgresIndexStore(storage)
         try:
@@ -551,14 +541,11 @@ class TestBuilds:
         """Its builds are numbered from 1 again, which must not pass for the old ones."""
         _publish(storage, [_make_record("a", "text"), _make_record("b", "text")])
         index = serving()
-        calls: list[int] = []
-        index.open_now()
-        index.add_open_listener(lambda: calls.append(1))
         assert index.get_index_stats()["total"] == 2
         with psycopg.connect(database, autocommit=True) as conn:
             conn.execute("DROP SCHEMA pipecat_hub CASCADE")
         _publish(storage, [_make_record("c", "text")])
-        assert index.unavailable_reason() is None and calls == [1]
+        assert index.unavailable_reason() is None
         assert index.get_index_stats()["total"] == 1
 
     def test_writer_needs_only_its_schema(self, storage: StorageConfig, database: str) -> None:
@@ -595,9 +582,7 @@ class TestBuilds:
     def test_a_long_read_is_stopped(
         self, storage: StorageConfig, database: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Otherwise slow searches hold every connection of the pool."""
         _publish(storage, [_make_record("old", "text")])
-        assert pg._READ_TIMEOUT_MS < pg._CONNECT_TIMEOUT_SECS * 1000
         monkeypatch.setattr(pg, "_READ_TIMEOUT_MS", 50)
         index = pg.PostgresServingIndex(storage)
         try:
@@ -620,6 +605,45 @@ class TestBuilds:
             assert shown == ("1234ms",)
         finally:
             index.close()
+
+    def test_searches_leave_connections_for_everything_else(
+        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """More slow searches than the pool has connections. A lookup and the check before
+        each call do not wait for them."""
+        _publish(storage, [_make_record("a", "text")])
+        index = serving()
+        index.open_now()
+        monkeypatch.setattr(
+            pg._BuildReader, "vector_search", lambda self, query: self.rows("SELECT pg_sleep(1)")
+        )
+        by_id = IndexQuery(query_text="", filters={"chunk_id": "a"}, limit=1)
+
+        async def crowd() -> None:
+            query = IndexQuery(query_text="", query_embedding=_random_embedding(0), limit=1)
+            slow = [asyncio.create_task(index.vector_search(query)) for _ in range(12)]
+            await asyncio.sleep(0.4)
+            stats = index._pool.get_stats()
+            assert stats["pool_size"] - stats["pool_available"] == pg._SEARCH_CONNECTIONS
+            assert await asyncio.to_thread(index.unavailable_reason) is None
+            assert _ids(await index.keyword_search(by_id)) == ["a"]
+            assert not any(task.done() for task in slow)
+            await asyncio.gather(*slow)
+
+        asyncio.run(crowd())
+
+    def test_a_search_of_many_reads_is_stopped(
+        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _publish(storage, [_make_record("a", "text")])
+        monkeypatch.setattr(pg, "_SEARCH_TIMEOUT_SECS", 0.2)
+        index = serving()
+        search = index.snapshot()
+        assert _ids(_keyword(search, "text")) == ["a"]
+        time.sleep(0.3)
+        with pytest.raises(IndexUnavailableError, match="took too long"):
+            _keyword(search, "text")
+        assert _ids(_keyword(index, "text")) == ["a"]
 
     @pytest.mark.parametrize("query", ["SELECT private_name FROM pg_class", "SELECT 1/0"])
     def test_no_database_error_is_quoted_to_a_client(
@@ -1300,6 +1324,69 @@ class TestWhatARefreshPublishes:
         world.online = {"org/other": _NEW}
         assert world.refresh("--prune").exit_code == 0
         assert "org/other" in world.published()
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments"),
+        [
+            ("check_deprecation", {"symbol": "In1_0_0"}),
+            ("get_hub_status", {}),
+            ("search_docs", {"query": "text + text"}),
+            ("search_examples", {"query": "text"}),
+        ],
+    )
+    def test_a_served_call_answers_from_one_build(
+        self, world: _World, tool: str, arguments: dict[str, Any]
+    ) -> None:
+        """Before each of a call's reads in turn, a refresh publishes another build and a
+        second call reads that one. Neither call mixes the two."""
+        world.start()
+        world.patch.setattr(EmbeddingService, "embed_query", lambda *_: _random_embedding(0))
+        world.patch.setattr(cli, "_prewarm_models", lambda *_, **__: None)
+        checked: list[int] = []
+
+        def check(server: Any, *_: Any, **__: Any) -> None:
+            def call() -> str:
+                handler = server.get_request_handler("tools/call").handler
+                parameters = types.CallToolRequestParams(name=tool, arguments=arguments)
+                result = asyncio.run(handler(None, parameters))
+                assert not result.is_error, result.content[0].text
+                answer = json.loads(result.content[0].text)
+                answer.pop("index_staleness", None)
+                return json.dumps(answer, sort_keys=True)
+
+            def apart(work: Callable[[], Any]) -> Any:
+                with ThreadPoolExecutor(1) as thread:
+                    return thread.submit(contextvars.Context().run, work).result()
+
+            run = pg.PostgresServingIndex._run
+            revisions = itertools.cycle([_NEW, _OLD])
+            for position in itertools.count(1):
+                before = apart(call)
+                reads = 0
+                meanwhile: list[str] = []
+
+                def overtaken(self: Any, *query: Any) -> Any:
+                    nonlocal reads
+                    reads += 1
+                    if reads == position:
+                        world.online = dict.fromkeys(_LIVE_SOURCES, next(revisions))
+                        assert apart(world.refresh).exit_code == 0
+                        meanwhile.append(apart(call))
+                    return run(self, *query)
+
+                with world.patch.context() as patched:
+                    patched.setattr(pg.PostgresServingIndex, "_run", overtaken)
+                    answer = apart(call)
+                if not meanwhile:
+                    break
+                assert meanwhile[0] == apart(call) != before
+                assert answer == before, position
+                checked.append(position)
+
+        world.patch.setattr("pipecat_context_hub.server.transport.serve_stdio", check)
+        result = CliRunner().invoke(cli.main, ["serve"], catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        assert checked
 
     def test_a_deprecation_map_goes_live_with_its_index(self, world: _World) -> None:
         """A refresh that stops after it saved the new map leaves the live index its own."""
