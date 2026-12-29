@@ -156,6 +156,8 @@ def _open_index_store_or_exit(
 # it fetched. Built and parsed only through these, so the skip shortcut, the
 # stale-repo cleanup and `_distrust_skip_markers` agree on their shape.
 _DOCS_HASH_KEY = "docs:content_hash"
+# Says for the docs what `_repo_vector_empty_key` says for a repo.
+_DOCS_REINGEST_KEY = "docs:reingest"
 
 
 def _repo_sha_key(slug: str) -> str:
@@ -188,6 +190,9 @@ def _repo_delete_pending_key(slug: str) -> str:
 
 
 def _repo_vector_empty_key(slug: str) -> str:
+    """Flag: re-ingest ``slug`` even at the commit that its marker names. Set when the
+    vector half opened empty, and when an ingest failed and the live records were put
+    back (`_settle_sources`)."""
     return f"repo:{slug}:vector_empty"
 
 
@@ -217,6 +222,8 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
     - Complete at the revision that its marker names: this run ingested it, or skipped it
       because the live build has it at that revision.
     - As it is in the live build, marker included, because this run failed to complete it.
+      A flag makes the next refresh ingest it even if it has not changed: `--force` asked
+      for that, and did not get it.
     - Absent, with its marker and all other metadata about it: policy or pruning removed
       it, or it never was complete.
 
@@ -258,10 +265,13 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
             _module_logger.warning(
                 "The index does not have %s, because this refresh did not complete it", source
             )
-        keys = [marker] if docs else [marker, *_repo_reingest_flag_keys(source)]
+        flags = (_DOCS_REINGEST_KEY,) if docs else _repo_reingest_flag_keys(source)
+        keys = [marker, *flags]
         if source == _FRAMEWORK_REPO:
             keys += _FRAMEWORK_PROVENANCE_METADATA_KEYS
         store.restore(None if docs else source, keys, from_live=from_live)
+        if from_live:
+            store.set_metadata(flags[-1], "1")
 
 
 def _only_failures_emptied(config: HubConfig, store: PostgresIndexStore) -> bool:
@@ -1794,7 +1804,8 @@ def refresh(
         if raw_text is not None:
             content_hash = hashlib.sha256(raw_text.encode()).hexdigest()
             stored_hash = index_store.get_metadata(_DOCS_HASH_KEY)
-            if not force and stored_hash == content_hash:
+            reingest = index_store.get_metadata(_DOCS_REINGEST_KEY) is not None
+            if not force and not reingest and stored_hash == content_hash:
                 logger.info("Docs unchanged (hash=%s…), skipping", content_hash[:8])
                 source_status[docs_key] = {
                     "status": "skipped",
@@ -1834,6 +1845,8 @@ def refresh(
                     )
                     if not docs_result.errors:
                         index_store.set_metadata(_DOCS_HASH_KEY, content_hash)
+                        if reingest:
+                            index_store.delete_metadata(_DOCS_REINGEST_KEY)
                     source_status[docs_key] = {
                         "status": "error" if docs_result.errors else "updated",
                         "sha": _MISSING_SENTINEL,

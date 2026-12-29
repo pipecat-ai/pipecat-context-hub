@@ -1761,6 +1761,9 @@ class _World:
         #: How many uses of the database followed.
         self.refused = 0
         self.writes: list[str] = []
+        #: The sources that the next refresh ingests even if they are unchanged, as
+        #: `published` found them.
+        self.retried: set[str] = set()
         world = self
         slugs: dict[str, str] = {}
 
@@ -1998,13 +2001,17 @@ class _World:
         """Each source in the live build with its revision.
 
         Fails unless each is whole, of one revision, and has the marker of that one, and
-        unless nothing else is there: no other marker, flag or record, and nothing about a
+        unless nothing else is there: no other marker or record, and nothing about a
         framework that is not there.
         """
         records, metadata = self.dump()
         types = Counter(record[4] for record in records)
         assert json.loads(metadata["content_type_counts"]) == types
         markers = {key: value for key, value in metadata.items() if key.startswith("repo:")}
+        self.retried = {_DOCS} if "docs:reingest" in metadata else set()
+        for key in [key for key in markers if key.endswith(":vector_empty")]:
+            del markers[key]
+            self.retried.add(key.split(":")[1])
         found: dict[str, str] = {}
         for source in {record[1] for record in records}:
             contents = [record[2] for record in records if record[1] == source]
@@ -2035,6 +2042,7 @@ class _World:
             assert DeprecationMap.load(path).pipecat_commit_sha == revision
         else:
             assert about == {}
+        assert self.retried <= found.keys()
         return found
 
 
@@ -2096,6 +2104,21 @@ class TestWhatARefreshPublishes:
                     assert re.search(rf"^{_DOCS} +error ", result.output, re.M), result.output
                 expected = {s: case.reset if reset else case.plain for s, case in cases.items()}
                 assert world.published() == {s: at for s, at in expected.items() if at}, cases
+
+    def test_a_forced_ingest_that_fails_is_tried_again(self, world: _World) -> None:
+        """By a plain refresh, although the sources are at the revision that is indexed."""
+        world.start()
+        world.failing = dict.fromkeys(_LIVE_SOURCES, "ingest")
+        for options, retried in ((["--force"], set(_LIVE_SOURCES)), ([], set(_LIVE_SOURCES))):
+            assert world.refresh(*options).exit_code == 0
+            assert world.published() == world.online
+            assert world.retried == retried
+        world.failing = {}
+        for status in ("updated", "skipped"):
+            result = world.refresh()
+            assert world.published() == world.online and not world.retried
+            for source in _LIVE_SOURCES:
+                assert re.search(rf"^{source} +{status} ", result.output, re.M), result.output
 
     @pytest.mark.parametrize("options", [(), ("--reset-index",)])
     def test_after_a_stop_anywhere(
