@@ -7161,6 +7161,7 @@ class TestDeleteRepoIndexDataBookkeepingGuard:
     async def test_framework_repo_clears_provenance_and_commit_marker_atomically(self):
         from pipecat_context_hub.cli import _delete_repo_index_data
         from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.shared.config import DEPRECATION_MAP_KEY
 
         store = MagicMock()
         store.delete_by_repo = AsyncMock(return_value=None)
@@ -7181,6 +7182,7 @@ class TestDeleteRepoIndexDataBookkeepingGuard:
             "indexed_framework_version",
             "indexed_framework_commits_ahead",
             "deprecation_map_commit_sha",
+            DEPRECATION_MAP_KEY,
             f"repo:{_FRAMEWORK_REPO}:commit_sha",
             f"repo:{_FRAMEWORK_REPO}:cleanup_failed",
             f"repo:{_FRAMEWORK_REPO}:vector_empty",

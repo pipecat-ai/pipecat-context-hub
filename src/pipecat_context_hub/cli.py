@@ -77,15 +77,17 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 # renderer and the producers cannot drift.
 _MISSING_SENTINEL = "\u2014"
 
-# Metadata keys describing the framework repo's version provenance. Cleared
-# together whenever the framework repo's records are purged, replaced, or
-# fail to re-ingest \u2014 centralised so the three call sites that clear them
-# (`_delete_repo_index_data` and two branches in `refresh`) can't drift.
+# Every metadata key that describes the framework repo's records: its version
+# provenance, and in Postgres the deprecation map built from it. Cleared
+# together whenever those records are purged, replaced, or fail to re-ingest
+# \u2014 centralised so the call sites that clear them (`_delete_repo_index_data`,
+# `_settle_sources` and two branches in `refresh`) can't drift.
 _FRAMEWORK_PROVENANCE_METADATA_KEYS: tuple[str, ...] = (
     "framework_version",
     "indexed_framework_version",
     "indexed_framework_commits_ahead",
     "deprecation_map_commit_sha",
+    DEPRECATION_MAP_KEY,
 )
 
 
@@ -97,6 +99,16 @@ def _framework_pin_not_found(fw_version: str, exc: TagNotFoundError) -> click.Cl
 
 
 _module_logger = logging.getLogger(__name__)
+
+
+def _log_index_failure(config: HubConfig, logger: logging.Logger, exc: Exception) -> None:
+    """Log why the index cannot be used, without the user's home directory.
+
+    A database that cannot be reached is not a bug in the hub, so there is no hint to
+    report one with Postgres storage.
+    """
+    hint = "" if config.storage.database_url is not None else f" {bug_report_hint()}"
+    logger.error("%s%s", redact_home_in_text(str(exc)), hint)
 
 
 def _open_index_store_or_exit(
@@ -123,11 +135,6 @@ def _open_index_store_or_exit(
             pg_store: PostgresIndexStore = load_postgres_backend().PostgresIndexStore(
                 config.storage, reset=reset
             )
-            try:
-                _settle_sources(config, pg_store, starting=True)
-            except BaseException:
-                pg_store.close()
-                raise
             return pg_store
         # recover=True: refresh holds the exclusive refresh lock, so it alone
         # may repair an interrupted compaction while opening.
@@ -142,9 +149,7 @@ def _open_index_store_or_exit(
         # collection (MissingVectorCollectionError, raised before the vector
         # half is touched), or, even with --force, a lost keyword half beside
         # vector records (LostKeywordIndexError: the reset remedy).
-        # exc.__str__ embeds the absolute path; redact for
-        # front-door parity with the serve / cli_query error sites.
-        logger.error("%s %s", redact_home_in_text(str(exc)), bug_report_hint())
+        _log_index_failure(config, logger, exc)
         raise SystemExit(EXIT_INDEX_UNREADY) from exc
 
 
@@ -187,8 +192,12 @@ def _repo_reingest_flag_keys(slug: str) -> tuple[str, str]:
     return _repo_delete_pending_key(slug), _repo_vector_empty_key(slug)
 
 
-def _is_tainted_revision(config: HubConfig, slug: str, sha: str) -> bool:
-    """Whether local policy excludes the repo *slug*, or its commit *sha*."""
+def _is_excluded(config: HubConfig, slug: str, sha: str) -> bool:
+    """Whether local policy excludes the repo *slug*, or its commit *sha*.
+
+    Which commit a tag names is known only from the local clone. Without it, or if it has
+    no such tag, the commit counts as excluded.
+    """
     from pipecat_context_hub.services.ingest.github_ingest import repo_ref_is_tainted
     from pipecat_context_hub.services.ingest.source_ingest import _sanitize_slug
 
@@ -197,70 +206,58 @@ def _is_tainted_revision(config: HubConfig, slug: str, sha: str) -> bool:
     return config.sources.is_tainted(slug) or repo_ref_is_tainted(clone, sha, refs)
 
 
-def _settle_sources(
-    config: HubConfig,
-    store: PostgresIndexStore,
-    *,
-    starting: bool = False,
-    framework_recorded: bool = True,
-) -> None:
+def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
     """Bring every source of a Postgres build into one of three states.
 
-    - Complete: its marker names the revision that its records come from.
-    - As it is in the live build, marker included.
-    - Absent, marker included: it was removed on purpose, or it never was complete.
+    - Complete at the revision that its marker names: this run ingested it, or skipped it
+      because the live build has it at that revision.
+    - As it is in the live build, marker included, because this run failed to complete it.
+    - Absent, with its marker and all other metadata about it: policy or pruning removed
+      it, or it never was complete.
 
     This is the one rule for what a refresh may publish, so it runs just before
-    ``publish``, whatever kept a source from being completed: an error in this run, or
-    the end of an earlier one. It also runs when a build is opened (*starting*), so
-    that a refresh which continues an interrupted one begins like any other, and the
-    cleanup finds every repo by its marker.
+    ``publish``. No revision that policy excludes is in either of the first two states.
 
-    A source is complete if it has a marker and no delete-pending flag. The flag is
-    set before anything is deleted, and it is cleared in the transaction that writes
-    the marker, after the last record. A repo without marker, flag and records was
-    removed by this run; at the start, the interrupted run may just as well not have
-    reached it, so it comes back.
-
-    After ``--reset-index`` there is nothing to go back to, so what failed is absent.
-
-    *framework_recorded* is False if this run did not get to record the version of
-    the framework's records. They may then be an earlier run's, beside an old version.
+    The build began as a copy of the live one, or empty after ``--reset-index``, which also
+    leaves nothing to go back to. A repo is incomplete while it has its delete-pending
+    flag, set before anything of it is deleted and cleared after an ingest without errors.
+    So a repo that has become empty is complete. Docs without a record are not: an error
+    page that the server sends as a success looks the same.
     """
     from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
 
     counts, metadata = store.get_counts_by_repo(), store.get_all_metadata()
-    live_counts, live_metadata = store.fallback_state()
-    repos = {key.split(":")[1] for key in (*metadata, *live_metadata) if key.startswith("repo:")}
-    for source in sorted({DOCS_COUNT_KEY, *repos, *counts, *live_counts}):
+    live = store.fallback_metadata()
+    repos = {key.split(":")[1] for key in metadata if key.startswith("repo:")}
+    for source in sorted({DOCS_COUNT_KEY, *repos, *counts}):
         docs = source == DOCS_COUNT_KEY
         marker = _DOCS_HASH_KEY if docs else _repo_sha_key(source)
+        complete = marker in metadata and (
+            bool(counts.get(source)) if docs else _repo_delete_pending_key(source) not in metadata
+        )
+        if complete and not _is_excluded(config, source, metadata[marker]):
+            continue
+        from_live = marker in live and not _is_excluded(config, source, live[marker])
+        if from_live:
+            _module_logger.warning(
+                "The index keeps what it had of %s, because this refresh did not complete it",
+                source,
+            )
+        elif complete or marker in live:
+            _module_logger.warning(
+                "Leaving %s out of the index: PIPECAT_HUB_TAINTED_REPOS or "
+                "PIPECAT_HUB_TAINTED_REFS excludes what the index had of it, or names a tag "
+                "that its local clone does not have, so that it cannot be checked. The next "
+                "refresh that can fetch it adds it again if it is not excluded",
+                source,
+            )
+        else:
+            _module_logger.warning(
+                "The index does not have %s, because this refresh did not complete it", source
+            )
         keys = [marker] if docs else [marker, *_repo_reingest_flag_keys(source)]
-        pending = not docs and _repo_delete_pending_key(source) in metadata
-        complete = marker in metadata and not pending
-        # No records where there were some is a failure too, such as an error page.
-        complete &= bool(counts.get(source)) or not live_counts.get(source)
         if source == _FRAMEWORK_REPO:
-            keys += [*_FRAMEWORK_PROVENANCE_METADATA_KEYS, DEPRECATION_MAP_KEY]
-            if not framework_recorded and marker in live_metadata:
-                complete &= metadata.get("deprecation_map_commit_sha") == metadata.get(marker)
-        if complete:
-            continue
-        started = marker in metadata or pending or bool(counts.get(source))
-        if not started and not docs and not starting:
-            continue  # removed on purpose
-        from_live = marker in live_metadata and (
-            docs or not _is_tainted_revision(config, source, live_metadata[marker])
-        )
-        if not started and not from_live:
-            continue
-        _module_logger.info(
-            "This refresh has not completed %s: %s",
-            source,
-            f"keeping the live index's {live_counts.get(source, 0)} records"
-            if from_live
-            else "leaving it out",
-        )
+            keys += _FRAMEWORK_PROVENANCE_METADATA_KEYS
         store.restore(None if docs else source, keys, from_live=from_live)
 
 
@@ -2170,16 +2167,8 @@ def refresh(
                 # for it is now moot: the index is coherent again, so the
                 # unchanged-skip shortcut can trust `indexed_records` for it
                 # on future runs.
-                if postgres is not None:
-                    # With the marker, so that a refresh that stops later does not have
-                    # to ingest this repo again: see `_settle_sources`.
-                    postgres.set_metadata_batch(
-                        {_repo_sha_key(repo_slug): repo_shas[repo_slug]},
-                        delete_keys=_repo_reingest_flag_keys(repo_slug),
-                    )
-                else:
-                    for key in _repo_reingest_flag_keys(repo_slug):
-                        index_store.delete_metadata(key)
+                for key in _repo_reingest_flag_keys(repo_slug):
+                    index_store.delete_metadata(key)
 
             source_status[repo_slug] = {
                 "status": "error" if repo_has_errors else "updated",
@@ -2451,12 +2440,7 @@ def refresh(
 
         index_store.set_metadata_batch(metadata_to_set, delete_keys=metadata_to_delete)
         if postgres is not None:
-            _settle_sources(
-                config,
-                postgres,
-                framework_recorded=fw_state.deprecation_map_published
-                or fw_state.records_replaced_this_run,
-            )
+            _settle_sources(config, postgres)
             by_type = postgres.get_index_stats()["counts_by_type"]
             postgres.set_metadata("content_type_counts", json.dumps(by_type))
         index_store.publish()
@@ -2471,13 +2455,13 @@ def refresh(
             unpruned_repo_count=unpruned_repo_count,
         )
     except FatalIndexError as exc:
-        # Only the post-write HNSW guard (during ingest or compaction) and a
-        # compaction swap that failed leaving no ``latest`` raise this mid-run
-        # (the open-time checks fire in `_open_index_store_or_exit`). The
-        # ingesters re-raise it so a corrupt index stops the refresh instead of
-        # being recorded as one more per-source error while the remaining
-        # sources keep writing into it.
-        logger.error("%s %s", redact_home_in_text(str(exc)), bug_report_hint())
+        # Mid-run, only these raise it: the post-write HNSW guard (during ingest or
+        # compaction), a compaction swap that failed leaving no ``latest``, and with
+        # Postgres storage a database that was lost (the open-time checks fire in
+        # `_open_index_store_or_exit`). The ingesters re-raise it so that the refresh
+        # stops, instead of recording one more per-source error and going on to the
+        # remaining sources.
+        _log_index_failure(config, logger, exc)
         raise SystemExit(EXIT_INDEX_UNREADY) from exc
     finally:
         index_store.close()

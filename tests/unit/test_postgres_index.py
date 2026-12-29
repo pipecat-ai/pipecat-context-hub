@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import contextvars
 import hashlib
 import itertools
@@ -21,13 +22,16 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import time
 import uuid
+import zlib
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import quote
 
 import pytest
@@ -119,6 +123,11 @@ def database() -> Iterator[str]:
     name = f"pipecat_hub_test_{uuid.uuid4().hex[:12]}"
     with psycopg.connect(_SERVER, autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        # These tests stop connections, never the server. Without waiting for the disk they
+        # take half the time.
+        admin.execute(
+            sql.SQL("ALTER DATABASE {} SET synchronous_commit = off").format(sql.Identifier(name))
+        )
         try:
             yield conninfo.make_conninfo(_SERVER, dbname=name)
         finally:
@@ -519,20 +528,6 @@ class TestBuilds:
         assert index.get_all_metadata() == {"version": "2"}
         assert index.get_index_stats()["total"] == 2
 
-    def test_interrupted_refresh_is_continued(self, storage: StorageConfig, serving: Any) -> None:
-        _publish(storage, [_make_record("old", "old text")])
-        store = pg.PostgresIndexStore(storage)
-        asyncio.run(store.upsert([_make_record("new", "new text")]))
-        store.set_metadata("done", "yes")
-        store.close()  # as a crash would leave it
-        assert _ids(_keyword(serving(), "text")) == ["old"]
-        store = pg.PostgresIndexStore(storage)
-        assert store.get_metadata("done") == "yes"
-        assert _ids(_keyword(store, "text")) == ["old", "new"]
-        # Ids go on from the ones in use.
-        asyncio.run(store.upsert([_make_record("newer", "newer text")]))
-        store.close()
-
     def test_reset_starts_empty_and_keeps_the_live_build(
         self, storage: StorageConfig, serving: Any
     ) -> None:
@@ -542,7 +537,7 @@ class TestBuilds:
         store.publish()  # nothing was indexed: refused
         store.close()
         assert _ids(_keyword(serving(), "text")) == ["old"]
-        # Dropped as well: the next refresh continues from the live build, not from nothing.
+        # The next refresh starts from the live build, not from nothing.
         store = pg.PostgresIndexStore(storage)
         assert _ids(_keyword(store, "text")) == ["old"]
         store.close()
@@ -1105,10 +1100,98 @@ class TestBuilds:
 
 _DOCS = "docs.pipecat.ai"
 _FRAMEWORK = "pipecat-ai/pipecat"
-_REPO, _ADDED, _TAINTED, _PRUNED = "org/repo", "org/added", "org/tainted", "org/pruned"
-_LIVE_SOURCES = (_DOCS, _FRAMEWORK, _REPO, _TAINTED, _PRUNED)
-_OLD, _NEW = "a" * 40, "b" * 40  # commits
+_REPO = "org/repo"
+_LIVE_SOURCES = (_DOCS, _FRAMEWORK, _REPO)
+
+
+def _commit(message: str) -> tuple[str, bytes]:
+    """A commit without files: its id, and git's object for it."""
+    who = "a <a@example.com> 0 +0000"
+    tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # the empty tree
+    body = f"tree {tree}\nauthor {who}\ncommitter {who}\n\n{message}\n".encode()
+    stored = b"commit %d\0" % len(body) + body
+    return hashlib.sha1(stored, usedforsecurity=False).hexdigest(), zlib.compress(stored)
+
+
+_COMMITS = {"old": _commit("old"), "new": _commit("new")}
+_OLD, _NEW = (sha for sha, _ in _COMMITS.values())
 _VERSIONS = {_OLD: "1.0.0", _NEW: "2.0.0"}
+_EMPTY = "nothing to index"  # what `published` says of a source that is complete without records
+
+
+class _Case(NamedTuple):
+    """What happens to a source in a refresh, and what the index then has of it.
+
+    ``live``: whether the live index has it, at the old commit.
+    ``result``: "unchanged" finds the old commit, the others a new one. "fetch",
+    "checkout" and "ingest" are what fails; "empty" has nothing to index.
+    ``policy``: what the settings say of it. A tag is in each local clone, except "tag
+    that is nowhere", and except in "old tag, no clone".
+    """
+
+    live: bool
+    result: str
+    policy: str
+    plain: str | None
+    reset: str | None
+
+    @property
+    def repo(self) -> str:
+        return "org/" + re.sub(r"\W+", "-", f"{'live' if self.live else 'new'} {self[1]} {self[2]}")
+
+
+_CASES = [
+    _Case(*row)
+    for row in (
+        (True, "unchanged", "", _OLD, _OLD),
+        (True, "updated", "", _NEW, _NEW),
+        (True, "fetch", "", _OLD, None),
+        (True, "checkout", "", _OLD, None),
+        (True, "ingest", "", _OLD, None),
+        (True, "empty", "", _EMPTY, _EMPTY),
+        (False, "updated", "", _NEW, _NEW),
+        (False, "fetch", "", None, None),
+        (False, "checkout", "", None, None),
+        (False, "ingest", "", None, None),
+        (False, "empty", "", _EMPTY, _EMPTY),
+        (True, "fetch", "excluded", None, None),
+        (True, "updated", "excluded", None, None),
+        *(
+            (True, result, policy, plain, reset)
+            for policy in ("old commit", "old tag")
+            for result, plain, reset in (
+                ("unchanged", None, None),
+                ("updated", _NEW, _NEW),
+                ("fetch", None, None),
+                ("checkout", None, None),
+                ("ingest", None, None),
+                ("empty", _EMPTY, _EMPTY),
+            )
+        ),
+        *(
+            (live, result, policy, _OLD if live else None, None)
+            for policy in ("new commit", "new tag")
+            for live, result in ((True, "updated"), (True, "fetch"), (False, "updated"))
+        ),
+        (True, "fetch", "old tag, no clone", None, None),
+        (True, "fetch", "tag that is nowhere", None, None),
+        (True, "updated", "tag that is nowhere", None, None),
+    )
+]
+# Not in the settings of this run, but perhaps in those of another one.
+_UNCONFIGURED = [
+    _Case(True, "fetch", "not configured", _OLD, None),
+    _Case(True, "fetch", "not configured, old commit", None, None),
+]
+_DOCS_CASES = [
+    _Case(True, "unchanged", "", _OLD, _OLD),
+    _Case(True, "updated", "", _NEW, _NEW),
+    _Case(True, "fetch", "", _OLD, None),
+    _Case(True, "ingest", "", _OLD, None),
+    # Unlike a repo: an error page can look like docs without a page.
+    _Case(True, "empty", "", _OLD, None),
+    _Case(False, "empty", "", None, None),
+]
 
 
 class _World:
@@ -1118,21 +1201,22 @@ class _World:
     the same id at each revision.
     """
 
-    def __init__(self, storage: StorageConfig, checkouts: Path, patch: pytest.MonkeyPatch) -> None:
+    def __init__(self, storage: StorageConfig, patch: pytest.MonkeyPatch, admin: Any) -> None:
         self.storage = storage
         self.patch = patch
+        #: A connection of its own, to look at the tables.
+        self.admin = admin
         #: The revision at which each source can be fetched. The others cannot.
         self.online: dict[str, str] = {}
         #: How the ingest of a source fails: "checkout", "ingest" or "empty".
         self.failing: dict[str, str] = {}
-        #: The sources that were ingested, in order.
-        self.ingested: list[str] = []
         #: After how many writes the database goes away.
         self.lose_after: int | None = None
         #: How many uses of the database followed.
         self.refused = 0
-        self.writes: list[tuple[str, tuple[Any, ...]]] = []
+        self.writes: list[str] = []
         world = self
+        slugs: dict[str, str] = {}
 
         async def fetch_docs(self: DocsCrawler) -> str:
             return world._fetch(_DOCS)
@@ -1142,18 +1226,22 @@ class _World:
 
         def clone(self: GitHubRepoIngester, slug: str, *_: Any, **__: Any) -> CloneResult:
             sha = world._fetch(slug)
-            fails = world.failing.get(slug) == "checkout"
-            checkout = checkouts / ("failing" if fails else _VERSIONS[sha])
-            registry = checkout / REGISTRY_RELATIVE_PATH
-            registry.parent.mkdir(parents=True, exist_ok=True)
-            registry.write_text(
-                '{"deprecations": [{"subject": "In%s", "module": "pipecat.x", "kind": "class",'
-                ' "deprecated_in": "0.0.1", "message": "x"}]}' % _VERSIONS[sha].replace(".", "_")
-            )
-            return CloneResult(checkout, sha, None)
+            path = world.clone_of(slug)
+            slugs[path.name] = slug
+            if not path.exists():
+                world._make_clone(path)
+            if slug == _FRAMEWORK:
+                registry = path / REGISTRY_RELATIVE_PATH
+                registry.parent.mkdir(parents=True, exist_ok=True)
+                registry.write_text(
+                    '{"deprecations": [{"subject": "In%s", "module": "pipecat.x", "kind": "class",'
+                    ' "deprecated_in": "0.0.1", "message": "x"}]}'
+                    % _VERSIONS[sha].replace(".", "_")
+                )
+            return CloneResult(path, sha, None)
 
         def checkout(self: GitHubRepoIngester, path: Path, sha: str) -> None:
-            if path.name == "failing":
+            if world.failing.get(slugs[path.name]) == "checkout":
                 raise OSError("no checkout")
 
         async def ingest(self: Any, repos: Any = None, prefetched: Any = None, **_: Any) -> Any:
@@ -1168,7 +1256,11 @@ class _World:
         patch.setattr(GitHubRepoIngester, "checkout_commit", checkout)
         patch.setattr(GitHubRepoIngester, "ingest", ingest)
         patch.setattr(SourceIngester, "ingest", ingest_source)
-        patch.setattr(github_ingest, "describe_framework_checkout", lambda path: (path.name, 0))
+        patch.setattr(
+            github_ingest,
+            "describe_framework_checkout",
+            lambda path: (_VERSIONS[world.online[slugs[path.name]]], 0),
+        )
         patch.setattr(EmbeddingService, "ensure_model", lambda self: None)
         patch.setattr(EmbeddingService, "embed_records", lambda self, records: records)
         for name in (
@@ -1198,25 +1290,39 @@ class _World:
         """Count each call of this write, and end the session after the chosen one."""
         write = getattr(pg.PostgresIndexStore, name)
 
-        def after(store: Any, args: tuple[Any, ...]) -> None:
-            self.writes.append((name, args))
+        def after(store: Any) -> None:
+            self.writes.append(name)
             if len(self.writes) == self.lose_after:
                 store._conn.close()
 
         def watched(store: Any, *args: Any, **options: Any) -> Any:
             result = write(store, *args, **options)
             if not asyncio.iscoroutine(result):
-                after(store, args)
+                after(store)
                 return result
 
             async def wait() -> Any:
                 found = await result
-                after(store, args)
+                after(store)
                 return found
 
             return wait()
 
         self.patch.setattr(pg.PostgresIndexStore, name, watched)
+
+    def clone_of(self, slug: str) -> Path:
+        return self.storage.data_dir / "repos" / slug.replace("/", "_")
+
+    @staticmethod
+    def _make_clone(path: Path) -> None:
+        """A git repository with both commits, each with a tag."""
+        for folder in ("objects", "refs/tags"):
+            (path / ".git" / folder).mkdir(parents=True)
+        (path / ".git/HEAD").write_text("ref: refs/heads/main\n")
+        for name, (sha, stored) in _COMMITS.items():
+            (path / f".git/refs/tags/v-{name}").write_text(sha + "\n")
+            (path / f".git/objects/{sha[:2]}").mkdir()
+            (path / f".git/objects/{sha[:2]}/{sha[2:]}").write_bytes(stored)
 
     def _fetch(self, source: str) -> str:
         if source not in self.online:
@@ -1224,7 +1330,6 @@ class _World:
         return self.online[source]
 
     async def _ingest(self, source: str, revision: str, writer: Any) -> IngestResult:
-        self.ingested.append(source)
         failure = self.failing.get(source)
         records = [] if failure == "empty" else self.records(source, revision)
         await writer.upsert(records[:1])
@@ -1247,250 +1352,331 @@ class _World:
         ]
 
     def refresh(self, *options: str) -> Any:
-        self.writes, self.ingested, self.refused = [], [], 0
+        self.writes, self.refused = [], 0
         return CliRunner().invoke(
             cli.main, ["refresh", "--framework-version", "head", *options], catch_exceptions=False
         )
 
-    def configure(self, *repos: str, tainted: str = "") -> None:
+    def configure(self, *repos: str, excluded: str = "", refs: str = "") -> None:
         self.patch.setenv("PIPECAT_HUB_EXTRA_REPOS", ",".join(repos))
-        self.patch.setenv("PIPECAT_HUB_TAINTED_REPOS", tainted)
+        self.patch.setenv("PIPECAT_HUB_TAINTED_REPOS", excluded)
+        self.patch.setenv("PIPECAT_HUB_TAINTED_REFS", refs)
 
-    def start(self) -> dict[str, Any]:
-        """Publish every source but the added one at the old revision."""
-        self.configure(_REPO, _TAINTED, _PRUNED)
-        self.online = dict.fromkeys(_LIVE_SOURCES, _OLD)
+    def start(self, *sources: str) -> None:
+        """Publish *sources* at the old commit, and nothing else."""
+        self.admin.execute("DROP SCHEMA IF EXISTS pipecat_hub CASCADE")
+        sources = sources or _LIVE_SOURCES
+        self.configure(*(s for s in sources if s not in (_DOCS, _FRAMEWORK)))
+        self.online, self.failing = dict.fromkeys(sources, _OLD), {}
         assert self.refresh().exit_code == 0
-        published = self.published()
-        assert published == {source: _OLD for source in _LIVE_SOURCES}
-        return published
+        assert self.published() == self.online
 
-    def wrote(self, key: str) -> bool:
-        """Whether the last run wrote this metadata key."""
-        return any(name == "set_metadata_batch" and key in args[0] for name, args in self.writes)
+    def arrange(self, cases: Mapping[str, _Case]) -> None:
+        """Make the next refresh meet these cases."""
+        refs = {"old commit": _OLD[:12], "new commit": _NEW, "new tag": "v-new"}
+        refs |= {"old tag": "v-old", "old tag, no clone": "v-old", "tag that is nowhere": "v-gone"}
+        refs["not configured, old commit"] = _OLD
+        self.configure(
+            *(s for s, case in cases.items() if s != _DOCS and "not configured" not in case.policy),
+            excluded=",".join(s for s, case in cases.items() if case.policy == "excluded"),
+            refs=",".join(
+                f"{s}@{refs[case.policy]}" for s, case in cases.items() if case.policy in refs
+            ),
+        )
+        self.online = {
+            source: _OLD if case.result == "unchanged" else _NEW
+            for source, case in cases.items()
+            if case.result != "fetch"
+        }
+        self.failing = {source: case.result for source, case in cases.items()}
+        for source, case in cases.items():
+            if source == _DOCS:
+                continue
+            clone = self.clone_of(source)
+            if case.policy == "old tag, no clone":
+                shutil.rmtree(clone, ignore_errors=True)
+            elif not clone.exists():
+                self._make_clone(clone)
 
-    def finished(self) -> set[str]:
-        """The sources whose marker the last run wrote."""
-        done = {s for s in (*_LIVE_SOURCES, _ADDED) if self.wrote(f"repo:{s}:commit_sha")}
-        return done | ({_DOCS} if self.wrote("docs:content_hash") else set())
+    def live(self) -> int:
+        row = self.admin.execute("SELECT build FROM pipecat_hub.live").fetchone()
+        return int(row[0])
+
+    def rewind(self, build: int) -> None:
+        """Make an older build live again. It is kept, because it is always the one before."""
+        self.admin.execute("UPDATE pipecat_hub.live SET build = %s, previous = NULL", (build,))
+
+    def dump(self) -> tuple[list[Any], dict[str, str]]:
+        """All that the live build holds: records, vectors and words, and the metadata
+        except the times and counts of the refresh."""
+        build = self.live()
+        records = self.admin.execute(
+            "SELECT id, coalesce(c.repo, %s), c.content, c.chunk_id, c.content_type,"
+            " c.metadata_json, v.embedding::text,"
+            f" (SELECT array_agg(p.term ORDER BY p.term) FROM pipecat_hub.post_{build} p"
+            " WHERE p.id = c.id)"
+            f" FROM pipecat_hub.chunk_{build} c FULL JOIN pipecat_hub.vec_{build} v USING (id)"
+            " ORDER BY id",
+            (_DOCS,),
+        ).fetchall()
+        orphans = self.admin.execute(
+            f"SELECT count(*) FROM pipecat_hub.post_{build}"
+            f" WHERE id NOT IN (SELECT id FROM pipecat_hub.chunk_{build})"
+        ).fetchone()
+        assert orphans == (0,) and all(None not in record for record in records)
+        metadata = dict(
+            self.admin.execute(
+                "SELECT key, value FROM pipecat_hub.metadata WHERE build = %s"
+                " AND NOT starts_with(key, 'last_refresh_')",
+                (build,),
+            ).fetchall()
+        )
+        return records, metadata
 
     def published(self) -> dict[str, str]:
         """Each source in the live build with its revision.
 
         Fails unless each is whole, of one revision, and has the marker of that one, and
-        unless nothing else is there: no other marker, flag or record.
+        unless nothing else is there: no other marker, flag or record, and nothing about a
+        framework that is not there.
         """
-        index = reopening.open_index_for_reading(self.storage)
-        try:
-            records = [r.chunk for r in _keyword(index, "text", limit=100)]
-            vectors = {r.chunk.chunk_id for r in _vector(index, 0, limit=100)}
-            metadata = index.get_all_metadata()
-            types = index.get_index_stats()["counts_by_type"]
-        finally:
-            index.close()
-        assert vectors == {record.chunk_id for record in records}
+        records, metadata = self.dump()
+        types = Counter(record[4] for record in records)
         assert json.loads(metadata["content_type_counts"]) == types
+        markers = {key: value for key, value in metadata.items() if key.startswith("repo:")}
         found: dict[str, str] = {}
-        for source in {record.repo or _DOCS for record in records}:
-            contents = {r.content for r in records if (r.repo or _DOCS) == source}
-            revision = contents.pop().split()[0]
-            contents.add(f"{revision} text 0")
-            assert contents <= {r.content for r in self.records(source, revision)}
-            assert sum((r.repo or _DOCS) == source for r in records) == 3
+        for source in {record[1] for record in records}:
+            contents = [record[2] for record in records if record[1] == source]
+            revision = contents[0].split()[0]
+            assert sorted(contents) == [r.content for r in self.records(source, revision)]
             found[source] = revision
-        marks = {key: value for key, value in metadata.items() if key.startswith("repo:")}
-        assert marks == {
-            f"repo:{source}:commit_sha": revision
-            for source, revision in found.items()
-            if source != _DOCS
-        }
+            if source != _DOCS:
+                assert markers.pop(f"repo:{source}:commit_sha") == revision
         docs = found.get(_DOCS)
         assert metadata.get("docs:content_hash") == (
             docs and hashlib.sha256(docs.encode()).hexdigest()
         )
+        for key, value in markers.items():
+            assert key.endswith(":commit_sha") and value == _NEW, key
+            found[key.split(":")[1]] = _EMPTY
+        about = {
+            key: metadata[key]
+            for key in metadata
+            if key == DEPRECATION_MAP_KEY or "framework" in key or "deprecation" in key
+        }
         if _FRAMEWORK in found:
-            assert metadata["indexed_framework_version"] == _VERSIONS[found[_FRAMEWORK]]
-            assert metadata[DEPRECATION_MAP_KEY] == found[_FRAMEWORK]
-            assert metadata["deprecation_map_commit_sha"] == found[_FRAMEWORK]
+            revision = _NEW if found[_FRAMEWORK] == _EMPTY else found[_FRAMEWORK]
+            assert about == {
+                "framework_version": "head",
+                "indexed_framework_version": _VERSIONS[revision],
+                "indexed_framework_commits_ahead": "0",
+                "deprecation_map_commit_sha": revision,
+                DEPRECATION_MAP_KEY: revision,
+            }
             path = self.storage.deprecation_map_for(lambda: metadata)
-            assert DeprecationMap.load(path).pipecat_commit_sha == found[_FRAMEWORK]
+            assert DeprecationMap.load(path).pipecat_commit_sha == revision
+        else:
+            assert about == {}
         return found
 
 
 @needs_server
 class TestWhatARefreshPublishes:
     """Each source is complete at the revision that its marker names, or as it was in the
-    live build, or absent because it was removed on purpose or never complete."""
+    live build because this run failed to complete it, or absent. Nothing that the settings
+    exclude is there."""
 
     @pytest.fixture
-    def world(self, storage: StorageConfig, tmp_path: Path, monkeypatch: Any) -> _World:
-        return _World(storage, tmp_path / "checkouts", monkeypatch)
+    def world(self, storage: StorageConfig, database: str, monkeypatch: Any) -> Iterator[_World]:
+        with psycopg.connect(database, autocommit=True) as admin:
+            yield _World(storage, monkeypatch, admin)
 
-    @pytest.mark.parametrize("options", [(), ("--force",), ("--reset-index",)])
-    @pytest.mark.parametrize("then", [None, _OLD, _NEW])
+    def test_every_repo(self, world: _World, caplog: pytest.LogCaptureFixture) -> None:
+        cases = {case.repo: case for case in (*_CASES, *_UNCONFIGURED)}
+        world.start(_DOCS, *(repo for repo, case in cases.items() if case.live))
+        start = world.live()
+        world.arrange(cases)
+        world.online[_DOCS] = _OLD
+        for option in (None, "--force", "--prune", "--reset-index"):
+            world.rewind(start)
+            caplog.clear()
+            result = world.refresh(*[option] if option else [])
+            assert result.exit_code == 0, result.output
+            published = world.published()
+            assert published.pop(_DOCS) == _OLD and published.keys() <= cases.keys()
+            for repo, case in cases.items():
+                expected = case.reset if option == "--reset-index" else case.plain
+                if option == "--prune" and case in _UNCONFIGURED:
+                    expected = None
+                assert published.get(repo) == expected, (option, case)
+                if case.result in ("fetch", "checkout", "ingest") and not case.policy:
+                    assert re.search(rf"^{repo} +error ", result.output, re.M), (option, case)
+                if case.live and case.plain is None and option in (None, "--force"):
+                    # Never without a word about the reason.
+                    about = [message for message in caplog.messages if repo in message]
+                    assert re.search("taint", "".join(about), re.I), (option, case)
+
+    @pytest.mark.parametrize("reset", [False, True])
+    def test_the_docs_and_the_framework(self, world: _World, reset: bool) -> None:
+        """Each case of the framework, with one of the docs."""
+
+        def live(pair: tuple[_Case, _Case]) -> tuple[bool, bool]:
+            return pair[0].live, pair[1].live
+
+        pairs = sorted(zip(itertools.cycle(_DOCS_CASES), _CASES, strict=False), key=live)
+        assert {docs for docs, _ in pairs} == set(_DOCS_CASES)
+        for sources, group in itertools.groupby(pairs, key=live):
+            world.start(_REPO, *itertools.compress((_DOCS, _FRAMEWORK), sources))
+            start = world.live()
+            for docs, framework in group:
+                world.rewind(start)
+                cases = {_DOCS: docs, _FRAMEWORK: framework, _REPO: _CASES[1]}
+                world.arrange(cases)
+                assert world.refresh(*["--reset-index"] * reset).exit_code == 0
+                expected = {s: case.reset if reset else case.plain for s, case in cases.items()}
+                assert world.published() == {s: at for s, at in expected.items() if at}, cases
+
+    @pytest.mark.parametrize("options", [(), ("--reset-index",)])
     def test_after_a_stop_anywhere(
-        self, world: _World, options: tuple[str, ...], then: str | None
+        self, world: _World, options: tuple[str, ...], caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A refresh loses the database after each of its writes in turn. Then policy
-        excludes one repo, another is pruned, and the next run reaches everything at the
-        revision *then*, or nothing."""
+        """A refresh loses the database after each of its writes in turn. It ends at once,
+        and the next one publishes what it would have published without it."""
+        chosen = [
+            case
+            for case in (*_CASES, *_UNCONFIGURED)
+            if (case.live, case.result, case.policy)
+            in {
+                (True, "ingest", ""),
+                (True, "fetch", "new commit"),  # indexed by the run that stops
+                (True, "fetch", "excluded"),
+                (False, "updated", ""),
+                (True, "fetch", "not configured"),
+            }
+        ]
+        assert len(chosen) == 5
+        cases = {_DOCS: _DOCS_CASES[2], _FRAMEWORK: _CASES[2]} | {c.repo: c for c in chosen}
+        world.start(*(source for source, case in cases.items() if case.live))
+        start, before = world.live(), world.dump()
+        world.arrange(cases)
+        expected = {}
+        for then in ("--prune", "--reset-index"):
+            world.rewind(start)
+            assert world.refresh(then).exit_code == 0
+            expected[then] = world.dump()
+        assert before != expected["--prune"] != expected["--reset-index"]
+        gone, broken = chosen[0].repo, chosen[1].repo
         for writes in itertools.count(1):
-            with psycopg.connect(world.storage.database_url.get_secret_value()) as conn:  # type: ignore[union-attr]
-                conn.execute("DROP SCHEMA IF EXISTS pipecat_hub CASCADE")
-            world.start()
-            world.configure(_REPO, _ADDED, _TAINTED, _PRUNED)
-            world.online = dict.fromkeys((*_LIVE_SOURCES, _ADDED), _NEW)
+            world.rewind(start)
+            world.configure(*(c.repo for c in chosen if c.repo != gone), excluded=gone)
+            world.online = dict.fromkeys(cases, _NEW)
+            world.failing = {broken: "ingest"}
             world.lose_after = writes
+            caplog.clear()
             stopped = world.refresh(*options)
             world.lose_after = None
             if stopped.exit_code == 0:
                 break
             assert stopped.exit_code == EXIT_INDEX_UNREADY, stopped.output
+            assert "The live index is unchanged" in caplog.text
+            assert "file a bug report" not in caplog.text
             assert world.refused == 1, "it went on"
-            assert world.published() == {source: _OLD for source in _LIVE_SOURCES}
-            finished = world.finished()
-            recorded = world.wrote("deprecation_map_commit_sha")
+            assert (world.live(), world.dump()) == (start, before)
 
-            world.configure(_REPO, _ADDED, tainted=_TAINTED)
-            world.online = {} if then is None else dict.fromkeys((*_LIVE_SOURCES, _ADDED), then)
-            result = world.refresh("--prune")
+            world.arrange(cases)
+            then = ("--prune", "--reset-index")[writes % 2]
+            result = world.refresh(then)
             assert result.exit_code == 0, result.output
-            kept = (_DOCS, _FRAMEWORK, _REPO)
-            if then is not None:
-                expected = dict.fromkeys((*kept, _ADDED), then)
-                if then == _NEW:
-                    assert not finished & set(world.ingested), "finished work was done again"
-            else:
-                expected = {s: _NEW if s in finished else _OLD for s in kept}
-                if _ADDED in finished:
-                    expected[_ADDED] = _NEW
-                if not recorded:  # the version of the framework's new records
-                    expected[_FRAMEWORK] = _OLD
-            assert world.published() == expected, (writes, world.writes)
-        assert writes > 30
+            assert world.dump() == expected[then], (writes, world.writes)
+        assert "restore" in world.writes and writes > 30
 
     @pytest.mark.parametrize("reset", [False, True])
-    @pytest.mark.parametrize("failure", ["fetch", "checkout", "ingest", "empty"])
-    @pytest.mark.parametrize("source", [_DOCS, _FRAMEWORK, _REPO, _ADDED])
-    def test_after_a_failure_in_the_same_run(
-        self, world: _World, source: str, failure: str, reset: bool
-    ) -> None:
-        if source == _DOCS and failure == "checkout":
-            pytest.skip("the docs have no checkout")
-        live = world.start()
-        world.configure(_REPO, _ADDED, _TAINTED, _PRUNED)
-        world.online = dict.fromkeys((*_LIVE_SOURCES, _ADDED), _NEW)
-        if failure == "fetch":
-            del world.online[source]
-        else:
-            world.failing[source] = failure
-        result = world.refresh(*(["--reset-index"] if reset else []))
-        assert result.exit_code == 0, result.output
-        if failure != "empty":  # the summary names it
-            assert re.search(rf"^{re.escape(source)} +error ", result.output, re.M), result.output
-        expected = dict.fromkeys((*_LIVE_SOURCES, _ADDED), _NEW)
-        del expected[source]
-        if source in live and not reset:
-            expected[source] = _OLD
-        if failure == "empty" and source not in expected:
-            # Complete, with no records. Its marker is there, so `published` would object.
-            index = reopening.open_index_for_reading(world.storage)
-            assert source not in index.get_counts_by_repo()
-            index.close()
-        else:
-            assert world.published() == expected
-        world.failing = {}
-        # Another revision, because an empty source is complete at the new one.
-        world.online = dict.fromkeys((*_LIVE_SOURCES, _ADDED), _OLD)
-        assert world.refresh().exit_code == 0
-        assert world.published() == world.online
-
-    def test_the_database_is_lost_while_a_refresh_takes_records_back(
-        self, world: _World, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Also before the first source, it ends with the documented code."""
-        for writes in itertools.count(1):
-            world.start()
-            store = pg.PostgresIndexStore(world.storage)
-            for repo in (_REPO, _FRAMEWORK):
-                store.set_metadata(f"repo:{repo}:cleanup_failed", "1")
-                asyncio.run(store.delete_by_repo(repo))
-            store.close()
-            world.online = {}
-            caplog.clear()
-            world.lose_after = writes
-            result = world.refresh()
-            world.lose_after = None
-            if result.exit_code == 0:
-                break
-            assert result.exit_code == EXIT_INDEX_UNREADY
-            assert "stopped working during the refresh" in caplog.text
-            assert world.refresh().exit_code == 0
-            assert world.published() == dict.fromkeys(_LIVE_SOURCES, _OLD)
-        assert writes > 2
-
-    def test_a_lost_database_stops_the_refresh_at_once(self, world: _World) -> None:
-        """It is not one more error of one source, with the next source to try after it.
-
-        The refresh loses it after each write in turn, while it replaces the docs and the
-        repos, removes an excluded repo, and clears away what a failed one left.
-        """
+    def test_what_a_refresh_starts_from(self, world: _World, reset: bool) -> None:
+        """A copy of the live build, or nothing, and never what another run left."""
         world.start()
-        world.failing[_FRAMEWORK] = "ingest"
-        for writes in itertools.count(1):
-            world.configure(_REPO, _PRUNED, tainted=_TAINTED)
-            world.online = dict.fromkeys(_LIVE_SOURCES, _NEW)
-            world.lose_after = writes
-            result = world.refresh()
-            if result.exit_code == 0:
-                break
-            assert result.exit_code == EXIT_INDEX_UNREADY, result.output
-            assert world.refused == 1, (writes, world.writes)
-            with psycopg.connect(world.storage.database_url.get_secret_value()) as conn:  # type: ignore[union-attr]
-                conn.execute("DELETE FROM pipecat_hub.build WHERE published_at IS NULL")
-        assert writes > 15
-
-    @pytest.mark.parametrize("interrupted", [False, True])
-    @pytest.mark.parametrize("policy", ["repo", "commit", "tag"])
-    def test_an_excluded_source_is_not_taken_back(
-        self, world: _World, policy: str, interrupted: bool, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Its replacement fails to be indexed, and what is live is excluded by now."""
-        world.start()
-        world.online = {_REPO: _NEW}
-        world.failing[_REPO] = "ingest"
-        if interrupted:
-            store = pg.PostgresIndexStore(world.storage)
-            store.set_metadata(f"repo:{_REPO}:cleanup_failed", "1")
-            asyncio.run(store.delete_by_repo(_REPO))
+        before = world.dump()
+        for left_by in (False, True):  # a run with --reset-index
+            left = pg.PostgresIndexStore(world.storage, reset=left_by)
+            left.set_metadata("left", "1")
+            asyncio.run(left.upsert(world.records("org/left", _NEW)))
+            left.close()
+            store = pg.PostgresIndexStore(world.storage, reset=reset)
+            live = world.live()
+            world.rewind(store._reader.build)
+            assert world.dump() == (([], {}) if reset else before)
+            world.rewind(live)
             store.close()
-        if policy == "repo":
-            world.configure(_TAINTED, _PRUNED, tainted=_REPO)
+            builds = world.admin.execute("SELECT id FROM pipecat_hub.build ORDER BY id").fetchall()
+            assert builds == [(live,), (store._reader.build,)]
+
+    @pytest.mark.parametrize("empty", [False, True])
+    @pytest.mark.parametrize("lost", ["before", "commit undone", "commit done"])
+    def test_the_database_is_lost_while_the_new_index_goes_live(
+        self, world: _World, empty: bool, lost: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The error is true whatever the server made of the last transaction."""
+        world.start(_REPO)
+        before = world.dump()
+        world.online = {} if empty else {_REPO: _NEW}
+        if empty:
+            world.configure()
+        going_live = pg.PostgresIndexStore._going_live
+        commit, drop = psycopg.Transaction._commit_gen, pg.PostgresIndexStore._drop
+        switching = False
+
+        @contextlib.contextmanager
+        def watched(store: Any, **options: Any) -> Iterator[Any]:
+            nonlocal switching
+            switching = True
+            with going_live(store, **options) as conn:
+                yield conn
+                if lost == "before" and not empty:
+                    store._conn.close()
+                    conn.execute("SELECT 1")
+
+        def dropped(store: Any, build: int) -> None:
+            if switching and lost == "before":
+                store._conn.close()
+            drop(store, build)
+
+        def lose(self: Any) -> Any:
+            if switching and self._outer_transaction:
+                if lost == "commit done":
+                    yield from commit(self)
+                self._conn.close()
+                raise psycopg.OperationalError("gone")
+            yield from commit(self)
+
+        with world.patch.context() as patched:
+            patched.setattr(pg.PostgresIndexStore, "_going_live", watched)
+            patched.setattr(pg.PostgresIndexStore, "_drop", dropped)
+            patched.setattr(psycopg.Transaction, "_commit_gen", lose)
+            result = world.refresh("--prune")
+        assert result.exit_code == EXIT_INDEX_UNREADY, result.output
+        unsure = "Either the index from before is still live, or"
+        assert ("The live index is unchanged" in caplog.text) is (lost == "before")
+        assert (unsure in caplog.text) is (lost != "before")
+        if lost != "commit done":
+            assert world.dump() == before
+        elif empty:
+            assert world.admin.execute("SELECT FROM pipecat_hub.live").fetchone() is None
         else:
-            ref = _OLD[:12] if policy == "commit" else "v-bad"
-            monkeypatch.setenv("PIPECAT_HUB_TAINTED_REFS", f"{_REPO}@{ref}")
-            monkeypatch.setattr(
-                github_ingest,
-                "repo_ref_is_tainted",
-                lambda path, sha, refs: bool(refs) and sha == _OLD,
-            )
-        assert world.refresh().exit_code == 0
-        assert world.published() == {s: _OLD for s in _LIVE_SOURCES if s != _REPO}
+            assert world.published() == {_REPO: _NEW}
+        world.configure("org/other")
+        world.online = {"org/other": _NEW}
+        assert world.refresh("--prune").exit_code == 0
+        assert world.published() == {"org/other": _NEW}
 
     @pytest.mark.parametrize("reset", [False, True])
-    @pytest.mark.parametrize("policy", ["tainted", "pruned", "kept"])
-    def test_an_empty_index(self, world: _World, policy: str, reset: bool) -> None:
-        """Removing the last source empties the index. Failures never do."""
-        world.configure(_REPO)
-        world.online = {_REPO: _OLD}
-        assert world.refresh().exit_code == 0
-        world.online = {}
-        world.configure(
-            *([_REPO] if policy == "kept" else []), tainted=_REPO * (policy == "tainted")
-        )
-        options = ["--prune"] * (policy == "pruned") + ["--reset-index"] * reset
+    @pytest.mark.parametrize("why", ["excluded", "pruned", "empty", "fetch"])
+    def test_an_empty_index(self, world: _World, why: str, reset: bool) -> None:
+        """Without its last source there is no index any more. A failure never does that."""
+        world.start(_REPO)
+        world.online, world.failing = {_REPO: _NEW} if why == "empty" else {}, {_REPO: why}
+        world.configure(*[_REPO] * (why != "pruned"), excluded=_REPO * (why == "excluded"))
+        options = ["--prune"] * (why == "pruned") + ["--reset-index"] * reset
         assert world.refresh(*options).exit_code == 0
-        if policy == "kept" or reset:
+        if why == "fetch" or reset:
             assert world.published() == {_REPO: _OLD}
         else:
             index = pg.PostgresServingIndex(world.storage)
@@ -1499,7 +1685,7 @@ class TestWhatARefreshPublishes:
         world.configure("org/other")
         world.online = {"org/other": _NEW}
         assert world.refresh("--prune").exit_code == 0
-        assert "org/other" in world.published()
+        assert world.published() == {"org/other": _NEW}
 
     @pytest.mark.parametrize(
         ("tool", "arguments"),

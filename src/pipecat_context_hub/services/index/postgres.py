@@ -6,7 +6,7 @@ of its own (``chunk_<n>``, ``vec_<n>``, ``post_<n>``). It starts from a copy of
 the live build, and becomes live in one transaction when the refresh succeeds
 (:meth:`PostgresIndexStore.publish`). Readers therefore keep answering from the
 old build during a refresh and never see a half-written one. A refresh that is
-interrupted leaves its build unpublished, and the next one continues it.
+interrupted leaves its build unpublished, and the next one drops it.
 
 Search results match the embedded backend's: the keyword half reuses FTS5's own
 tokenizer and repeats its BM25 formula in SQL, and the vector half compares every
@@ -65,7 +65,7 @@ _V = TypeVar("_V")
 _Conn = psycopg.Connection[tuple[Any, ...]]
 
 # Bump when the tables of a build change shape: a build with another number is
-# neither read nor continued, and `refresh --reset-index` replaces it.
+# not read, and the next `refresh` replaces it.
 _FORMAT = 2
 # The one address a local hub reads and writes. A column rather than an
 # assumption, so that one database can later hold several versions.
@@ -247,7 +247,7 @@ class DatabaseLostError(FatalIndexError):
     """The database stopped working while ``refresh`` was using it.
 
     Fatal, so that a refresh stops rather than recording one error for each
-    remaining source. The live build is untouched.
+    remaining source. The message says what is live afterwards.
     """
 
 
@@ -350,6 +350,7 @@ def _vector_literal(embedding: Sequence[float]) -> str:
 
 
 def _names(build: int) -> dict[str, sql.Identifier]:
+    """The build's own tables."""
     return {name: sql.Identifier("pipecat_hub", f"{name}_{build:d}") for name in _TABLES}
 
 
@@ -717,9 +718,10 @@ class PostgresIndexStore:
     """
 
     def __init__(self, storage: StorageConfig, *, reset: bool = False) -> None:
-        """Open a build to write to: an interrupted refresh's, else a copy of the live one.
+        """Start a build to write to, as a copy of the live one.
 
-        *reset* starts from an empty build. The live one stays until :meth:`publish`.
+        *reset* starts from an empty build. The live one stays until :meth:`publish`. What
+        an interrupted refresh left is dropped, never read.
         """
         url, self.location = _parse_url(storage)
         self._lock = threading.RLock()
@@ -763,35 +765,24 @@ class PostgresIndexStore:
         for statement in _SETUP:
             conn.execute(statement)
 
-        live = _live_build(conn)
-        unfinished = conn.execute(
-            "SELECT id, format FROM pipecat_hub.build"
-            " WHERE address = %s AND published_at IS NULL ORDER BY id DESC",
+        for (unfinished,) in conn.execute(
+            "SELECT id FROM pipecat_hub.build WHERE address = %s AND published_at IS NULL",
             (_ADDRESS,),
-        ).fetchall()
-        resumed: int | None = None
-        for build, build_format in unfinished:
-            if resumed is None and not reset and build_format == _FORMAT:
-                resumed = build
-            else:
-                self._drop(build)
-        if resumed is not None:
-            logger.warning("Continuing an earlier refresh that did not finish")
+        ).fetchall():
+            logger.info("Dropping what a refresh that did not finish left")
+            self._drop(unfinished)
+        live = None if reset else _live_build(conn)
         # What a source goes back to when this refresh does not complete it. After
         # `--reset-index` that is nothing: the new index lacks it.
         self._fallback = (
             None
-            if reset or live is None
-            else _BuildReader(live[0], pgvector, self._run, self._tokenizer)
+            if live is None
+            else _BuildReader(live[0], pgvector, self._run, self._tokenizer, live[1])
         )
-        build_id = (
-            resumed
-            if resumed is not None
-            else self._create(None if reset or live is None else live[0], pgvector)
-        )
-        self._reader = _BuildReader(build_id, pgvector, self._run, self._tokenizer)
+        build = self._create(None if live is None else live[0], pgvector)
+        self._reader = _BuildReader(build, pgvector, self._run, self._tokenizer)
         self._find_next_id()
-        logger.info("Writing index build %d in %s", build_id, self.location)
+        logger.info("Writing index build %d in %s", build, self.location)
 
     def _find_pgvector(self) -> str:
         """The schema that holds pgvector, which is installed if it is missing."""
@@ -858,9 +849,30 @@ class PostgresIndexStore:
             except psycopg.Error as exc:
                 raise DatabaseLostError(
                     f"The index database at {self.location} stopped working during the refresh: "
-                    f"{str(exc).strip()}. The live index is unchanged; run `refresh` again to "
-                    "continue."
+                    f"{str(exc).strip()}. The live index is unchanged; run `refresh` again."
                 ) from exc
+
+    @contextlib.contextmanager
+    def _going_live(self, *, after: str) -> Iterator[_Conn]:
+        """One transaction that changes which build is live.
+
+        When the connection ends during its commit, the server may have done it or not. The
+        error then names both outcomes; *after* is the new one.
+        """
+        committing = False
+        try:
+            with self._using() as conn, conn.transaction():
+                yield conn
+                committing = True
+        except DatabaseLostError as exc:
+            if not committing:
+                raise
+            raise DatabaseLostError(
+                f"The index database at {self.location} stopped working at the end of the "
+                f"refresh: {str(exc.__cause__).strip()}. Either the index from before is still "
+                f"live, or {after}. `pipecat-context-hub status` shows which; run `refresh` "
+                "again to be sure."
+            ) from exc.__cause__
 
     def _run(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
         with self._using() as conn:
@@ -989,10 +1001,9 @@ class PostgresIndexStore:
                 (build, list(delete_keys)),
             )
 
-    def fallback_state(self) -> tuple[dict[str, int], dict[str, str]]:
-        """What :meth:`restore` can give back: record counts by repo, and metadata."""
-        live = self._fallback
-        return ({}, {}) if live is None else (live.counts_by_repo(), live.metadata())
+    def fallback_metadata(self) -> dict[str, str]:
+        """The metadata of the build that :meth:`restore` takes sources from."""
+        return {} if self._fallback is None else self._fallback.metadata()
 
     def restore(self, repo: str | None, metadata_keys: Iterable[str], *, from_live: bool) -> None:
         """Delete *repo*'s records (None: the crawled docs) and *metadata_keys*, and put
@@ -1058,33 +1069,35 @@ class PostgresIndexStore:
 
         The build it replaces is kept, because searches may still be reading it;
         older ones are dropped. An empty build is dropped instead. If sources could go
-        back to the live build, it is empty because each of them was removed on purpose,
-        so no build is live afterwards. Otherwise every source failed, and that must not
-        replace a working index.
+        back to the live build, it is empty because each of them was removed on purpose or
+        has nothing to index, so no build is live afterwards. Otherwise every source
+        failed, and that must not replace a working index.
         """
         build = self._reader.build
         if self._reader.stats()["total"] == 0:
-            with self._using() as conn:
-                if self._fallback is not None:
-                    conn.execute("DELETE FROM pipecat_hub.live WHERE address = %s", (_ADDRESS,))
-                    logger.warning("Every source was removed, so there is no index any more")
-                else:
-                    logger.warning("Nothing was indexed, so the live index was not replaced")
+            if self._fallback is None:
+                logger.warning("Nothing was indexed, so the live index was not replaced")
+                with self._using():
+                    self._drop(build)
+                return
+            with self._going_live(after="there is none, because no source is left") as conn:
+                conn.execute("DELETE FROM pipecat_hub.live WHERE address = %s", (_ADDRESS,))
                 self._drop(build)
+            logger.warning("No source is left, so there is no index any more")
             return
         with self._using() as conn:
             for table in _names(build).values():
                 conn.execute(sql.SQL("VACUUM (ANALYZE) {}").format(table))
-            with conn.transaction():
-                conn.execute(
-                    "UPDATE pipecat_hub.build SET published_at = now() WHERE id = %s", (build,)
-                )
-                conn.execute(
-                    "INSERT INTO pipecat_hub.live (address, build) VALUES (%s, %s)"
-                    " ON CONFLICT (address) DO UPDATE"
-                    " SET previous = live.build, build = excluded.build",
-                    (_ADDRESS, build),
-                )
+        with self._going_live(after="the new one is") as conn:
+            conn.execute(
+                "UPDATE pipecat_hub.build SET published_at = now() WHERE id = %s", (build,)
+            )
+            conn.execute(
+                "INSERT INTO pipecat_hub.live (address, build) VALUES (%s, %s)"
+                " ON CONFLICT (address) DO UPDATE"
+                " SET previous = live.build, build = excluded.build",
+                (_ADDRESS, build),
+            )
         logger.info("Published index build %d in %s", build, self.location)
         self._drop_old_builds()
 
