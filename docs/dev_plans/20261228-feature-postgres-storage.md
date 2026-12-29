@@ -68,7 +68,7 @@ shared hub is hosted are not.
 - **A source without records.** A repo that was indexed without an error and has nothing to index
   is complete and empty. Each refresh indexes it again, as with the embedded storage. An error shows
   a failure, never a count, so the ingesters report each file that they cannot read and each
-  directory that they cannot list. Docs without a page are an error of the crawler: an error page
+  directory that they cannot list, and each entry of one that they cannot look at. Docs without a page are an error of the crawler: an error page
   that is sent with status 200 looks like that.
 - **An excluded tag** is compared with the commit that it names in the local clone. If the clone
   or the tag is not there, that cannot be decided, and the repo is left out with a warning that

@@ -53,7 +53,8 @@ This changelog retains repository and Context Hub package history.
 - **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
   The file, or the Pipecat version that it names, was left out of the index without a word, and the
   repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes
-  again. The same goes for a directory that cannot be listed, which could also stop the `refresh`. A dependency file with valid TOML or JSON of an unexpected shape no longer stops the
+  again. The same goes for a directory that cannot be listed, which could also stop the `refresh`, and for
+  a file or directory that is listed but cannot be looked at. A dependency file with valid TOML or JSON of an unexpected shape no longer stops the
   `refresh`.
 - **`refresh` reports docs without a page as an error.** An error page that the docs site sends as a
   success counted as an update of the docs. The next `refresh` now tries again.

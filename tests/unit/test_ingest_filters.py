@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import errno
 import os
 from collections.abc import Callable, Iterator
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -121,6 +123,24 @@ def lock() -> Iterator[Callable[[Path, int], None]]:
         directory.chmod(0o755)
 
 
+@pytest.fixture
+def looking_fails(monkeypatch: pytest.MonkeyPatch) -> Callable[[Path, int], None]:
+    """Make every look at one path fail, however it is written."""
+
+    def fail(lost: Path, code: int) -> None:
+        for name in ("stat", "lstat"):
+            look = getattr(os, name)
+
+            def looked(path: Any, *args: Any, look: Any = look, **options: Any) -> Any:
+                if not isinstance(path, int) and os.fspath(path) == str(lost):
+                    raise OSError(code, os.strerror(code), str(lost))
+                return look(path, *args, **options)
+
+            monkeypatch.setattr(os, name, looked)
+
+    return fail
+
+
 class TestListing:
     def test_same_as_pathlib(self, tmp_path: Path):
         for folder in ("a/b/c", "a-b", "a/.hidden", "skipped/x"):
@@ -155,6 +175,38 @@ class TestListing:
             walk(tmp_path)
         with pytest.raises(PermissionError):
             list_dir(tmp_path / "shut")
+
+    @pytest.mark.parametrize("list_all", [list_dir, walk])
+    @pytest.mark.parametrize("code", [None, errno.EIO, errno.EACCES, errno.ENOENT])
+    @pytest.mark.parametrize("name", ["folder", "file.py", "link.py"])
+    def test_what_cannot_be_looked_at_is_named(
+        self,
+        tmp_path: Path,
+        looking_fails: Callable[[Path, int], None],
+        name: str,
+        code: int | None,
+        list_all: Callable[..., list[Path]],
+    ):
+        """The directory lists it, and then ``lstat`` fails. ENOENT: it vanished meanwhile."""
+        (tmp_path / "folder").mkdir()
+        for file in ("folder/inner.py", "file.py", "other.py"):
+            (tmp_path / file).touch()
+        (tmp_path / "link.py").symlink_to(tmp_path / "other.py")
+        everything = list_all(tmp_path)
+        unlisted: Unlisted = {}
+        if code is None:
+            assert list_all(tmp_path, unlisted) == everything
+            assert unlisted == {}
+            return
+        lost = tmp_path / name
+        looking_fails(lost, code)
+        expected = [p for p in everything if p != lost and lost not in p.parents]
+        assert list_all(tmp_path, unlisted) == expected
+        assert {path: exc.errno for path, exc in unlisted.items()} == {lost: code}
+        assert unlisted_errors(unlisted, tmp_path)[0].startswith(f"Error listing {name}: ")
+        with pytest.raises(OSError) as raised:
+            list_all(tmp_path)
+        assert raised.value.errno == code
 
     def test_nothing_else_lists_a_directory(self):
         """`rglob` and `glob` leave out what they cannot list without a word."""
@@ -278,3 +330,19 @@ class TestUnlistedDirectories:
 
             assert named(source) is (folder in read_as_source), (folder, source)
             assert (named(code) or named(source)) is (folder in read), (folder, code)
+
+    @pytest.mark.parametrize("lost", ["src/pkg/sub", "src/pkg/sub/a.py"])
+    def test_an_entry_that_cannot_be_looked_at(
+        self, tmp_path: Path, looking_fails: Callable[[Path, int], None], lost: str
+    ):
+        repo = tmp_path / "repos" / "org_repo"
+        for file in _LAYOUTS["package"][0]:
+            (repo / file).parent.mkdir(parents=True, exist_ok=True)
+            (repo / file).write_text("x = 1\n" if file.endswith("py") else "")
+        with GitRepo.init(repo) as git:
+            sha = git.index.commit("made").hexsha
+        config = HubConfig(storage=StorageConfig(data_dir=tmp_path))
+        assert self._ingest(config, repo, sha) == ([], [])
+        looking_fails(repo / lost, errno.EIO)
+        for errors in self._ingest(config, repo, sha):
+            assert [error.split(": ")[0] for error in errors] == [f"Error listing {lost}"]
