@@ -10,7 +10,9 @@ for semantic relevance after RRF merge, significantly improving result quality
   such as a whole function, it compares the start with later parts taken every
   800 characters or so, and reads the one with the most distinct query words
   (the start on a tie). A later part begins with a one-line label, such as the
-  function name or file path, within the same 1,000 characters.
+  function name or file path, within the same 1,000 characters. The words of the
+  label count for that part, but it must also have a query word that the start
+  lacks.
   Only words of three or more English letters or digits count, and they must
   match exactly, apart from case. A word with an accented letter does not count.
   So a paraphrase that shares no such words with

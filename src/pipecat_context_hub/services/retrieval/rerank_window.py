@@ -53,12 +53,14 @@ def _prefix(chunk: ChunkedRecord) -> str:
 def best_window(chunk: ChunkedRecord, query: str) -> str:
     """Return at most ``WINDOW_CHARS`` characters of ``chunk`` to score for ``query``.
 
-    The result is the start of the content unless a later window contains more
-    distinct query words. The earliest window wins a tie. Only whole words of
-    ASCII letters and digits count. Windows start at every multiple of
-    ``_STEP_CHARS``, and also at each query word that crosses one, so that every
-    query word of up to ``_STEP_CHARS`` characters is whole in at least one
-    window.
+    The result is the start of the content unless the text of a later window, its
+    label included, has more distinct query words. A later window must also have
+    a query word that the start lacks, so a label alone never wins. The start
+    wins a tie; between later windows, the one with more query words below its
+    label does, then the earliest. Only whole words of ASCII letters and digits
+    count. Windows start at every multiple of ``_STEP_CHARS``, and also at each
+    query word that crosses one, so that every query word of up to
+    ``_STEP_CHARS`` characters is whole in at least one window.
     """
     content = chunk.content
     first = content[:WINDOW_CHARS]
@@ -78,23 +80,32 @@ def best_window(chunk: ChunkedRecord, query: str) -> str:
             starts.append(match.start())
             ends.append(match.end())
 
-    def score(start: int, end: int) -> int:
-        return len(set(words[bisect_left(starts, start) : bisect_right(ends, end)]))
+    def found(start: int, end: int) -> set[str]:
+        return set(words[bisect_left(starts, start) : bisect_right(ends, end)])
 
-    # The prefix is not counted: it is the same in every later window.
+    reachable = set(words)
+    at_start = found(0, WINDOW_CHARS)
+    if reachable == at_start:
+        return first
+
     prefix = _prefix(chunk)
     size = WINDOW_CHARS - len(prefix)
-    best, best_score = first, score(0, WINDOW_CHARS)
-    reachable = len(set(words))
+    # Counted for later windows because the model reads it there. Otherwise, for
+    # "TTSService reconnect", the start of a method of that class would tie with
+    # the window that has "reconnect" below a label naming the class.
+    label = wanted.intersection(word.lower() for word in _WORD_RE.findall(prefix))
+    best, best_score = first, (len(at_start), len(at_start))
+    highest = (len(reachable | label), len(reachable))
     for edge in range(_STEP_CHARS, len(content), _STEP_CHARS):
-        if best_score == reachable:
+        if best_score == highest:
             break
         # The window before may cut the end of a word that crosses this edge, so
         # a window from the start of that word is scored too, never instead.
         cut = bisect_right(ends, edge)
         crossing = starts[cut] if cut < len(starts) else edge
         for start in (min(crossing, edge), edge):
-            found = score(start, start + size)
-            if found > best_score:
-                best, best_score = prefix + content[start : start + size], found
+            here = found(start, start + size)
+            score = (len(here | label), len(here))
+            if score > best_score and not here <= at_start:
+                best, best_score = prefix + content[start : start + size], score
     return best

@@ -231,6 +231,40 @@ def test_prefix_words_do_not_win_a_window() -> None:
     assert best_window(chunk, "zebra") == content[:1000]
 
 
+@pytest.mark.parametrize("query", ["TTSService reconnect", "reconnect in pipecat.a TTSService.run"])
+def test_label_words_do_not_keep_the_start(query: str) -> None:
+    """The later window names the class in its label, so it has every query word."""
+    metadata = {"module_path": "pipecat.a", "class_name": "TTSService", "method_name": "run"}
+    content = "# TTSService.run\nModule: pipecat.a\n" + _filler(3000)
+    content = content[:1900] + "reconnect" + content[1909:]
+    text = best_window(_chunk(content, "source", metadata=metadata), query)
+    assert text.startswith("# pipecat.a.TTSService.run\n")
+    assert {"ttsservice", "reconnect"} <= _whole_words(text)
+
+
+@pytest.mark.parametrize("content_type", ["code", "doc"])
+def test_label_word_that_the_start_lacks_still_counts(content_type: Literal["code", "doc"]) -> None:
+    """The start does not have the words of the path, so a later match must be sent."""
+    content = _with_word(3000, 1900, "daily transport")
+    chunk = _chunk(content, content_type, path="daily-transport/bot.py")
+    for query in ("daily", "daily transport"):
+        assert "daily transport" in best_window(chunk, query)
+
+
+def test_label_word_does_not_hide_another_late_word() -> None:
+    content = _with_word(4000, 1100, "daily")
+    content = content[:3000] + "token" + content[3005:]
+    text = best_window(_chunk(content, "code", path="daily/bot.py"), "daily token")
+    assert {"daily", "token"} <= _whole_words(text)
+
+
+def test_later_tie_goes_to_more_words_below_the_label() -> None:
+    content = _with_word(4000, 1100, "daily")
+    content = content[:3000] + "daily transport" + content[3015:]
+    text = best_window(_chunk(content, "code", path="daily-transport/bot.py"), "daily transport")
+    assert "daily transport" in text
+
+
 def _whole_words(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]{3,}", text.lower()))
 
@@ -310,21 +344,28 @@ def test_no_fixed_window_beats_the_choice() -> None:
         content = ""
         while len(content) < 4000:
             content += rng.choice(vocabulary) + "-" * rng.randint(1, 500)
-        path = rng.choice(["", "src/bot.py", _LONG_NAME])
+        path = rng.choice(["", "src/bot.py", "zebra/giraffe.py", _LONG_NAME])
         prefix = f"# {path}"[:159] + "\n" if path else ""
         text = best_window(_chunk(content, "code", path=path), query)
         spans = [(m.start(), m.end(), m.group()) for m in re.finditer(r"[a-z]{3,}", content)]
 
         # Counted in the whole chunk: a cut "zebras" in the window looks like "zebra".
-        def matches(start: int, end: int) -> int:
-            return len(wanted & {word for low, high, word in spans if start <= low and high <= end})
+        def matches(start: int, end: int) -> set[str]:
+            return wanted & {word for low, high, word in spans if start <= low and high <= end}
 
-        body = text if content.startswith(text) else text.removeprefix(prefix)
-        at = content.index(body)
-        chosen = matches(at, at + len(body))
-        for start in range(0, len(content), 800):
-            end = start + 1000 - (len(prefix) if start else 0)
-            assert chosen >= matches(start, end), start
+        label = wanted & _whole_words(prefix)
+        at_start = matches(0, 1000)
+        if text == content[:1000]:
+            chosen = len(at_start)
+        else:
+            at = content.index(text.removeprefix(prefix))
+            here = matches(at, at + 1000 - len(prefix))
+            assert here - at_start
+            chosen = len(here | label)
+            assert chosen > len(at_start)
+        for start in range(800, len(content), 800):
+            here = matches(start, start + 1000 - len(prefix))
+            assert chosen >= len(here | label) or here <= at_start, start
 
 
 @pytest.mark.parametrize("length", [801, 1000, 5000])
