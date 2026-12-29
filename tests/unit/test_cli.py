@@ -2154,6 +2154,10 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         ]
         for postgres_map in postgres_maps:
             postgres_map.write_text(f'{{"kept": "{postgres_map.name}"}}')
+        # Never gone for a moment either: a server may be reading them.
+        before = [postgres_map.stat() for postgres_map in postgres_maps]
+        (data_dir / "chroma").mkdir()
+        (data_dir / "chroma" / "old.bin").write_text("old")
 
         monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
         monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(data_dir))
@@ -2165,6 +2169,10 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         assert result.exit_code == 0, result.output
         for postgres_map in postgres_maps:
             assert postgres_map.read_text() == f'{{"kept": "{postgres_map.name}"}}'
+        assert [(m.stat().st_ino, m.stat().st_mtime_ns) for m in postgres_maps] == [
+            (stat.st_ino, stat.st_mtime_ns) for stat in before
+        ]
+        assert not (data_dir / "chroma").exists()
         # Config file survives and still loads without error afterward.
         assert config_file.exists()
         load_global_config()

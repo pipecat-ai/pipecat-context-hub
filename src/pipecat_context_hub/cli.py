@@ -17,7 +17,7 @@ import os
 import shutil
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -505,8 +505,11 @@ def _refuse_unsafe_data_dir(data_dir: Path, resolved_data_dir: Path) -> None:
         )
 
 
-def _delete_local_index_storage(data_dir: Path) -> None:
+def _delete_local_index_storage(data_dir: Path, *, keep: Collection[str] = ()) -> None:
     """Delete the persisted local index directory for a clean rebuild.
+
+    The files in it that *keep* names are never touched, and then the directory
+    stays too.
 
     Defense in depth against a colliding ``PIPECAT_HUB_DATA_DIR`` supplied by
     a real environment variable or cwd ``.env`` (the narrower case of a
@@ -579,7 +582,15 @@ def _delete_local_index_storage(data_dir: Path) -> None:
             "at a directory outside your project (or run from elsewhere), then retry "
             "--reset-index."
         )
-    shutil.rmtree(resolved_data_dir, ignore_errors=True)
+    if keep:
+        for path in [path for path in resolved_data_dir.iterdir() if path.name not in keep]:
+            if path.is_dir() and not is_reparse_link(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+    else:
+        shutil.rmtree(resolved_data_dir, ignore_errors=True)
     if data_dir_was_symlink:
         # See the docstring: the symlink survives, its target does not. Put
         # the target back so `PIPECAT_HUB_DATA_DIR=<symlink>` still resolves
@@ -1528,11 +1539,10 @@ def refresh(
         logger.warning("Deleting local index storage before refresh")
         # The data dir can also hold the deprecation maps of indexes in Postgres,
         # which this reset does not rebuild.
-        kept_maps = {path: path.read_bytes() for path in config.storage.postgres_deprecation_maps}
-        _delete_local_index_storage(config.storage.data_dir)
-        for path, content in kept_maps.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
+        _delete_local_index_storage(
+            config.storage.data_dir,
+            keep={path.name for path in config.storage.postgres_deprecation_maps},
+        )
         # The delete ignores errors; Windows refuses to delete a file another
         # process (a running `serve`) holds open. Never rebuild over the rest.
         # The deprecation map counts too: a stale one would be served beside
