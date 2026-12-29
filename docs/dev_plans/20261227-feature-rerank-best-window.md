@@ -282,6 +282,8 @@ Found by the seventh review round and fixed in 3f9d779 and b9bb384:
 - **Reranker model (differs from the plan above).** The plan says the benchmark uses the configured model. It always measures the default one, because the test setup removes `PIPECAT_HUB_*` settings and the limits were set for that model. The report now names it.
 - **Docs.** `docs/reranking.md` did not say that words under three characters do not count.
 
+The review loop ended here, after round 7, by the maintainer's decision and without a clean final round. The code in `src/` is unchanged since 929cd7a, so rounds 5 to 7 all reviewed it as it ships. The last fixes, in tests and docs, have not been reviewed again.
+
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
