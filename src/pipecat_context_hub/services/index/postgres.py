@@ -1235,24 +1235,33 @@ class PostgresIndexStore:
         The others are what an interrupted refresh left, published or not. A failure does
         not stop the refresh, and the next one tries again.
         """
+
+        def failed(exc: psycopg.Error) -> None:
+            logger.warning(
+                "An old copy of the index could not be deleted yet (%s). "
+                "The next refresh tries again",
+                str(exc).strip(),
+            )
+
         with self._lock:
-            old = self._conn.execute(
-                "SELECT b.id FROM pipecat_hub.build b LEFT JOIN pipecat_hub.live l USING (address)"
-                " WHERE b.address = %s AND b.id IS DISTINCT FROM l.build"
-                " AND b.id IS DISTINCT FROM l.previous",
-                (_ADDRESS,),
-            ).fetchall()
+            try:
+                old = self._conn.execute(
+                    "SELECT b.id FROM pipecat_hub.build b"
+                    " LEFT JOIN pipecat_hub.live l USING (address)"
+                    " WHERE b.address = %s AND b.id IS DISTINCT FROM l.build"
+                    " AND b.id IS DISTINCT FROM l.previous",
+                    (_ADDRESS,),
+                ).fetchall()
+            except psycopg.Error as exc:
+                failed(exc)
+                return
             for (build,) in old:
                 try:
                     with self._conn.transaction():
                         self._conn.execute(f"SET LOCAL lock_timeout = {_DROP_WAIT_MS:d}")
                         self._drop(build)
                 except psycopg.Error as exc:
-                    logger.warning(
-                        "An old copy of the index could not be deleted yet (%s). "
-                        "The next refresh tries again",
-                        str(exc).strip(),
-                    )
+                    failed(exc)
 
     # -- reads of the build being written ----------------------------------
 

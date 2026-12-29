@@ -785,6 +785,27 @@ class TestBuilds:
         store.close()
         assert _ids(_keyword(index, "text")) == ["old"]
 
+    def test_connection_lost_just_after_publishing(
+        self,
+        storage: StorageConfig,
+        serving: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The new build is live by then, so the refresh has succeeded."""
+        store = pg.PostgresIndexStore(storage)
+        asyncio.run(store.upsert([_make_record("new", "text")]))
+        drop = pg.PostgresIndexStore._drop_old_builds
+
+        def lose_connection_first(self: pg.PostgresIndexStore) -> None:
+            self._conn.close()
+            drop(self)
+
+        monkeypatch.setattr(pg.PostgresIndexStore, "_drop_old_builds", lose_connection_first)
+        store.publish()
+        assert "could not be deleted yet" in caplog.text
+        assert _ids(_keyword(serving(), "text")) == ["new"]
+
     def test_reader_connects_soon_after_an_outage(
         self, storage: StorageConfig, serving: Any
     ) -> None:
