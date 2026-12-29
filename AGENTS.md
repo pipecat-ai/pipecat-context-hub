@@ -152,7 +152,8 @@ Four rules, each enforced in one place:
   error, not a count, says that an ingest failed, so an ingester reports every file that it cannot
   read. An error handler around an index write must let `FatalIndexError` through.
 - One tool call reads one build: `PostgresServingIndex.one_call`, around the whole call in
-  `create_server`. The deprecation map is loaded for the build that the call reads, never cached
+  `create_server`. Reads whose results are combined go in `one_state`, which also fails when a
+  caller swallowed the refusal of one of them (`indexed_repos` does). The deprecation map is loaded for the build that the call reads, never cached
   for the server. A read of a table that all builds share goes through `_BuildReader.shared_rows`,
   so that it fails once the build is dropped.
 - Searches use at most `_SEARCH_CONNECTIONS` of the pool: `_Snapshot._search`. Add no search read

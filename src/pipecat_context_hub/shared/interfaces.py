@@ -84,7 +84,8 @@ class ServingIndex(IndexReader, Protocol):
         """Hold the index for several synchronous reads whose results are combined.
 
         They all come from one state of it, or the block raises
-        ``IndexUnavailableError``. A search uses :meth:`snapshot` instead.
+        ``IndexUnavailableError``, also where the caller has swallowed the refusal of a
+        read. A search uses :meth:`snapshot` instead.
         """
         ...
 

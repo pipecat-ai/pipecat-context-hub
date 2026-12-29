@@ -1195,6 +1195,8 @@ class _Snapshot:
         self._lock = threading.Lock()
         self._reader: _BuildReader | None = None
         self._deadline: float | None = None
+        #: The last refusal of a read, which a caller may have swallowed.
+        self.refused: IndexUnavailableError | None = None
 
     def snapshot(self) -> _Snapshot:
         return self
@@ -1342,6 +1344,13 @@ class PostgresServingIndex:
         return self._with_connection(work)
 
     def _with_connection(self, work: Callable[[_Conn], _T]) -> _T:
+        try:
+            return self._work(work)
+        except IndexUnavailableError as exc:
+            self.snapshot().refused = exc
+            raise
+
+    def _work(self, work: Callable[[_Conn], _T]) -> _T:
         if self._closed:
             raise IndexUnavailableError(_CLOSED)
         _require_time_left()
@@ -1392,17 +1401,28 @@ class PostgresServingIndex:
         return await self.snapshot().keyword_search(query)
 
     @contextlib.contextmanager
-    def one_state(self) -> Iterator[None]:
+    def one_call(self) -> Iterator[None]:
         """Every read inside the block comes from one build, also in the threads and tasks
-        that it starts. Inside another such block, from the build of that one."""
+        that it starts. Inside another such block, from the build of that one.
+
+        It holds nothing between its reads, so it can surround a whole tool call.
+        """
         token = _CALL.set(self.snapshot())
         try:
             yield
         finally:
             _CALL.reset(token)
 
-    #: It holds nothing between its reads, so it can surround a whole tool call.
-    one_call = one_state
+    @contextlib.contextmanager
+    def one_state(self) -> Iterator[None]:
+        """:meth:`one_call` for reads whose results are combined: if one of them was refused,
+        the block fails, even where the caller has swallowed that."""
+        with self.one_call():
+            call = self.snapshot()
+            before = call.refused
+            yield
+            if call.refused is not None and call.refused is not before:
+                raise call.refused
 
     def get_all_metadata(self) -> dict[str, str]:
         return self._live_reader().metadata()

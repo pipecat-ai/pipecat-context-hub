@@ -53,7 +53,9 @@ from pipecat_context_hub.services.ingest.deprecation_map import (
 from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
 from pipecat_context_hub.services.ingest.github_ingest import CloneResult, GitHubRepoIngester
 from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
+from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
 from pipecat_context_hub.shared.config import DEPRECATION_MAP_KEY, HubConfig, StorageConfig
+from pipecat_context_hub.shared.corpus_hint import corpus_hint
 from pipecat_context_hub.shared.env_loading import load_env_layers
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.index_lock import (
@@ -648,7 +650,7 @@ class TestBuilds:
         """Also a read of a table that all builds share, which is still there."""
         _publish(storage, [_make_record("old", "some text")], {"version": "1"})
         index = serving()
-        with index.one_state():
+        with index.one_call():
             assert _READS[read](index)
             index._counts.clear()
             _publish(storage, [_make_record("new", "some text")])
@@ -658,6 +660,46 @@ class TestBuilds:
             with pytest.raises(IndexUnavailableError, match="replaced during this call"):
                 _READS[read](index)
         assert _READS[read](index)
+
+    @pytest.mark.parametrize("lost", ["get_index_stats", "get_all_metadata", "get_counts_by_repo"])
+    def test_status_of_a_dropped_build_fails(
+        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch, lost: str
+    ) -> None:
+        """Whichever of its reads finds that out. The count for each repo is allowed to fail
+        for the corpus hint, which is left out then."""
+        _publish(storage, [_make_record("old", "nvidia", repo="org/repo")])
+        index = serving()
+        read = getattr(pg.PostgresServingIndex, lost)
+
+        def overtaken(self: Any) -> Any:
+            monkeypatch.setattr(pg.PostgresServingIndex, lost, read)
+            for name in ("new", "newer"):
+                _publish(storage, [_make_record(name, "text", repo="org/repo")])
+            return read(self)
+
+        def status() -> Any:
+            answer = handle_get_hub_status(
+                {}, index, configured_repos=frozenset(), tainted_repos=frozenset()
+            )
+            return json.loads(asyncio.run(answer))
+
+        def hint() -> Any:
+            return corpus_hint(
+                index,
+                tool="search_docs",
+                args={"query": "nvidia"},
+                configured_repos=frozenset(),
+                tainted_repos=frozenset(),
+            )
+
+        with index.one_call():
+            index.open_now()
+            monkeypatch.setattr(pg.PostgresServingIndex, lost, overtaken)
+            with pytest.raises(IndexUnavailableError, match="replaced during this call"):
+                status()
+            assert hint() is None
+        assert status()["indexed_repos"] == ["org/repo"]
+        assert hint() is not None
 
     def test_the_reads_above_are_all_there_are(self) -> None:
         reads = {name for name in vars(pg._BuildReader) if not name.startswith("_")}
