@@ -226,8 +226,8 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
     The build began as a copy of the live one, or empty after ``--reset-index``, which also
     leaves nothing to go back to. A repo is incomplete while it has its delete-pending
     flag, set before anything of it is deleted and cleared after an ingest without errors.
-    So a repo that has become empty is complete. Docs without a record are not: an error
-    page that the server sends as a success looks the same.
+    The docs have no marker from then until such an ingest. So only an error makes a source
+    incomplete, never a count: a repo that has become empty is complete.
     """
     from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
 
@@ -237,9 +237,7 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
     for source in sorted({DOCS_COUNT_KEY, *repos, *counts}):
         docs = source == DOCS_COUNT_KEY
         marker = _DOCS_HASH_KEY if docs else _repo_sha_key(source)
-        complete = marker in metadata and (
-            bool(counts.get(source)) if docs else _repo_delete_pending_key(source) not in metadata
-        )
+        complete = marker in metadata and _repo_delete_pending_key(source) not in metadata
         if complete and not _is_excluded(config, source, metadata[marker]):
             continue
         from_live = marker in live and not _is_excluded(config, source, live[marker])

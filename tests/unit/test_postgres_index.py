@@ -1732,7 +1732,11 @@ class _World:
         async def fetch_docs(self: DocsCrawler) -> str:
             return world._fetch(_DOCS)
 
+        crawl = DocsCrawler.ingest
+
         async def ingest_docs(self: DocsCrawler, prefetched_text: str) -> IngestResult:
+            if world.failing.get(_DOCS) == "empty":
+                return await crawl(self, "<html><h1>Sorry, try again later</h1></html>")
             return await world._ingest(_DOCS, prefetched_text, self._writer)
 
         def clone(self: GitHubRepoIngester, slug: str, *_: Any, **__: Any) -> CloneResult:
@@ -2051,7 +2055,10 @@ class TestWhatARefreshPublishes:
                 world.rewind(start)
                 cases = {_DOCS: docs, _FRAMEWORK: framework, _REPO: _CASES[1]}
                 world.arrange(cases)
-                assert world.refresh(*["--reset-index"] * reset).exit_code == 0
+                result = world.refresh(*["--reset-index"] * reset)
+                assert result.exit_code == 0
+                if docs.result in ("fetch", "ingest", "empty"):
+                    assert re.search(rf"^{_DOCS} +error ", result.output, re.M), result.output
                 expected = {s: case.reset if reset else case.plain for s, case in cases.items()}
                 assert world.published() == {s: at for s, at in expected.items() if at}, cases
 
@@ -2460,6 +2467,32 @@ class TestRefreshOnEachStorage:
             output, counts, metadata = refresh()
             assert re.search(rf"^{_REPO} +updated ", output, re.M), output
             assert _REPO not in counts and metadata[f"repo:{_REPO}:commit_sha"] == _NEW
+
+    def test_an_error_page_instead_of_the_docs(
+        self,
+        refresh: Callable[[], tuple[str, dict[str, int], dict[str, str]]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        body = ""
+
+        async def fetch(self: DocsCrawler) -> str:
+            return body
+
+        monkeypatch.setattr(DocsCrawler, "fetch_llms_txt", fetch)
+        good = "# A page\nSource: https://docs.pipecat.ai/a\n\nSome text\n"
+        for body, status in (
+            (good, "updated"),
+            ("<html>Sorry</html>", "error"),
+            ("<html>Sorry</html>", "error"),  # never taken for unchanged
+            (good + "More text\n", "updated"),
+            (good + "More text\n", "skipped"),
+        ):
+            output, counts, metadata = refresh()
+            found = re.search(rf"^{_DOCS} +(\w+) ", output, re.M)
+            assert found and found[1] == status, output
+            # The files have lost the docs by then. Postgres takes the old ones back.
+            assert ("docs:content_hash" in metadata) is bool(counts.get(_DOCS))
+            assert counts.get(_DOCS) or status == "error"
 
 
 # ---------------------------------------------------------------------------
