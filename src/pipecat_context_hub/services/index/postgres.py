@@ -25,6 +25,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import os
 import re
 import secrets
 import sqlite3
@@ -220,11 +221,16 @@ def _location(url: str) -> str | None:
         info = conninfo_to_dict(url)
     except (psycopg.Error, UnicodeError):  # UnicodeError: percent-encoding that is not UTF-8
         return None
-    hosts = str(info.get("host") or "").split(",")
-    ports = str(info.get("port") or "").split(",")
+
+    def given(key: str, variable: str) -> list[str]:
+        return str(info.get(key) or os.environ.get(variable) or "").split(",")
+
+    names, addresses = given("host", "PGHOST"), given("hostaddr", "PGHOSTADDR")
+    ports = given("port", "PGPORT")
     name = str(info.get("dbname") or "")
-    if not all(_is_host(host) for host in hosts if host):
+    if not all(_is_host(host) for host in (*names, *addresses) if host):
         return None
+    hosts = names if any(names) else addresses
     if not all(_PORT.fullmatch(port) and int(port) < 65536 for port in ports if port):
         return None
     if name and not _DATABASE.fullmatch(name):

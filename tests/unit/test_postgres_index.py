@@ -118,6 +118,7 @@ _PLACES: dict[str, tuple[str, str | None]] = {
     "address as dbname, quoted": ("host=db dbname='postgresql://u:{pw}@db/hub'", None),
     "keys as dbname": ("dbname='host=db password={pw}'", None),
     "address as host": ("dbname=hub host=u:{pw}@db", None),
+    "address as hostaddr": ("dbname=hub hostaddr=u:{pw}@db", None),
     "address as port": ("host=db port='6000 u:{pw}@db'", None),
 }
 
@@ -2813,10 +2814,21 @@ class TestAddress:
                 "postgresql://(invalid address)",
             ),
             ("postgresql://a:1,b:2/hub", "postgresql://a,b:1,2/hub"),
+            ("postgresql:///hub?hostaddr=10.0.0.8&port=6543", "postgresql://10.0.0.8:6543/hub"),
+            ("postgresql:///hub?hostaddr=::1", "postgresql://[::1]:5432/hub"),
+            ("postgresql://db/hub?hostaddr=10.0.0.8", "postgresql://db:5432/hub"),
+            (f"dbname=hub hostaddr=u:{_SECRET}@db", "postgresql://(invalid address)"),
         ],
     )
     def test_description(self, url: str, shown: str) -> None:
         assert pg.describe_database(url) == shown
+
+    def test_description_with_the_drivers_own_variables(self, monkeypatch: Any) -> None:
+        """What the address leaves out comes from them."""
+        monkeypatch.setenv("PGHOST", "db")
+        monkeypatch.setenv("PGPORT", "6000")
+        assert pg.describe_database("postgresql:///hub") == "postgresql://db:6000/hub"
+        assert pg.describe_database("postgresql://a:1/hub") == "postgresql://a:1/hub"
 
     @pytest.mark.parametrize("place", sorted(_PLACES))
     def test_no_password_is_shown(self, place: str, tmp_path: Path) -> None:
