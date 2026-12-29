@@ -143,10 +143,10 @@ _BUILD_TABLES = (
         id bigint PRIMARY KEY,
         filters jsonb NOT NULL,
         embedding {pgvector}.vector NOT NULL)""",
-    # Stored inline (PLAIN): fetching each vector out of line made a scan of
-    # them about three times slower. CREATE TABLE takes STORAGE only since
-    # Postgres 16.
-    "ALTER TABLE {vec} ALTER COLUMN embedding SET STORAGE PLAIN",
+    # Inline if it fits in a page (MAIN): fetching each vector out of line made a scan
+    # of them two to three times slower. A model with more than about 2,000 dimensions
+    # needs the other place. CREATE TABLE takes STORAGE only since Postgres 16.
+    "ALTER TABLE {vec} ALTER COLUMN embedding SET STORAGE MAIN",
     """CREATE TABLE {post} (
         term text NOT NULL,
         id bigint NOT NULL,

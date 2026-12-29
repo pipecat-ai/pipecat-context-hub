@@ -518,6 +518,15 @@ class TestBuilds:
         pg.PostgresIndexStore(storage).close()  # tables, but nothing published
         assert "holds no index yet" in serving().unavailable_reason()
 
+    def test_a_vector_can_be_larger_than_a_page(self, storage: StorageConfig, serving: Any) -> None:
+        large = [_make_record(name, name) for name in ("near", "far")]
+        for record, last in zip(large, (0.0, 9.0), strict=True):
+            record.embedding = [1.0] * 2047 + [last * 100]
+        _publish(storage, large)
+        query = IndexQuery(query_text="x", query_embedding=[1.0] * 2048, limit=2)
+        found = asyncio.run(serving().snapshot().vector_search(query))
+        assert [hit.chunk.chunk_id for hit in found] == ["near", "far"]
+
     def test_unpublished_writes_stay_invisible(self, storage: StorageConfig, serving: Any) -> None:
         _publish(storage, [_make_record("old", "old text")], {"version": "1"})
         index = serving()
