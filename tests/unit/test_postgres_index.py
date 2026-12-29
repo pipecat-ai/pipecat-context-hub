@@ -2213,7 +2213,6 @@ class TestWhatARefreshPublishes:
         world.configure(*[_REPO] * (why != "pruned"), excluded=_REPO * (why == "excluded"))
         world.patch.setattr(cli, "_prewarm_models", lambda *_, **__: None)
         for again in (False, True):
-            unchanged = published.get(_REPO) == _EMPTY
             builds, live = world.builds(), world.live()
             published, stays = expected(published, reset and not again)
             options = ["--prune"] * (why == "pruned") + ["--reset-index"] * (reset and not again)
@@ -2222,7 +2221,8 @@ class TestWhatARefreshPublishes:
             assert (world.live() == live) is stays
             assert world.builds() == (builds if stays else {live, world.live()})
             assert world.published() == published
-            assert bool(re.search(rf"^{_REPO} +skipped ", result.output, re.M)) is unchanged
+            # As with the files, a repo without records is tried again each time.
+            assert not re.search(rf"^{_REPO} +skipped ", result.output, re.M)
             self._assert_read(world, caplog, searchable=bool(set(published.values()) - {_EMPTY}))
         world.configure("org/other")
         world.online = {"org/other": _NEW, _DOCS: _NEW}
@@ -2366,6 +2366,100 @@ class TestWhatARefreshPublishes:
         assert known() == {"In1_0_0"}
         assert world.refresh().exit_code == 0
         assert known() == {"In2_0_0"}
+
+
+class TestRefreshOnEachStorage:
+    """What a source has lost to a failure comes back with the next plain refresh."""
+
+    @pytest.fixture(params=["files", pytest.param("postgres", marks=needs_server)])
+    def refresh(
+        self, request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Callable[[], tuple[str, dict[str, int], dict[str, str]]]:
+        """Run it with one repo, `org/repo`. Gives its output, and the records of each source
+        and the metadata of the index."""
+        values = {
+            "PIPECAT_HUB_DATA_DIR": str(tmp_path),
+            "PIPECAT_HUB_MIN_FREE_GB": "0",
+            "PIPECAT_HUB_RERANKER_ENABLED": "0",
+            "PIPECAT_HUB_EXTRA_REPOS": _REPO,
+        }
+        if request.param == "postgres":
+            storage = request.getfixturevalue("storage")
+            values["PIPECAT_HUB_DATABASE_URL"] = storage.database_url.get_secret_value()
+        else:
+            monkeypatch.delenv("PIPECAT_HUB_DATABASE_URL", raising=False)
+        for key, value in values.items():
+            monkeypatch.setenv(key, value)
+        repo = tmp_path / "repos" / "org_repo"
+
+        def clone(self: GitHubRepoIngester, slug: str, *_: Any, **__: Any) -> CloneResult:
+            if slug != _REPO:
+                raise OSError("offline")
+            return CloneResult(repo, _NEW, None)
+
+        async def offline(self: DocsCrawler) -> str:
+            raise OSError("offline")
+
+        def embed(self: EmbeddingService, records: list[ChunkedRecord]) -> list[ChunkedRecord]:
+            vector = _random_embedding(0)
+            return [record.model_copy(update={"embedding": vector}) for record in records]
+
+        monkeypatch.setattr(DocsCrawler, "fetch_llms_txt", offline)
+        monkeypatch.setattr(GitHubRepoIngester, "clone_or_fetch", clone)
+        for name in ("checkout_commit", "ensure_checkout"):
+            monkeypatch.setattr(GitHubRepoIngester, name, lambda *_: None)
+        monkeypatch.setattr(EmbeddingService, "ensure_model", lambda self: None)
+        monkeypatch.setattr(EmbeddingService, "embed_records", embed)
+        _World._make_clone(repo)
+        (repo / ".git/HEAD").write_text(_NEW + "\n")
+
+        def run() -> tuple[str, dict[str, int], dict[str, str]]:
+            result = CliRunner().invoke(
+                cli.main, ["refresh", "--framework-version", "head"], catch_exceptions=False
+            )
+            assert result.exit_code == 0, result.output
+            store: Any
+            if request.param == "postgres":
+                store = pg.PostgresIndexStore(StorageConfig())
+            else:
+                store = IndexStore(StorageConfig())
+            try:
+                return result.output, store.get_counts_by_repo(), store.get_all_metadata()
+            finally:
+                store.close()
+
+        return run
+
+    def test_a_directory_that_could_not_be_listed(
+        self, refresh: Callable[[], tuple[str, dict[str, int], dict[str, str]]], tmp_path: Path
+    ) -> None:
+        if os.name == "nt" or os.geteuid() == 0:
+            pytest.skip("chmod does not lock this user out")
+        folder = tmp_path / "repos/org_repo/docs/types"
+        folder.mkdir(parents=True)
+        (folder / "device.rst").write_text(
+            ".. _Device:\n\nDevice\n------\n\n.. list-table::\n   :header-rows: 1\n\n"
+            "   * - Key\n     - Type\n   * - name\n     - string\n"
+        )
+        folder.chmod(0)
+        try:
+            output, counts, _ = refresh()
+        finally:
+            folder.chmod(0o755)
+        assert re.search(rf"^{_REPO} +error ", output, re.M), output
+        assert _REPO not in counts
+        output, counts, _ = refresh()
+        assert re.search(rf"^{_REPO} +updated ", output, re.M), output
+        assert counts[_REPO] > 0
+        assert re.search(rf"^{_REPO} +skipped ", refresh()[0], re.M)
+
+    def test_a_repo_without_records_is_tried_each_time(
+        self, refresh: Callable[[], tuple[str, dict[str, int], dict[str, str]]]
+    ) -> None:
+        for _ in range(2):
+            output, counts, metadata = refresh()
+            assert re.search(rf"^{_REPO} +updated ", output, re.M), output
+            assert _REPO not in counts and metadata[f"repo:{_REPO}:commit_sha"] == _NEW
 
 
 # ---------------------------------------------------------------------------

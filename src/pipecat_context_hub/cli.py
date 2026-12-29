@@ -2021,13 +2021,10 @@ def refresh(
                 index_store.get_metadata(_repo_delete_pending_key(repo_slug)) is not None
             )
             vector_empty = index_store.get_metadata(_repo_vector_empty_key(repo_slug)) is not None
-            # In a Postgres build the marker is enough: `_settle_sources` lets only a
-            # complete source keep it, so one without records has nothing to index.
-            has_records = indexed_records > 0 or postgres is not None
             if (
                 not force
                 and stored_sha == commit_sha
-                and has_records
+                and indexed_records > 0
                 and repo_slug not in github.recovered_repos
                 and not delete_pending
                 and not vector_empty
@@ -2050,7 +2047,7 @@ def refresh(
                         "from corrupt state — forcing re-ingest",
                         repo_slug,
                     )
-                elif not force and stored_sha == commit_sha and not has_records:
+                elif not force and stored_sha == commit_sha and indexed_records == 0:
                     logger.warning(
                         "Repo %s SHA unchanged (sha=%s…) but no indexed records "
                         "found — re-ingesting",

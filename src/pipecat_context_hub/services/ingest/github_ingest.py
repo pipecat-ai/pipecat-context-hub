@@ -24,10 +24,14 @@ from git.exc import BadObject, GitCommandError, InvalidGitRepositoryError, NoSuc
 from packaging.version import InvalidVersion, Version
 
 from pipecat_context_hub.services.ingest.ingest_filters import (
+    Unlisted,
     hash_source,
     is_plain_dir,
     is_plain_file,
     is_storybook_file,
+    list_dir,
+    unlisted_errors,
+    walk,
 )
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.interfaces import FatalIndexError
@@ -491,7 +495,7 @@ _ROOT_FALLBACK_SKIP_ROOT_DIRS: frozenset[str] = frozenset(
 )
 
 
-def _find_example_dirs(repo_root: Path) -> list[Path]:
+def _find_example_dirs(repo_root: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Discover example directories within a cloned repo.
 
     Handles two repo layouts:
@@ -506,13 +510,13 @@ def _find_example_dirs(repo_root: Path) -> list[Path]:
     """
     examples_dir = repo_root / "examples"
     if is_plain_dir(examples_dir):
-        return _discover_under_examples(examples_dir)
+        return _discover_under_examples(examples_dir, unlisted)
 
     # Fall back: root-level directories (pipecat-examples pattern).
-    return _discover_root_level_examples(repo_root)
+    return _discover_root_level_examples(repo_root, unlisted)
 
 
-def _discover_under_examples(examples_dir: Path) -> list[Path]:
+def _discover_under_examples(examples_dir: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Discover example dirs under an ``examples/`` directory.
 
     Handles three layouts:
@@ -535,23 +539,22 @@ def _discover_under_examples(examples_dir: Path) -> list[Path]:
     result: list[Path] = []
     has_flat_code = False
 
-    for child in sorted(examples_dir.iterdir()):
+    for child in list_dir(examples_dir, unlisted):
         if is_plain_file(child) and child.suffix in _CODE_EXTENSIONS:
             has_flat_code = True
             continue
         if child.name in _SKIP_DIRS or not is_plain_dir(child):
             continue
         # Check if this dir directly contains code files.
-        sub_has_code = any(
-            f.suffix in _CODE_EXTENSIONS for f in child.iterdir() if is_plain_file(f)
-        )
+        entries = list_dir(child, unlisted)
+        sub_has_code = any(f.suffix in _CODE_EXTENSIONS for f in entries if is_plain_file(f))
         if sub_has_code:
             result.append(child)
         else:
             # Category/topic dir without direct code files — descend one level.
             # Covers legacy ``examples/foundational/`` and the newer topic
             # layout (``examples/voice/``, ``examples/rag/`` etc.).
-            for grandchild in sorted(child.iterdir()):
+            for grandchild in entries:
                 if is_plain_dir(grandchild) and grandchild.name not in _SKIP_DIRS:
                     result.append(grandchild)
 
@@ -562,7 +565,7 @@ def _discover_under_examples(examples_dir: Path) -> list[Path]:
     return result
 
 
-def _discover_root_level_examples(repo_root: Path) -> list[Path]:
+def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Discover example dirs at the repo root (no ``examples/`` dir).
 
     When no qualifying subdirectories are found (e.g. single-project repos
@@ -570,13 +573,14 @@ def _discover_root_level_examples(repo_root: Path) -> list[Path]:
     root itself so that ``_iter_code_files`` can recurse into it.
     """
     result: list[Path] = []
-    for child in sorted(repo_root.iterdir()):
+    for child in list_dir(repo_root, unlisted):
         if not is_plain_dir(child):
             continue
         if child.name.startswith(".") or child.name in _NON_EXAMPLE_ROOT_DIRS:
             continue
         # Only include dirs that directly contain code files.
-        has_code = any(f.suffix in _CODE_EXTENSIONS for f in child.iterdir() if is_plain_file(f))
+        entries = list_dir(child, unlisted)
+        has_code = any(f.suffix in _CODE_EXTENSIONS for f in entries if is_plain_file(f))
         if has_code:
             result.append(child)
 
@@ -590,6 +594,7 @@ def _discover_root_level_examples(repo_root: Path) -> list[Path]:
 
 def _iter_code_files(
     directory: Path,
+    unlisted: Unlisted | None = None,
     *,
     skip_root_dirs: frozenset[str] = frozenset(),
 ) -> list[Path]:
@@ -604,8 +609,13 @@ def _iter_code_files(
             top-level ``config/`` is excluded).  ``_SKIP_DIRS`` is always
             checked at all depths.
     """
+
+    def skip(entered: Path) -> bool:
+        at_top = entered.parent == directory
+        return entered.name in _SKIP_DIRS or (at_top and entered.name in skip_root_dirs)
+
     files: list[Path] = []
-    for p in sorted(directory.rglob("*")):
+    for p in walk(directory, unlisted, skip=skip):
         if not is_plain_file(p):
             continue
         if any(part in _SKIP_DIRS for part in p.parts):
@@ -627,14 +637,14 @@ def _iter_code_files(
     return files
 
 
-def _iter_root_level_code_files(directory: Path) -> list[Path]:
+def _iter_root_level_code_files(directory: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Return code files directly in *directory* (non-recursive).
 
     Captures entry-point files (e.g. ``sidekick.py``, config YAMLs) that
     sit at the repo root alongside subdirectory examples.
     """
     files: list[Path] = []
-    for p in sorted(directory.iterdir()):
+    for p in list_dir(directory, unlisted):
         if not is_plain_file(p):
             continue
         if p.suffix not in _CODE_EXTENSIONS:
@@ -656,6 +666,7 @@ def _build_taxonomy_lookup(
     repo_path: Path,
     repo_slug: str,
     commit_sha: str,
+    unlisted: Unlisted | None = None,
 ) -> dict[str, TaxonomyEntry]:
     """Run TaxonomyBuilder on a cloned repo and return a path→entry lookup.
 
@@ -665,7 +676,7 @@ def _build_taxonomy_lookup(
     """
     from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 
-    builder = TaxonomyBuilder()
+    builder = TaxonomyBuilder(unlisted)
     entries = builder.build_from_directory(repo_path, repo=repo_slug, commit_sha=commit_sha)
     lookup: dict[str, TaxonomyEntry] = {}
     for entry in entries:
@@ -1135,10 +1146,14 @@ class GitHubRepoIngester:
                 logger.error(msg)
                 return IngestResult(source=repo_slug, errors=[msg])
 
-        # Build taxonomy for this repo to enrich chunk metadata.
-        taxonomy_lookup = _build_taxonomy_lookup(repo_path, repo_slug, commit_sha)
+        # Every directory below is listed through this, so that one that cannot be is an
+        # error of this repo, never a repo with less in it.
+        unlisted: Unlisted = {}
 
-        example_dirs = _find_example_dirs(repo_path)
+        # Build taxonomy for this repo to enrich chunk metadata.
+        taxonomy_lookup = _build_taxonomy_lookup(repo_path, repo_slug, commit_sha, unlisted)
+
+        example_dirs = _find_example_dirs(repo_path, unlisted)
         if not example_dirs:
             logger.warning("No example directories found in %s", repo_slug)
 
@@ -1149,7 +1164,7 @@ class GitHubRepoIngester:
         if repo_path in example_dirs and "." not in taxonomy_lookup:
             from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 
-            root_builder = TaxonomyBuilder()
+            root_builder = TaxonomyBuilder(unlisted)
             taxonomy_lookup["."] = root_builder.build_entry_for_repo_root(
                 repo_path,
                 repo=repo_slug,
@@ -1218,11 +1233,13 @@ class GitHubRepoIngester:
             # examples that are already handled as separate entries.
             examples_subdir = repo_path / "examples"
             if ex_dir == examples_subdir:
-                code_files = _iter_root_level_code_files(ex_dir)
+                code_files = _iter_root_level_code_files(ex_dir, unlisted)
             elif is_root_fallback and ex_dir == repo_path:
-                code_files = _iter_code_files(ex_dir, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS)
+                code_files = _iter_code_files(
+                    ex_dir, unlisted, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS
+                )
             else:
-                code_files = _iter_code_files(ex_dir)
+                code_files = _iter_code_files(ex_dir, unlisted)
 
             # Process shallower paths first: when byte-identical content is
             # later found at a deeper path (e.g. a registry component also
@@ -1328,7 +1345,7 @@ class GitHubRepoIngester:
             if "." not in taxonomy_lookup:
                 from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 
-                root_builder = TaxonomyBuilder()
+                root_builder = TaxonomyBuilder(unlisted)
                 taxonomy_lookup["."] = root_builder.build_entry_for_repo_root(
                     repo_path,
                     repo=repo_slug,
@@ -1344,7 +1361,7 @@ class GitHubRepoIngester:
             # version doesn't leave root-level framework files unversioned.
             root_version = chunk_version if is_framework else version_in(repo_path)
 
-            root_files = _iter_root_level_code_files(repo_path)
+            root_files = _iter_root_level_code_files(repo_path, unlisted)
             for code_file in root_files:
                 if code_file.is_symlink():
                     continue
@@ -1411,6 +1428,8 @@ class GitHubRepoIngester:
                     "Zero code chunks for %s — indexed README as doc chunk",
                     repo_slug,
                 )
+
+        errors.extend(unlisted_errors(unlisted, repo_path))
 
         upserted = 0
         if records:

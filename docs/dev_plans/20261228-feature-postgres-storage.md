@@ -66,9 +66,10 @@ shared hub is hosted are not.
   there. One function (`_settle_sources`) makes this true for every source, just before
   publishing, and logs a warning for each one that it takes back or leaves out.
 - **A source without records.** A repo that was indexed without an error and has nothing to index
-  is complete and empty, and is skipped while it is unchanged. An error shows a failure, never a
-  count, so the ingesters report each file that they cannot read. Docs without a record are a failure: an error page that is sent
-  with status 200 looks the same.
+  is complete and empty. Each refresh indexes it again, as with the embedded storage. An error shows
+  a failure, never a count, so the ingesters report each file that they cannot read and each
+  directory that they cannot list. Docs without a page are an error of the crawler: an error page
+  that is sent with status 200 looks like that.
 - **An excluded tag** is compared with the commit that it names in the local clone. If the clone
   or the tag is not there, that cannot be decided, and the repo is left out with a warning that
   names it. The next refresh that can fetch it decides again.

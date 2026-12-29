@@ -31,12 +31,18 @@ so a path that slips past discovery (a linked parent, a race) still cannot leave
 the clone there. The ``taxonomy.py`` README and ``.py`` readers and the README
 fallback under the clone root have no ``resolve()`` check and rely on
 ``is_plain_file`` alone.
+
+``list_dir`` and ``walk`` are the only ways an ingester lists a directory of a clone.
+``Path.rglob`` and ``Path.glob`` leave out a directory that they cannot list without a
+word, and the repo would then count as completely indexed.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 from pipecat_context_hub.shared.paths import is_reparse_link
@@ -83,6 +89,58 @@ def is_plain_dir(path: Path) -> bool:
         return not is_reparse_link(path) and stat.S_ISDIR(path.lstat().st_mode)
     except (OSError, ValueError):
         return False
+
+
+#: Directories that could not be listed, with the reason.
+Unlisted = dict[Path, OSError]
+
+
+def list_dir(directory: Path, unlisted: Unlisted | None = None) -> list[Path]:
+    """The entries of *directory*, sorted.
+
+    One that cannot be listed, or whose entries cannot be looked at, is added to *unlisted*
+    and gives no entries. Without *unlisted* the ``OSError`` is raised.
+    """
+    try:
+        names = os.listdir(directory)
+        # Without the right to search it, the names are there but every ``lstat`` fails,
+        # and ``is_plain_file`` would call them all "not a file".
+        os.lstat(os.path.join(directory, "."))
+    except OSError as exc:
+        if unlisted is None:
+            raise
+        unlisted[directory] = exc
+        return []
+    return sorted(directory / name for name in names)
+
+
+def walk(
+    directory: Path,
+    unlisted: Unlisted | None = None,
+    *,
+    skip: Callable[[Path], bool] = lambda _: False,
+) -> list[Path]:
+    """Everything under *directory*, sorted, as ``sorted(directory.rglob("*"))`` gives it.
+
+    It enters real directories only (``is_plain_dir``), and none that *skip* names, so one
+    that nobody would read is not reported either. See ``list_dir`` for *unlisted*.
+    """
+    found: list[Path] = []
+    pending = [directory]
+    while pending:
+        for path in list_dir(pending.pop(), unlisted):
+            found.append(path)
+            if is_plain_dir(path) and not skip(path):
+                pending.append(path)
+    return sorted(found)
+
+
+def unlisted_errors(unlisted: Unlisted, root: Path) -> list[str]:
+    """One ingest error for each directory of the clone *root* that could not be listed."""
+    return [
+        f"Error listing {path.relative_to(root).as_posix()}: {exc}"
+        for path, exc in sorted(unlisted.items())
+    ]
 
 
 def is_storybook_file(path: Path) -> bool:
