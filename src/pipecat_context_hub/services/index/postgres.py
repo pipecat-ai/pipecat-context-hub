@@ -231,7 +231,7 @@ def describe_database(url: str) -> str:
 
 
 class DatabaseLostError(FatalIndexError):
-    """The database went away while ``refresh`` was writing.
+    """The database stopped working while ``refresh`` was using it.
 
     Fatal, so that a refresh stops rather than recording one error for each
     remaining source. The live build is untouched.
@@ -745,25 +745,24 @@ class PostgresIndexStore:
                 resumed = build
             else:
                 self._drop(build)
-        #: The live build, when this one continues a refresh that did not finish.
-        self._resumed_beside: _BuildReader | None = None
         if resumed is not None:
             logger.warning("Continuing an earlier refresh that did not finish")
-            if live is not None:
-                self._resumed_beside = _BuildReader(live[0], self._run, self._tokenizer)
+        # What a source goes back to when this refresh does not complete it. After
+        # `--reset-index` that is nothing: the new index lacks it.
+        self._fallback = (
+            None if reset or live is None else _BuildReader(live[0], self._run, self._tokenizer)
+        )
         build_id = (
             resumed
             if resumed is not None
             else self._create(None if reset or live is None else live[0])
         )
         self._reader = _BuildReader(build_id, self._run, self._tokenizer)
-        self._count_records()
+        self._find_next_id()
         logger.info("Writing index build %d in %s", build_id, self.location)
 
-    def _count_records(self) -> None:
+    def _find_next_id(self) -> None:
         self._next_id = int(self._reader.rows("SELECT coalesce(max(id), 0) + 1 FROM {chunk}")[0][0])
-        #: As in ``IndexStore``: no skip marker may vouch for missing vectors.
-        self.vector_empty = self.vector_count() == 0
 
     def _create(self, source: int | None) -> int:
         conn = self._conn
@@ -800,7 +799,9 @@ class PostgresIndexStore:
         with self._lock:
             try:
                 yield self._conn
-            except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+            except (psycopg.DataError, psycopg.IntegrityError):
+                raise  # about the records of one source
+            except psycopg.Error as exc:
                 raise DatabaseLostError(
                     f"The index database at {self.location} stopped working during the refresh: "
                     f"{str(exc).strip()}. The live index is unchanged; run `refresh` again to "
@@ -811,7 +812,8 @@ class PostgresIndexStore:
         with self._using() as conn:
             return conn.execute(query, params).fetchall()
 
-    # -- writes ------------------------------------------------------------
+    #: For ``IndexStore``'s callers. Here a record and its vector are written together.
+    vector_empty = False
 
     @property
     def data_dir(self) -> Path:
@@ -936,63 +938,65 @@ class PostgresIndexStore:
                 (build, list(delete_keys)),
             )
 
-    def live_state(self) -> tuple[dict[str, int], dict[str, str]]:
-        """The live build's record counts by repo and its metadata.
-
-        Both are empty unless this build continues an interrupted refresh: only then can
-        it lack records that the live build has.
-        """
-        live = self._resumed_beside
+    def fallback_state(self) -> tuple[dict[str, int], dict[str, str]]:
+        """What :meth:`restore` can give back: record counts by repo, and metadata."""
+        live = self._fallback
         return ({}, {}) if live is None else (live.counts_by_repo(), live.metadata())
 
-    def restore_from_live(self, repo: str | None, metadata_keys: Iterable[str]) -> None:
-        """Replace *repo*'s records (None: the crawled docs) and *metadata_keys* with the
-        live build's, in one transaction."""
-        live = self._resumed_beside
+    def restore(self, repo: str | None, metadata_keys: Iterable[str], *, from_live: bool) -> None:
+        """Delete *repo*'s records (None: the crawled docs) and *metadata_keys*, and put
+        the live build's in their place if *from_live*, in one transaction."""
+        with self._using() as conn, conn.transaction():
+            live = self._fallback if from_live else None
+            self._restore(conn, live, repo, list(metadata_keys))
+        self._find_next_id()
+
+    def _restore(
+        self, conn: _Conn, live: _BuildReader | None, repo: str | None, keys: list[str]
+    ) -> None:
+        where = sql.SQL("content_type = 'doc' AND repo IS NULL" if repo is None else "repo = %s")
+        params = [] if repo is None else [repo]
+        build = _names(self._reader.build)
+        found = sql.SQL("SELECT id FROM {} WHERE {}").format(build["chunk"], where)
+        self._delete_ids(conn, [row[0] for row in conn.execute(found, params)])
+        if live is not None:  # also what another source holds under an id of this one
+            found = sql.SQL(
+                "SELECT id FROM {} WHERE chunk_id IN (SELECT chunk_id FROM {} WHERE {})"
+            ).format(build["chunk"], _names(live.build)["chunk"], where)
+            self._delete_ids(conn, [row[0] for row in conn.execute(found, params)])
+        conn.execute(
+            "DELETE FROM pipecat_hub.metadata WHERE build = %s AND key = ANY (%s)",
+            (self._reader.build, keys),
+        )
         if live is None:
             return
-        build, old = _names(self._reader.build), _names(live.build)
-        where = "content_type = 'doc' AND repo IS NULL" if repo is None else "repo = %s"
-        params = [] if repo is None else [repo]
-        keys = list(metadata_keys)
-        with self._using() as conn, conn.transaction():
-            replaced = self._reader.rows(
-                f"SELECT id FROM {{chunk}} WHERE {where} OR chunk_id IN"  # nosec B608 - fixed texts
-                f" (SELECT chunk_id FROM pipecat_hub.chunk_{live.build:d} WHERE {where})",
-                params * 2,
-            )
-            self._delete_ids(conn, [row[0] for row in replaced])
-            # Numbered after every record here, in the same order.
-            offset = self._reader.rows("SELECT coalesce(max(id), 0) FROM {chunk}")[0][0]
-            for name, columns in (
-                ("chunk", _CHUNK_COLUMNS),
-                ("vec", "id, filters, embedding"),
-                ("post", "id, term, tf, positions"),
-            ):
-                conn.execute(
-                    sql.SQL(
-                        "INSERT INTO {} ({}) SELECT id + %s{} FROM {}"
-                        " WHERE id IN (SELECT id FROM {} WHERE {})"
-                    ).format(
-                        build[name],
-                        sql.SQL(columns),
-                        sql.SQL(columns.removeprefix("id")),
-                        old[name],
-                        old["chunk"],
-                        sql.SQL(where),
-                    ),
-                    [offset, *params],
-                )
+        old = _names(live.build)
+        # Numbered after every record here, in the same order.
+        offset = self._reader.rows("SELECT coalesce(max(id), 0) FROM {chunk}")[0][0]
+        for name, columns in (
+            ("chunk", _CHUNK_COLUMNS),
+            ("vec", "id, filters, embedding"),
+            ("post", "id, term, tf, positions"),
+        ):
             conn.execute(
-                "DELETE FROM pipecat_hub.metadata WHERE build = %s AND key = ANY (%s)",
-                (self._reader.build, keys),
+                sql.SQL(
+                    "INSERT INTO {} ({}) SELECT id + %s{} FROM {}"
+                    " WHERE id IN (SELECT id FROM {} WHERE {})"
+                ).format(
+                    build[name],
+                    sql.SQL(columns),
+                    sql.SQL(columns.removeprefix("id")),
+                    old[name],
+                    old["chunk"],
+                    where,
+                ),
+                [offset, *params],
             )
-            conn.execute(
-                "INSERT INTO pipecat_hub.metadata (build, key, value) SELECT %s, key, value"
-                " FROM pipecat_hub.metadata WHERE build = %s AND key = ANY (%s)",
-                (self._reader.build, live.build, keys),
-            )
-        self._count_records()
+        conn.execute(
+            "INSERT INTO pipecat_hub.metadata (build, key, value) SELECT %s, key, value"
+            " FROM pipecat_hub.metadata WHERE build = %s AND key = ANY (%s)",
+            (self._reader.build, live.build, keys),
+        )
 
     def compact_vector(self) -> int:
         """Nothing to compact: there is no graph. Returns the records held."""
@@ -1001,17 +1005,21 @@ class PostgresIndexStore:
     def publish(self) -> None:
         """Make this build the live one, in one transaction.
 
-        An empty build is refused: a refresh that could not reach its sources
-        must not replace a working index. It is dropped too, so that the next
-        refresh starts from the live build and keeps the records of a source it
-        cannot reach. The build it replaces is kept, because searches may still be
-        reading it; older ones are dropped.
+        The build it replaces is kept, because searches may still be reading it;
+        older ones are dropped. An empty build is dropped instead. If sources could go
+        back to the live build, it is empty because each of them was removed on purpose,
+        so no build is live afterwards. Otherwise every source failed, and that must not
+        replace a working index.
         """
         build = self._reader.build
         if self._reader.stats()["total"] == 0:
-            with self._using():
+            with self._using() as conn:
+                if self._fallback is not None:
+                    conn.execute("DELETE FROM pipecat_hub.live WHERE address = %s", (_ADDRESS,))
+                    logger.warning("Every source was removed, so there is no index any more")
+                else:
+                    logger.warning("Nothing was indexed, so the live index was not replaced")
                 self._drop(build)
-            logger.warning("Nothing was indexed, so the live index was not replaced")
             return
         with self._using() as conn:
             for table in _names(build).values():

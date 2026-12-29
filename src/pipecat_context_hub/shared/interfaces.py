@@ -133,11 +133,11 @@ class ManagedIndex(ServingIndex, Protocol):
 
 
 class FatalIndexError(RuntimeError):
-    """The on-disk index is unsafe to keep using (incompatible or corrupt).
+    """The index is unsafe to keep using (incompatible or corrupt), or its database is lost.
 
-    Raised by an ``IndexWriter`` (or on open). Ingesters must re-raise it
-    rather than record it as one more per-source error, so a refresh stops
-    instead of writing every remaining source into a damaged index.
+    Raised by any use of an ``IndexWriter`` (or on open). Ingesters and ``refresh`` must
+    re-raise it rather than record it as one more per-source error, so a refresh stops
+    instead of going on to every remaining source.
     """
 
 

@@ -122,6 +122,11 @@ def _open_index_store_or_exit(
             pg_store: PostgresIndexStore = load_postgres_backend().PostgresIndexStore(
                 config.storage, reset=reset
             )
+            try:
+                _settle_sources(config, pg_store, starting=True)
+            except BaseException:
+                pg_store.close()
+                raise
             return pg_store
         # recover=True: refresh holds the exclusive refresh lock, so it alone
         # may repair an interrupted compaction while opening.
@@ -181,39 +186,81 @@ def _repo_reingest_flag_keys(slug: str) -> tuple[str, str]:
     return _repo_delete_pending_key(slug), _repo_vector_empty_key(slug)
 
 
-def _restore_unfinished_sources(index_store: PostgresIndexStore) -> None:
-    """Give an unfinished build back the live records of every source it lacks.
+def _is_tainted_revision(config: HubConfig, slug: str, sha: str) -> bool:
+    """Whether local policy excludes the repo *slug*, or its commit *sha*."""
+    from pipecat_context_hub.services.ingest.github_ingest import repo_ref_is_tainted
+    from pipecat_context_hub.services.ingest.source_ingest import _sanitize_slug
 
-    A refresh that was interrupted between deleting a source and ingesting it again
-    leaves a build without that source. If this run cannot fetch the source, it would
-    publish the gap. Sources that the interrupted run did finish are kept as they are.
+    refs = set(config.sources.tainted_refs_by_repo.get(slug, []))
+    clone = config.storage.data_dir / "repos" / _sanitize_slug(slug)
+    return config.sources.is_tainted(slug) or repo_ref_is_tainted(clone, sha, refs)
 
-    Finished is judged by the same write-ahead markers that keep the skip shortcut
-    from trusting a partial source.
+
+def _settle_sources(
+    config: HubConfig,
+    store: PostgresIndexStore,
+    *,
+    starting: bool = False,
+    framework_recorded: bool = True,
+) -> None:
+    """Bring every source of a Postgres build into one of three states.
+
+    - Complete: its marker names the revision that its records come from.
+    - As it is in the live build, marker included.
+    - Absent, marker included: it was removed on purpose, or it never was complete.
+
+    This is the one rule for what a refresh may publish, so it runs just before
+    ``publish``, whatever kept a source from being completed: an error in this run, or
+    the end of an earlier one. It also runs when a build is opened (*starting*), so
+    that a refresh which continues an interrupted one begins like any other, and the
+    cleanup finds every repo by its marker.
+
+    A source is complete if it has a marker and no delete-pending flag. The flag is
+    set before anything is deleted, and it is cleared in the transaction that writes
+    the marker, after the last record. A repo without marker, flag and records was
+    removed by this run; at the start, the interrupted run may just as well not have
+    reached it, so it comes back.
+
+    After ``--reset-index`` there is nothing to go back to, so what failed is absent.
+
+    *framework_recorded* is False if this run did not get to record the version of
+    the framework's records. They may then be an earlier run's, beside an old version.
     """
     from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
 
-    live_counts, live_metadata = index_store.live_state()
-    if not live_counts:
-        return
-    counts, metadata = index_store.get_counts_by_repo(), index_store.get_all_metadata()
-    for source, live_count in live_counts.items():
-        if source == DOCS_COUNT_KEY:
-            finished = _DOCS_HASH_KEY in metadata
-            keys = [_DOCS_HASH_KEY]
-        else:
-            finished = _repo_delete_pending_key(source) not in metadata
-            keys = [_repo_sha_key(source), *_repo_reingest_flag_keys(source)]
-            if source == _FRAMEWORK_REPO:
-                keys += [*_FRAMEWORK_PROVENANCE_METADATA_KEYS, DEPRECATION_MAP_KEY]
-        if live_count and not (finished and counts.get(source)):
-            _module_logger.info(
-                "Taking %s back from the live index: %d records", source, live_count
-            )
-            index_store.restore_from_live(None if source == DOCS_COUNT_KEY else source, keys)
-    # Kept until a new one is saved, as the file is with the embedded index.
-    if DEPRECATION_MAP_KEY in live_metadata and DEPRECATION_MAP_KEY not in metadata:
-        index_store.set_metadata(DEPRECATION_MAP_KEY, live_metadata[DEPRECATION_MAP_KEY])
+    counts, metadata = store.get_counts_by_repo(), store.get_all_metadata()
+    live_counts, live_metadata = store.fallback_state()
+    repos = {key.split(":")[1] for key in (*metadata, *live_metadata) if key.startswith("repo:")}
+    for source in sorted({DOCS_COUNT_KEY, *repos, *counts, *live_counts}):
+        docs = source == DOCS_COUNT_KEY
+        marker = _DOCS_HASH_KEY if docs else _repo_sha_key(source)
+        keys = [marker] if docs else [marker, *_repo_reingest_flag_keys(source)]
+        pending = not docs and _repo_delete_pending_key(source) in metadata
+        complete = marker in metadata and not pending
+        # No records where there were some is a failure too, such as an error page.
+        complete &= bool(counts.get(source)) or not live_counts.get(source)
+        if source == _FRAMEWORK_REPO:
+            keys += [*_FRAMEWORK_PROVENANCE_METADATA_KEYS, DEPRECATION_MAP_KEY]
+            if not framework_recorded and marker in live_metadata:
+                complete &= metadata.get("deprecation_map_commit_sha") == metadata.get(marker)
+        if complete:
+            continue
+        started = marker in metadata or pending or bool(counts.get(source))
+        if not started and not docs and not starting:
+            continue  # removed on purpose
+        from_live = marker in live_metadata and (
+            docs or not _is_tainted_revision(config, source, live_metadata[marker])
+        )
+        if not started and not from_live:
+            continue
+        _module_logger.info(
+            "This refresh has not completed %s: %s",
+            source,
+            f"keeping the live index's {live_counts.get(source, 0)} records"
+            if from_live
+            else "leaving it out",
+        )
+        store.restore(None if docs else source, keys, from_live=from_live)
 
 
 def _distrust_skip_markers(index_store: IndexStore | PostgresIndexStore) -> None:
@@ -645,6 +692,8 @@ async def _delete_repo_index_data(
     try:
         index_store.set_metadata(_repo_delete_pending_key(slug), "1")
         await index_store.delete_by_repo(slug)
+    except FatalIndexError:
+        raise
     except Exception:
         _module_logger.exception(
             "Failed to delete index data for %s during cleanup; its stale "
@@ -663,6 +712,8 @@ async def _delete_repo_index_data(
             else repo_keys
         )
         index_store.set_metadata_batch({}, delete_keys=delete_keys)
+    except FatalIndexError:
+        raise
     except Exception:
         _module_logger.exception(
             "Failed to clear bookkeeping metadata for %s after a successful "
@@ -1530,9 +1581,12 @@ def refresh(
         preflight_recovered_repos = set(preflight_github.recovered_repos)
 
     if reset_index and config.storage.database_url is not None:
-        # The live build is replaced only once the new one is complete, and the
-        # data dir may also hold an embedded index, which is not this one.
-        logger.warning("Rebuilding the index from nothing; the live one stays until then")
+        # The new build replaces the live one even if it lacks sources that failed, unless
+        # it is empty; a later plain `refresh` fetches them. The data dir may also hold an
+        # embedded index, which is not this one.
+        logger.warning(
+            "Rebuilding the index from nothing; the live one stays in use until this refresh ends"
+        )
         force = True
         index_store = _open_index_store_or_exit(config, logger, rebuild=True, reset=True)
     elif reset_index:
@@ -1562,8 +1616,9 @@ def refresh(
         # but the same helper is reused for one open call site either way.
         index_store = _open_index_store_or_exit(config, logger, rebuild=True)
 
-    if config.storage.database_url is not None:
-        _restore_unfinished_sources(cast("PostgresIndexStore", index_store))
+    postgres = (
+        cast("PostgresIndexStore", index_store) if config.storage.database_url is not None else None
+    )
     if index_store.vector_empty:
         _distrust_skip_markers(index_store)
 
@@ -1711,6 +1766,8 @@ def refresh(
                     # content_type="doc" but carry a repo and belong to that
                     # repo's ingest, which this pass does not re-run.
                     await index_store.delete_by_content_type("doc", without_repo=True)
+                except FatalIndexError:
+                    raise
                 except Exception as exc:
                     all_errors.append(f"Failed to delete stale docs records: {exc}")
                     source_status[docs_key] = {
@@ -2007,6 +2064,8 @@ def refresh(
                 # intact.
                 index_store.set_metadata(_repo_delete_pending_key(repo_slug), "1")
                 await index_store.delete_by_repo(repo_slug)
+            except FatalIndexError:
+                raise
             except Exception as exc:
                 msg = f"Failed to delete stale records for {repo_slug}: {exc}"
                 all_errors.append(msg)
@@ -2072,6 +2131,8 @@ def refresh(
             if repo_has_errors:
                 try:
                     await index_store.delete_by_repo(repo_slug)
+                except FatalIndexError:
+                    raise
                 except Exception:
                     logger.exception(
                         "Failed to purge partial records for %s after ingest errors",
@@ -2099,8 +2160,16 @@ def refresh(
                 # for it is now moot: the index is coherent again, so the
                 # unchanged-skip shortcut can trust `indexed_records` for it
                 # on future runs.
-                for key in _repo_reingest_flag_keys(repo_slug):
-                    index_store.delete_metadata(key)
+                if postgres is not None:
+                    # With the marker, so that a refresh that stops later does not have
+                    # to ingest this repo again: see `_settle_sources`.
+                    postgres.set_metadata_batch(
+                        {_repo_sha_key(repo_slug): repo_shas[repo_slug]},
+                        delete_keys=_repo_reingest_flag_keys(repo_slug),
+                    )
+                else:
+                    for key in _repo_reingest_flag_keys(repo_slug):
+                        index_store.delete_metadata(key)
 
             source_status[repo_slug] = {
                 "status": "error" if repo_has_errors else "updated",
@@ -2331,7 +2400,7 @@ def refresh(
             # bug, not untrusted input.
             assert fw_state.dep_map_commit_sha is not None  # nosec B101
             metadata_to_set["deprecation_map_commit_sha"] = fw_state.dep_map_commit_sha
-            if config.storage.database_url is not None:
+            if postgres is not None:
                 metadata_to_set[DEPRECATION_MAP_KEY] = fw_state.dep_map_commit_sha
 
             exact_version = exact_release_version(fw_state.checked_out_tag)
@@ -2371,6 +2440,15 @@ def refresh(
             metadata_to_set["last_refresh_errored_at"] = now
 
         index_store.set_metadata_batch(metadata_to_set, delete_keys=metadata_to_delete)
+        if postgres is not None:
+            _settle_sources(
+                config,
+                postgres,
+                framework_recorded=fw_state.deprecation_map_published
+                or fw_state.records_replaced_this_run,
+            )
+            by_type = postgres.get_index_stats()["counts_by_type"]
+            postgres.set_metadata("content_type_counts", json.dumps(by_type))
         index_store.publish()
 
         # ----- Summary table -----
