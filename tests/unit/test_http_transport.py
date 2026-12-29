@@ -840,8 +840,9 @@ def test_shutdown_signals_record_the_first_signal(
         signal.raise_signal(sig)
 
         deadline = time.monotonic() + 5
-        # The clock moves in steps of about 16 ms on Windows.
-        while signals.remaining() == 60 and time.monotonic() < deadline:
+        # The clock moves in steps of about 16 ms on Windows. Until the first step,
+        # rounding can make the remaining time slightly more than 60.
+        while signals.remaining() >= 60 and time.monotonic() < deadline:
             time.sleep(0.01)
         assert signals.requested
         assert 50 < signals.remaining() < 60
