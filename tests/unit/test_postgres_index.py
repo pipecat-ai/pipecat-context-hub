@@ -2276,12 +2276,25 @@ class TestWhatARefreshPublishes:
             "pipecat_context_hub.server.transport.serve_stdio",
             lambda *_, **__: served.append(True),
         )
+        closed: list[bool] = []
+        close = pg.PostgresServingIndex.close
+
+        def recorded(self: pg.PostgresServingIndex, wait_secs: float = 0.0) -> bool:
+            closed.append(True)
+            return close(self, wait_secs)
+
+        world.patch.setattr(pg.PostgresServingIndex, "close", recorded)
         for command in ("status", "serve"):
             caplog.clear()
+            closed.clear()
             result = CliRunner().invoke(cli.main, [command], catch_exceptions=False)
+            # The pool of one left open stops its threads when it is garbage collected. In a
+            # thread of another pool that blocks it for 5 seconds a thread.
+            assert closed, command
             assert result.exit_code == (0 if searchable else EXIT_INDEX_UNREADY), result.output
             said = result.stderr + caplog.text  # `serve` logs it
             assert ("holds no index yet" in said) is not searchable
+        world.patch.setattr(pg.PostgresServingIndex, "close", close)
         assert served == [True] * searchable
 
     def test_a_reset_that_fails_keeps_only_what_is_wanted(self, world: _World) -> None:

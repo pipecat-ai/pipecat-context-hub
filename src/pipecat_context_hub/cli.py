@@ -1224,14 +1224,18 @@ def serve(
     deferred_open = False
     try:
         index_store = open_serving_index(config.storage)
-        index_store.open_now()
-        stats = index_store.get_index_stats()
-    except RefreshInProgressError:
-        deferred_open = True
-        logger.warning(
-            "A `refresh` is running; deferring index open until it finishes. "
-            "Tool calls will ask the client to retry in 60-120 seconds."
-        )
+        try:
+            index_store.open_now()
+            stats = index_store.get_index_stats()
+        except RefreshInProgressError:
+            deferred_open = True
+            logger.warning(
+                "A `refresh` is running; deferring index open until it finishes. "
+                "Tool calls will ask the client to retry in 60-120 seconds."
+            )
+        except BaseException:
+            index_store.close()
+            raise
     except IndexUnavailableError as exc:
         logger.error("%s", exc)
         raise SystemExit(EXIT_INDEX_UNREADY) from exc
