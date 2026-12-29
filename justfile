@@ -36,7 +36,7 @@ benchmark-rerank:
 
 # Optional: PIPECAT_HUB_RERANK_WINDOW_OUTPUT (path of a JSON report with per-query ranks).
 # Compare reranking the best window of each chunk with its first 1,000 characters
-# (needs a built index and cached models)
+# (needs cached models and an index with more than the default repositories)
 benchmark-rerank-window:
     PIPECAT_HUB_ENABLE_RERANK_WINDOW_BENCHMARK=1 uv run pytest tests/benchmarks/test_rerank_window.py -m benchmark -v -s
 

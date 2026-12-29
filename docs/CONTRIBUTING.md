@@ -218,6 +218,7 @@ just benchmark-rerank
 just benchmark-http-load
 
 # Rerank window: run after changing rerank_window.py or cross_encoder.py
+# (the default repositories are too few; index more with `repos add`, then `refresh`)
 just benchmark-rerank-window
 
 # Rerank window: also write per-query ranks to a JSON report

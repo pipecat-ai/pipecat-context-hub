@@ -4,9 +4,12 @@ Run with ``just benchmark-rerank-window``, or:
   PIPECAT_HUB_ENABLE_RERANK_WINDOW_BENCHMARK=1 \
     uv run pytest tests/benchmarks/test_rerank_window.py -m benchmark -v -s
 
-Needs a built default index and cached model weights, and fails without them.
+Needs a built index in the default location and cached model weights, and fails
+without them. The default repositories alone hold too few long chunks for the
+sampled sets: add more with ``pipecat-context-hub repos add`` and run
+``refresh``. A set that is too small fails the run and is named.
 ``PIPECAT_HUB_RERANK_WINDOW_OUTPUT`` names a file for a JSON report with the
-ranks of every query.
+ranks of every query and the commit of every indexed repository.
 
 Every query has one known target chunk and runs twice through
 ``HybridRetriever``: once as shipped, and once with ``best_window`` replaced by
@@ -28,6 +31,7 @@ import os
 import random
 import re
 import sqlite3
+import statistics
 import subprocess
 import threading
 import time
@@ -427,8 +431,8 @@ def _model_cost(model: Any, sent: list[dict[str, _Pairs]]) -> dict[str, dict[str
     }
 
 
-def _largest_chunk_ms(chunks: dict[str, list[ChunkedRecord]]) -> float:
-    """``best_window`` over a full candidate list of the largest indexed chunk.
+def _largest_chunk_ms(chunks: dict[str, list[ChunkedRecord]]) -> list[float]:
+    """Times of ``best_window`` over a full candidate list of the largest indexed chunk.
 
     The query is that chunk's most common words, because the time grows with the
     number of matches.
@@ -444,7 +448,7 @@ def _largest_chunk_ms(chunks: dict[str, list[ChunkedRecord]]) -> float:
         for _ in range(_LARGEST_CANDIDATES):
             best_window(largest, query)
         runs.append((time.perf_counter() - started) * 1000)
-    return _percentile(runs, 0.95)
+    return runs
 
 
 def _repository_commit() -> str:
@@ -494,7 +498,10 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
             for side in ("past", "before"):
                 rows = _sample(chunks.get(content_type, []), suffixes, pattern, side == "past")
                 needed = _SMALLER_SETS.get(f"{name}, {side}", _SAMPLE)
-                assert len(rows) >= needed, f"{name}, {side}: only {len(rows)} queries found"
+                assert len(rows) >= needed, (
+                    f"{name}, {side}: only {len(rows)} of {needed} queries found; "
+                    "index more repositories (`repos add`, then `refresh`)"
+                )
                 sets[f"{name}, {side}"] = (content_type, rows)
         handwritten = _handwritten(chunks["source"], fixture["handwritten"])
         assert len(handwritten) >= _MIN_HANDWRITTEN, f"only {len(handwritten)} targets resolve"
@@ -533,7 +540,9 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
 
         cost = _model_cost(model, sent)
         largest_ms = _largest_chunk_ms(chunks)
-        index_commit = store.get_metadata("repo:pipecat-ai/pipecat:commit_sha")
+        repos = sorted({chunk.repo for group in chunks.values() for chunk in group if chunk.repo})
+        repo_commits = {repo: store.get_metadata(f"repo:{repo}:commit_sha") for repo in repos}
+        index_commit = repo_commits.get("pipecat-ai/pipecat")
         if refresh_generation(config.storage.data_dir) != generation:
             pytest.fail("a refresh changed the index during the run; run the benchmark again")
     finally:
@@ -565,10 +574,13 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
 
     single = [row.window_ms for _, rows in sets.values() for row in rows]
     timings = {
-        "single_concept_median_ms": _percentile(single, 0.5),
-        "single_concept_p95_ms": _percentile(single, 0.95),
-        "five_concepts_p95_ms": _percentile(five_ms, 0.95),
-        "largest_chunk_p95_ms": largest_ms,
+        f"{case}_{label}_ms": value
+        for case, runs in (
+            ("single_concept", single),
+            ("five_concepts", five_ms),
+            ("largest_chunk", largest_ms),
+        )
+        for label, value in (("median", statistics.median(runs)), ("p95", _percentile(runs, 0.95)))
     }
     print("\nbest_window: " + ", ".join(f"{key} {value:.1f}" for key, value in timings.items()))
     for arm, figures in cost.items():
@@ -587,6 +599,7 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
             "generated_at": datetime.now(UTC).isoformat(),
             "commit": commit,
             "indexed_pipecat_commit": index_commit,
+            "indexed_repositories": repo_commits,
             "reranker_model": config.reranker.cross_encoder_model,
             "timings": timings,
             "model": cost,
