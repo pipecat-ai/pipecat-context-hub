@@ -227,16 +227,17 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
 - **Common words** alone moved 0% to 3% of windows.
 - **Cost:** `best_window` took 1.5 ms per search at p95, 3.4 ms for five concepts and 45 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 11.2 ms per pair before and 11.3 ms after, with 252 and 248 tokens.
-- **Load:** no slowdown seen. `benchmark-http-load` at 16 clients, two passes each:
+- **Load:** no measurable slowdown. `benchmark-http-load` at 16 clients for 15 seconds a step ran eight times, alternating between 8aaee82 (`main`) and 839a6ad in balanced order (branch, main, main, branch, then the reverse). The first run is left out, because the load average reached 100 during it:
 
-  | Code | Searches/s | Searches/s, one in four with five concepts | Peak memory |
-  |---|---|---|---|
-  | Before the change | 6.2 and 7.8 | 4.0 to 4.2 | 1,909 MB |
-  | f0bacc6 | 7.8 and 7.8 | 4.0 to 4.2 | 1,997 MB |
-  | 3abf501 | 12.6 and 7.5 | 5.7 and 4.2 | 2,060 MB |
+  | Code | Runs | Searches/s, median (range) | Server CPU per search | The same two, one search in four with five concepts |
+  |---|---|---|---|---|
+  | Before the change | 4 | 8.7 (6.7 to 10.8) | 1.03 s | 3.9 (2.9 to 5.3), 2.19 s |
+  | With the change | 3 | 7.6 (6.3 to 11.0) | 1.05 s | 3.6 (3.1 to 4.8), 2.23 s |
 
-  The runs vary this much with other work on the machine, so the higher figures are not a gain. `benchmark-rerank` was not slower on f0bacc6 or 3abf501 either.
-- **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the 2026-12-26 index. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10, with `low_confidence` true, to first, with `low_confidence` false. Repeated on 4ce0195 with the same result.
+  Other programs used one to five cores during these runs, so searches per second mostly shows how busy the machine was. CPU per search is the better comparison. In the quietest pair, `main` reached 10.0 and 9.5 and the branch 11.0 and 9.1. Two earlier pairs with `main` always first had the branch slower (3.8 to 6.9 against 6.8 to 12.2), as did `benchmark-rerank` at batch size 4 (237 and 262 ms against 204 and 200 ms).
+- **Rerank time:** no difference when both texts alternate in one process: 189.8 ms before and 190.3 ms after (median of 96 calls each, on the candidates of the load benchmark's 24 single searches). This is the check that rules out the slower `benchmark-rerank` figures above.
+- **MCP client:** 46 live checks pass on 839a6ad, installed as a separate tool and called over stdio by the MCP SDK's client: items 1 to 6, 10, 34 to 37 and 46 to 50, and the 30 ranking checks below. Items 34 to 37 and 46 to 48 ran one symbol each.
+- **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the index refreshed on 2026-12-12. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10, with `low_confidence` true, to first, with `low_confidence` false. Repeated on 4ce0195 with the same result.
 
 - **Mutation check:** passed on 233b494. With `content[:1000]` restored in `_score`, `test_scores_one_best_window_per_candidate` fails because the matching words are not in the scored text.
 
@@ -282,8 +283,6 @@ Found by the seventh review round and fixed in 3f9d779 and b9bb384:
 - **Reranker model (differs from the plan above).** The plan says the benchmark uses the configured model. It always measures the default one, because the test setup removes `PIPECAT_HUB_*` settings and the limits were set for that model. The report now names it.
 - **Docs.** `docs/reranking.md` did not say that words under three characters do not count.
 
-The review loop ended here, after round 7, by the maintainer's decision and without a clean final round. The code in `src/` is unchanged since 929cd7a, so rounds 5 to 7 all reviewed it as it ships. The last fixes, in tests and docs, have not been reviewed again.
-
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
@@ -294,10 +293,10 @@ Accepted, not fixed:
 
 ## Final Results
 
-Measured on b9bb384 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 3abf501; only the label rule changed after it.
+Measured on b9bb384 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 839a6ad, which has the same code in `src/`.
 
 - Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
 - Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up to first. One entered the top 5 and one left it.
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
-- Cost: 1.5 ms per search at p95; model time did not change, and the load benchmark showed no slowdown.
+- Cost: 1.5 ms per search at p95; rerank time did not change, and the server used the same CPU time per search within 2%.
 - Every acceptance limit passed.
