@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import sys
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -685,6 +686,93 @@ class TestBuilds:
             finally:
                 conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
                 conn.execute(sql.SQL("DROP ROLE {}").format(role))
+
+    @pytest.mark.parametrize("schema", ["public", "Extra ext"])
+    def test_pgvector_in_any_schema(self, tmp_path: Path, schema: str) -> None:
+        """Both ends find it outside the search path, also as users with few rights. What
+        others put in a schema that everyone can write to is not used."""
+        assert _SERVER
+        users = {end: f"{end}_{uuid.uuid4().hex[:12]}" for end in ("writer", "reader")}
+        name = f"pipecat_hub_test_{uuid.uuid4().hex[:12]}"
+        where = sql.Identifier(schema)
+
+        def storage_of(user: str) -> StorageConfig:
+            url = conninfo.make_conninfo(_SERVER, dbname=name, user=users[user], password="x")
+            return StorageConfig(data_dir=tmp_path, database_url=SecretStr(url))
+
+        with psycopg.connect(_SERVER, autocommit=True) as admin:
+            admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+            try:
+                url = conninfo.make_conninfo(_SERVER, dbname=name)
+                with psycopg.connect(url, autocommit=True) as conn:
+
+                    def run(text: str, **names: sql.Composable) -> None:
+                        conn.execute(sql.SQL(text).format(**names))
+
+                    ends = {end: sql.Identifier(user) for end, user in users.items()}
+                    for role in ends.values():
+                        run("CREATE ROLE {role} LOGIN PASSWORD 'x'", role=role)
+                    run("CREATE SCHEMA IF NOT EXISTS {where}", where=where)
+                    run("CREATE EXTENSION vector SCHEMA {where}", where=where)
+                    if schema != "public":
+                        run("CREATE TYPE public.vector AS (x int)")
+                    run("GRANT USAGE ON SCHEMA {where} TO {writer}", where=where, **ends)
+                    run("CREATE SCHEMA pipecat_hub AUTHORIZATION {writer}", **ends)
+                    _publish(storage_of("writer"), [_make_record("a", "text")])
+                    run("GRANT USAGE ON SCHEMA pipecat_hub TO {reader}", **ends)
+                    run("GRANT SELECT ON ALL TABLES IN SCHEMA pipecat_hub TO {reader}", **ends)
+                    if schema != "public":
+                        index = pg.PostgresServingIndex(storage_of("reader"))
+                        with pytest.raises(IndexUnavailableError, match="that holds pgvector"):
+                            _vector(index, 0)
+                        index.close()
+                        run("GRANT USAGE ON SCHEMA {where} TO {reader}", where=where, **ends)
+                    index = pg.PostgresServingIndex(storage_of("reader"))
+                    try:
+                        assert _ids(_vector(index, 0)) == ["a"]
+                        assert _ids(_keyword(index, "text")) == ["a"]
+                        path = index._with_connection(
+                            lambda conn: conn.execute("SHOW search_path").fetchone()
+                        )
+                        quoted = schema if schema == "public" else f'"{schema}"'
+                        assert path == (f"pg_catalog, {quoted}",)
+                    finally:
+                        index.close()
+            finally:
+                admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+                for user in users.values():
+                    admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(user)))
+
+    def test_limits_for_readers_do_not_stop_a_refresh(
+        self, storage: StorageConfig, database: str
+    ) -> None:
+        """Its statements are long, and its session waits while a source is fetched."""
+        _publish(storage, [_make_record("a", "text")])
+        with psycopg.connect(database) as conn:
+            known = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM pg_settings WHERE name LIKE '%timeout' AND context = 'user'"
+                    " AND name NOT IN ('tcp_user_timeout', 'wal_sender_timeout')"
+                )
+            ]
+        assert "statement_timeout" in known and "idle_session_timeout" in known
+        limits = conninfo.make_conninfo(
+            database, options=" ".join(f"-c {name}=150" for name in known)
+        )
+        store = pg.PostgresIndexStore(
+            storage.model_copy(update={"database_url": SecretStr(limits)})
+        )
+        try:
+            time.sleep(0.4)
+            assert {store._conn.execute(f"SHOW {name}").fetchone() for name in known} == {("0",)}
+            with store._conn.transaction():
+                store._conn.execute("SELECT pg_sleep(0.2)")
+                time.sleep(0.3)
+            asyncio.run(store.upsert([_make_record("b", "text")]))
+            store.publish()
+        finally:
+            store.close()
 
     def test_long_query_is_not_planned_for_long(self, storage: StorageConfig, serving: Any) -> None:
         """Choosing a join order for each word took seconds for a query of 300 words."""

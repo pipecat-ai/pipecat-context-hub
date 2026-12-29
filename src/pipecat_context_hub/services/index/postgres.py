@@ -88,6 +88,15 @@ _DROP_WAIT_MS = 5000
 # A longer term cannot be a btree key (2,704 bytes at most), so it is hashed.
 _MAX_TERM_BYTES = 1000
 _BATCH = 1000
+# Every time limit that Postgres can put on a session. Before 17 there is no
+# transaction_timeout.
+_LIMITS = (
+    "statement_timeout",
+    "lock_timeout",
+    "transaction_timeout",
+    "idle_in_transaction_session_timeout",
+    "idle_session_timeout",
+)
 
 _SETUP = (
     """CREATE TABLE IF NOT EXISTS pipecat_hub.build (
@@ -623,6 +632,22 @@ def _live_build(conn: _Conn) -> tuple[int, datetime] | None:
     return None if row is None else (int(row[0]), row[1])
 
 
+def _find_vector(conn: _Conn) -> bool:
+    """Look names up only in Postgres's own schema and the one that holds pgvector.
+
+    That can be any schema. Leaving out the others keeps an object that somebody else
+    made in one of them from being used in place of Postgres's or pgvector's own.
+    False, and nothing changes, if the database has no pgvector.
+    """
+    return bool(
+        conn.execute(
+            "SELECT set_config('search_path', 'pg_catalog, ' || quote_ident(n.nspname), false)"
+            " FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace"
+            " WHERE e.extname = 'vector'"
+        ).fetchone()
+    )
+
+
 def _configure(conn: _Conn) -> None:
     # Compiling these short queries costs more than running them.
     conn.execute("SET jit = off")
@@ -633,6 +658,7 @@ def _configure(conn: _Conn) -> None:
 
 def _configure_reader(conn: _Conn) -> None:
     _configure(conn)
+    _find_vector(conn)
     # A limit that the address, the role or the database sets is left as it is.
     conn.execute(
         "SELECT set_config('statement_timeout', %s, false)"
@@ -673,6 +699,12 @@ class PostgresIndexStore:
     def _prepare(self, reset: bool) -> None:
         conn = self._conn
         _configure(conn)
+        # Limits that the role or the database sets are for readers. A refresh copies whole
+        # tables, and its session is idle while it fetches and embeds a source.
+        conn.execute(
+            "SELECT set_config(name, '0', false) FROM pg_settings WHERE name = ANY (%s)",
+            (list(_LIMITS),),
+        )
         # The server's side too: it holds the lock until it notices that this machine is gone.
         for name in ("keepalives_idle", "keepalives_interval", "keepalives_count"):
             conn.execute(f"SET tcp_{name} = {_KEEPALIVE[name]:d}")
@@ -685,9 +717,10 @@ class PostgresIndexStore:
             )
         # Looked up first, because creating one that exists can still need
         # rights that the role may lack.
-        if not conn.execute("SELECT 1 FROM pg_extension WHERE extname = 'vector'").fetchone():
+        if not _find_vector(conn):
             try:
                 conn.execute("CREATE EXTENSION vector")
+                _find_vector(conn)
             except psycopg.Error as exc:
                 raise IndexUnavailableError(
                     f"The database at {self.location} needs the pgvector extension, and it "
@@ -1207,13 +1240,19 @@ class PostgresServingIndex:
             raise IndexUnavailableError(
                 "The Pipecat context index was replaced during this call. Retry it."
             ) from exc
-        except psycopg.errors.InsufficientPrivilege as exc:
+        except (
+            psycopg.errors.InsufficientPrivilege,
+            # Postgres does not find pgvector in a schema that the user may not use.
+            psycopg.errors.UndefinedObject,
+            psycopg.errors.UndefinedFunction,
+        ) as exc:
             # Each refresh creates new tables, so a grant on the old ones is not enough.
             _log_reason(self.location, exc)
             raise IndexUnavailableError(
                 f"The database user may not read the index at {self.location}. "
-                "Grant it USAGE on the schema pipecat_hub and SELECT on its tables, with "
-                "default privileges for the tables of later refreshes (docs/configuration.md)."
+                "Grant it USAGE on the schema pipecat_hub and on the one that holds pgvector, "
+                "and SELECT on the tables of pipecat_hub, with default privileges for those of "
+                "later refreshes (docs/configuration.md)."
             ) from exc
         except psycopg.errors.QueryCanceled as exc:
             _log_reason(self.location, exc)
