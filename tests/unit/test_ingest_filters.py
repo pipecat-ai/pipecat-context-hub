@@ -156,6 +156,15 @@ class TestListing:
         found = walk(tmp_path, skip=lambda d: d.name == "skipped")
         assert found == [p for p in kept if p.name != "5"]
 
+    def test_git_is_left_out_at_every_depth(self, tmp_path: Path):
+        for folder in (".git/objects", "sub", "nested/.git", ".github"):
+            (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / "sub/.git").write_text("gitdir: ../.git/modules/sub\n")
+        (tmp_path / "sub/.gitignore").touch()
+        assert [p.name for p in list_dir(tmp_path)] == [".github", "nested", "sub"]
+        found = [p.relative_to(tmp_path).as_posix() for p in walk(tmp_path)]
+        assert found == [".github", "nested", "sub", "sub/.gitignore"]
+
     @pytest.mark.parametrize("mode", [0o000, 0o111, 0o444], ids=oct)
     def test_what_cannot_be_listed_is_named(
         self, tmp_path: Path, mode: int, lock: Callable[[Path, int], None]
@@ -346,3 +355,35 @@ class TestUnlistedDirectories:
         looking_fails(repo / lost, errno.EIO)
         for errors in self._ingest(config, repo, sha):
             assert [error.split(": ")[0] for error in errors] == [f"Error listing {lost}"]
+
+    @pytest.mark.parametrize(
+        "files",
+        [
+            ["bot.py"],  # the root is the example
+            ["src/pkg/__init__.py", "docs/a.rst", "a.pyi"],
+            ["package.json", "lib/a.ts"],
+            ["examples/foundational/01-x.py"],
+            ["examples/voice/bot/bot.py"],
+        ],
+        ids=lambda files: files[0],
+    )
+    def test_git_is_never_listed(
+        self, tmp_path: Path, files: list[str], lock: Callable[[Path, int], None]
+    ):
+        """What git does there says nothing about the files of the commit. Every folder has a
+        ``.git``, as one with a repository of its own would."""
+        repo = tmp_path / "repos" / "org_repo"
+        for file in files:
+            (repo / file).parent.mkdir(parents=True, exist_ok=True)
+            (repo / file).write_text("x = 1\n" if file.endswith("py") else "")
+        with GitRepo.init(repo) as git:
+            sha = git.index.commit("made").hexsha
+        folders = {repo, *(parent for file in files for parent in (repo / file).parents)}
+        for folder in folders:
+            if folder.is_relative_to(repo):
+                shut = folder / ".git/objects/shut"
+                shut.mkdir(parents=True)
+                (shut / "in_git.py").touch()
+                lock(shut, 0)
+        config = HubConfig(storage=StorageConfig(data_dir=tmp_path))
+        assert self._ingest(config, repo, sha) == ([], [])

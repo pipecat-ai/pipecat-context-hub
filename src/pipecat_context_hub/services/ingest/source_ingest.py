@@ -54,7 +54,6 @@ logger = logging.getLogger(__name__)
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
         "__pycache__",
-        ".git",
         "tests",
         "test",
         ".mypy_cache",
@@ -69,7 +68,6 @@ _TS_SKIP_DIRS: frozenset[str] = frozenset(
         "node_modules",
         "dist",
         "build",
-        ".git",
         "tests",
         "test",
         "__tests__",

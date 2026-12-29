@@ -71,7 +71,6 @@ _CODE_EXTENSIONS: frozenset[str] = frozenset(
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
         "__pycache__",
-        ".git",
         "node_modules",
         ".venv",
         "venv",

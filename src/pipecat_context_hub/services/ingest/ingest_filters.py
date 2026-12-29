@@ -98,7 +98,11 @@ Unlisted = dict[Path, OSError]
 
 
 def list_dir(directory: Path, unlisted: Unlisted | None = None) -> list[Path]:
-    """The entries of *directory*, sorted.
+    """The entries of *directory* except ``.git``, sorted.
+
+    No commit can hold a path with that name, so whatever has it is git's own: the
+    repository of the clone, or the link of a submodule. Git also changes it at any time,
+    with the garbage collection that a fetch leaves running.
 
     A directory that cannot be listed, and an entry that cannot be looked at, is added to
     *unlisted* and left out. Without *unlisted* the ``OSError`` is raised.
@@ -118,6 +122,8 @@ def list_dir(directory: Path, unlisted: Unlisted | None = None) -> list[Path]:
         unlisted[directory] = exc
         return entries
     for name in names:
+        if name == ".git":
+            continue
         path = directory / name
         try:
             os.lstat(path)
@@ -136,7 +142,7 @@ def walk(
     *,
     skip: Callable[[Path], bool] = lambda _: False,
 ) -> list[Path]:
-    """Everything under *directory*, sorted, as ``sorted(directory.rglob("*"))`` gives it.
+    """Everything under *directory* except ``.git``, sorted, as ``rglob("*")`` finds it.
 
     It enters real directories only (``is_plain_dir``), and none that *skip* names, so one
     that nobody would read is not reported either. See ``list_dir`` for *unlisted*.
