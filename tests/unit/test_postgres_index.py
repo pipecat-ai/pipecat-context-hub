@@ -884,6 +884,46 @@ class TestBuilds:
             _keyword(search, "text")
         assert _ids(_keyword(index, "text")) == ["a"]
 
+    @pytest.mark.parametrize("read", ["keyword_search", "vector_search"])
+    def test_a_search_that_waited_too_long_for_a_connection(
+        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch, read: str
+    ) -> None:
+        """It starts no query with the connection that it then gets, for its first read (which
+        build is live) as for the next ones. A lookup has no such limit."""
+        _publish(storage, [_make_record("a", "text")])
+        monkeypatch.setattr(pg, "_SEARCH_TIMEOUT_SECS", 0.2)
+        index = serving()
+        started = index.snapshot()
+        query = IndexQuery(query_text="text", query_embedding=_random_embedding(0), limit=1)
+        lookup = IndexQuery(query_text="", filters={"chunk_id": "a"}, limit=1)
+        assert _ids(asyncio.run(started.keyword_search(lookup))) == ["a"]
+        connection = index._pool.connection
+        ran: list[str] = []
+
+        @contextlib.contextmanager
+        def late(*args: Any, **options: Any) -> Iterator[Any]:
+            time.sleep(0.3)
+            with connection(*args, **options) as conn:
+                execute = conn.execute
+
+                def recorded(text: Any, *more: Any) -> Any:
+                    ran.append(str(text))
+                    return execute(text, *more)
+
+                conn.execute = recorded
+                try:
+                    yield conn
+                finally:
+                    del conn.execute
+
+        monkeypatch.setattr(index._pool, "connection", late)
+        for search in (index.snapshot(), started):
+            with pytest.raises(IndexUnavailableError, match="took too long"):
+                asyncio.run(getattr(search, read)(query))
+        assert ran == []
+        assert _ids(asyncio.run(started.keyword_search(lookup))) == ["a"]
+        assert len(ran) == 1
+
     @pytest.mark.parametrize("query", ["SELECT private_name FROM pg_class", "SELECT 1/0"])
     def test_no_database_error_is_quoted_to_a_client(
         self, storage: StorageConfig, query: str, caplog: pytest.LogCaptureFixture

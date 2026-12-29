@@ -1217,15 +1217,18 @@ class _Snapshot:
         return await self._search(read)
 
     async def _search(self, read: Callable[[], list[IndexResult]]) -> list[IndexResult]:
-        """Run *read* on one of the threads for searches, unless this search took too long."""
+        """Run *read* on one of the threads for searches. It starts no query once this search
+        took too long."""
         if self._deadline is None:
             self._deadline = time.monotonic() + _SEARCH_TIMEOUT_SECS
         deadline = self._deadline
 
         def in_time() -> list[IndexResult]:
-            if time.monotonic() > deadline:
-                raise IndexUnavailableError(_TOO_SLOW)
-            return read()
+            token = _DEADLINE.set(deadline)
+            try:
+                return read()
+            finally:
+                _DEADLINE.reset(token)
 
         try:
             running = asyncio.get_running_loop().run_in_executor(self.index._searches, in_time)
@@ -1237,6 +1240,14 @@ class _Snapshot:
 # The tool call, or the block of reads, that this code runs in. Threads and tasks that
 # are started with a copy of the context share its snapshot.
 _CALL: ContextVar[_Snapshot | None] = ContextVar("pipecat_hub_postgres_call", default=None)
+# When the search that this thread works for has to end, on the monotonic clock.
+_DEADLINE: ContextVar[float | None] = ContextVar("pipecat_hub_postgres_deadline", default=None)
+
+
+def _require_time_left() -> None:
+    deadline = _DEADLINE.get()
+    if deadline is not None and time.monotonic() > deadline:
+        raise IndexUnavailableError(_TOO_SLOW)
 
 
 class PostgresServingIndex:
@@ -1333,8 +1344,10 @@ class PostgresServingIndex:
     def _with_connection(self, work: Callable[[_Conn], _T]) -> _T:
         if self._closed:
             raise IndexUnavailableError(_CLOSED)
+        _require_time_left()
         try:
             with self._pool.connection() as conn:
+                _require_time_left()  # the wait for a connection can be long
                 return work(conn)
         except psycopg.errors.UndefinedTable as exc:
             # Two refreshes finished during one search, so its build is gone.

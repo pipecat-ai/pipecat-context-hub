@@ -76,7 +76,8 @@ shared hub is hosted are not.
   stays on it, for the deprecation map too. It needs neither the refresh lock nor reopening. A
   one-shot command and an export stay on one build for all their reads.
 - **Slow searches** cannot block other calls. A read stops after 8 seconds unless Postgres sets
-  another limit, a search starts no read after 15 seconds, and searches together use at most six
+  another limit, a search starts no query after 15 seconds, also when it waited for a
+  connection until then, and searches together use at most six
   of the eight connections.
 - **A connection lost during the last commit** can mean that the new index is live, or not. The
   error says so, and that `status` shows which.
