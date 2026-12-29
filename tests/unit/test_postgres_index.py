@@ -598,6 +598,26 @@ class TestBuilds:
         assert store.get_index_stats()["total"] == 0
         store.close()
 
+    def test_tables_of_an_older_format_are_replaced(
+        self, storage: StorageConfig, serving: Any, database: str
+    ) -> None:
+        """Up to format 2, the database chose the numbers of the builds."""
+        pg.PostgresIndexStore(storage).close()
+        with psycopg.connect(database, autocommit=True) as conn:
+            conn.execute("DELETE FROM pipecat_hub.build")
+            conn.execute("ALTER TABLE pipecat_hub.build ALTER id ADD GENERATED ALWAYS AS IDENTITY")
+            conn.execute(
+                "INSERT INTO pipecat_hub.build (address, format, published_at)"
+                " VALUES ('local', 2, now())"
+            )
+            conn.execute("INSERT INTO pipecat_hub.live VALUES ('local', 1)")
+            assert "holds no index yet" in serving().unavailable_reason()
+            for text in ("a", "b"):
+                _publish(storage, [_make_record(text, "text")])
+            assert _ids(_keyword(serving(), "text")) == ["a", "b"]
+            old = conn.execute("SELECT FROM pipecat_hub.build WHERE id = 1").fetchall()
+        assert old == []
+
     def test_lost_connection(self, storage: StorageConfig, serving: Any, database: str) -> None:
         _publish(storage, [_make_record("old", "text")])
         index = serving()
@@ -644,13 +664,22 @@ class TestBuilds:
         assert reads - {"rows", "shared_rows"} == {read.split(":")[0] for read in _READS}
 
     def test_database_made_anew(self, storage: StorageConfig, serving: Any, database: str) -> None:
-        """Its builds are numbered from 1 again, which must not pass for the old ones."""
+        """Its builds must not pass for the old ones: not in a call that began before, nor
+        for the counts that are kept."""
         _publish(storage, [_make_record("a", "text"), _make_record("b", "text")])
         index = serving()
         assert index.get_index_stats()["total"] == 2
-        with psycopg.connect(database, autocommit=True) as conn:
-            conn.execute("DROP SCHEMA pipecat_hub CASCADE")
-        _publish(storage, [_make_record("c", "text")])
+        counts = dict(index._counts)
+        with index.one_call():
+            assert index.vector_count() == 2
+            with psycopg.connect(database, autocommit=True) as conn:
+                conn.execute("DROP SCHEMA pipecat_hub CASCADE")
+            _publish(storage, [_make_record("c", "text")])
+            for read in _READS.values():
+                index._counts.clear()
+                with pytest.raises(IndexUnavailableError, match="replaced during this call"):
+                    read(index)
+        index._counts.update(counts)
         assert index.unavailable_reason() is None
         assert index.get_index_stats()["total"] == 1
 
@@ -889,7 +918,9 @@ class TestBuilds:
             return int(row[0])
 
         with psycopg.connect(database) as reader:  # a long read of the oldest build
-            reader.execute("SELECT count(*) FROM pipecat_hub.chunk_1")
+            oldest = reader.execute("SELECT previous FROM pipecat_hub.live").fetchone()
+            assert oldest is not None
+            reader.execute(f"SELECT count(*) FROM pipecat_hub.chunk_{oldest[0]}")
             _publish(storage, [_make_record("c", "text")])
             assert "could not be deleted yet" in caplog.text
             assert _ids(_keyword(serving(), "text")) == ["a", "b", "c"]
@@ -1710,7 +1741,9 @@ class TestWhatARefreshPublishes:
             assert world.dump() == (([], {}) if reset else before)
             world.rewind(live)
             store.close()
-            builds = world.admin.execute("SELECT id FROM pipecat_hub.build ORDER BY id").fetchall()
+            builds = world.admin.execute(
+                "SELECT id FROM pipecat_hub.build ORDER BY created_at"
+            ).fetchall()
             assert builds == [(live,), (store._reader.build,)]
 
     @pytest.mark.parametrize("empty", [False, True])

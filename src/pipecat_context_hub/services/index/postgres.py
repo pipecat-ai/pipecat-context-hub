@@ -26,6 +26,7 @@ import ipaddress
 import json
 import logging
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -33,7 +34,6 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
-from datetime import datetime
 from typing import Any, TypeVar
 
 import psycopg
@@ -66,7 +66,7 @@ _Conn = psycopg.Connection[tuple[Any, ...]]
 
 # Bump when the tables of a build change shape: a build with another number is
 # not read, and the next `refresh` replaces it.
-_FORMAT = 2
+_FORMAT = 3
 # The one address a local hub reads and writes. A column rather than an
 # assumption, so that one database can later hold several versions.
 _ADDRESS = "local"
@@ -106,7 +106,7 @@ _LIMITS = (
 
 _SETUP = (
     """CREATE TABLE IF NOT EXISTS pipecat_hub.build (
-        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        id bigint PRIMARY KEY,
         address text NOT NULL,
         format int NOT NULL,
         created_at timestamptz NOT NULL DEFAULT now(),
@@ -427,11 +427,8 @@ class _BuildReader:
         pgvector: str,
         run: Callable[[sql.Composed, Sequence[Any]], list[tuple[Any, ...]]],
         tokenizer: _Tokenizer,
-        published_at: datetime | None = None,
     ) -> None:
         self.build = build
-        #: Tells builds apart that have the same number, as when the database was made anew.
-        self.version = (build, published_at)
         self._execute = run
         self._tokenizer = tokenizer
         self._tables = _names(build)
@@ -681,14 +678,14 @@ _UNSAFE_OBJECTS = (
 )
 
 
-def _live_build(conn: _Conn) -> tuple[int, datetime, str] | None:
-    """The live build, when it was published, and the schema that holds pgvector. None when
-    there is no build that this version can read."""
+def _live_build(conn: _Conn) -> tuple[int, str] | None:
+    """The live build and the schema that holds pgvector. None when there is no build that
+    this version can read."""
     try:
         row = conn.execute(
             # Without pgvector, a schema where nobody can put another `vector`.
             sql.SQL(
-                "SELECT b.id, b.published_at, coalesce(({}), 'pg_catalog')"
+                "SELECT b.id, coalesce(({}), 'pg_catalog')"
                 " FROM pipecat_hub.live l JOIN pipecat_hub.build b ON b.id = l.build"
                 " WHERE l.address = %s AND b.format = %s"
             ).format(_PGVECTOR_SCHEMA),
@@ -696,7 +693,7 @@ def _live_build(conn: _Conn) -> tuple[int, datetime, str] | None:
         ).fetchone()
     except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
         return None  # nothing was ever written here
-    return None if row is None else (int(row[0]), row[1], str(row[2]))
+    return None if row is None else (int(row[0]), str(row[1]))
 
 
 def _configure(conn: _Conn) -> None:
@@ -793,9 +790,7 @@ class PostgresIndexStore:
         # What a source goes back to when this refresh does not complete it. After
         # `--reset-index` that is nothing: the new index lacks it.
         self._fallback = (
-            None
-            if live is None
-            else _BuildReader(live[0], pgvector, self._run, self._tokenizer, live[1])
+            None if live is None else _BuildReader(live[0], pgvector, self._run, self._tokenizer)
         )
         build = self._create(None if live is None else live[0], pgvector)
         self._reader = _BuildReader(build, pgvector, self._run, self._tokenizer)
@@ -844,14 +839,17 @@ class PostgresIndexStore:
 
     def _create(self, source: int | None, pgvector: str) -> int:
         conn = self._conn
+        # A number that no other build ever has, not even one of a schema that was dropped or
+        # of a restored backup. So a read by number finds that build or nothing.
+        build = secrets.randbits(63)
+        tables = _names(build)
         with conn.transaction():
-            row = conn.execute(
-                "INSERT INTO pipecat_hub.build (address, format) VALUES (%s, %s) RETURNING id",
-                (_ADDRESS, _FORMAT),
-            ).fetchone()
-            assert row is not None  # nosec B101 - INSERT ... RETURNING returns its row
-            build = int(row[0])
-            tables = _names(build)
+            conn.execute(
+                # Format 2 and older made `id` an identity column.
+                "INSERT INTO pipecat_hub.build (id, address, format) OVERRIDING SYSTEM VALUE"
+                " VALUES (%s, %s, %s)",
+                (build, _ADDRESS, _FORMAT),
+            )
             for statement in _BUILD_TABLES:
                 conn.execute(sql.SQL(statement).format(pgvector=sql.Identifier(pgvector), **tables))
             if source is not None:
@@ -1368,8 +1366,7 @@ class PostgresServingIndex:
         live = self._with_connection(_live_build)
         if live is None:
             raise _not_built(self.location)
-        build, published_at, pgvector = live
-        return _BuildReader(build, pgvector, self._run, self._tokenizer, published_at)
+        return _BuildReader(*live, self._run, self._tokenizer)
 
     def snapshot(self) -> _Snapshot:
         call = _CALL.get()
@@ -1408,8 +1405,8 @@ class PostgresServingIndex:
         reader = self._live_reader()
         with self._lock:
             cached = self._counts.get(name)
-        if cached is None or cached[0] != reader.version:
-            cached = (reader.version, count(reader))
+        if cached is None or cached[0] != reader.build:
+            cached = (reader.build, count(reader))
             with self._lock:
                 self._counts[name] = cached
         result: dict[str, _V] = copy.deepcopy(cached[1])
