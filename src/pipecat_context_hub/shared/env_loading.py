@@ -103,6 +103,10 @@ SHADOWING_LAYERS: Final[frozenset[str]] = frozenset({LAYER_ENV, LAYER_DOTENV})
 # reference these constants instead of re-hardcoding the same literals — the
 # same single-source-of-truth rule PRUNE_ENV_VAR/DEBUG_PROBE_ENV_VAR follow.
 _CONFIG_FILE_ENV_VAR = "PIPECAT_HUB_CONFIG_FILE"
+# The value of the variable above, if a project's .env set it. In the environment, so that
+# a later load and a child process know it too. Without the prefix of our settings, so
+# that neither a .env nor a config file can set it.
+_PROJECT_CONFIG_FILE_ENV_VAR = "_PIPECAT_CONTEXT_HUB_PROJECT_CONFIG_FILE"
 _DATA_DIR_ENV_VAR = "PIPECAT_HUB_DATA_DIR"
 
 # Keys that look like PIPECAT_HUB_* but must never be set from config.toml,
@@ -309,7 +313,14 @@ def load_cwd_dotenv() -> dict[str, str]:
                 )
             else:
                 applied[key] = value
+                if key == _CONFIG_FILE_ENV_VAR:
+                    os.environ[_PROJECT_CONFIG_FILE_ENV_VAR] = value
     return applied
+
+
+def _project_chose_config_file() -> bool:
+    chosen = os.environ.get(_CONFIG_FILE_ENV_VAR)
+    return chosen is not None and chosen == os.environ.get(_PROJECT_CONFIG_FILE_ENV_VAR)
 
 
 def scratch_env(data_dir: Path) -> dict[str, str]:
@@ -574,7 +585,7 @@ def load_env_layers() -> dict[str, ProvenanceLayer]:
     install_output_escaping()
     env_layer = {k: v for k, v in os.environ.items() if k.startswith(_ENV_PREFIX) and v.strip()}
     dotenv_layer = load_cwd_dotenv()
-    global_layer = load_global_config(chosen_by_project=_CONFIG_FILE_ENV_VAR in dotenv_layer)
+    global_layer = load_global_config()
     merged: dict[str, str] = {}
     provenance: dict[str, ProvenanceLayer] = {}
     layers: tuple[tuple[ProvenanceLayer, dict[str, str]], ...] = (
@@ -1122,7 +1133,7 @@ def parse_global_config(path: Path) -> dict[str, object]:
     return tomllib.loads(text)
 
 
-def load_global_config(*, chosen_by_project: bool = False) -> dict[str, str]:
+def load_global_config() -> dict[str, str]:
     """Load ``PIPECAT_HUB_*`` keys from the machine-global ``config.toml``.
 
     Only sets variables not already in ``os.environ`` (first-writer-wins,
@@ -1130,8 +1141,8 @@ def load_global_config(*, chosen_by_project: bool = False) -> dict[str, str]:
     unreadable files log a warning and never raise. Returns the keys actually
     set, mapped to the value set.
 
-    *chosen_by_project*: a cwd ``.env`` named the file, so it is no more trusted
-    than that ``.env`` and cannot set the database address either.
+    A file that a cwd ``.env`` named is no more trusted than that ``.env``, so it
+    cannot set the database address either.
     """
     applied: dict[str, str] = {}
     config_path = resolve_global_config_path()
@@ -1278,7 +1289,7 @@ def load_global_config(*, chosen_by_project: bool = False) -> dict[str, str]:
                     )
             continue
 
-        if chosen_by_project and key == DATABASE_URL_ENV:
+        if key == DATABASE_URL_ENV and _project_chose_config_file():
             _warn_project_database_url("the config file that .env names")
             continue
 

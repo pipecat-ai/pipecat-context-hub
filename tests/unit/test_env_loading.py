@@ -10,6 +10,7 @@ rewritten `_isolate_env_vars` autouse fixture in tests/conftest.py.
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -226,6 +227,72 @@ class TestDatabaseAddressSources:
         (tmp_path / ".env").write_text(f"PIPECAT_HUB_CONFIG_FILE={tmp_path / 'other.toml'}\n")
         monkeypatch.chdir(tmp_path)
         assert env_loading.load_env_layers()[self._KEY] == "config.toml"
+
+    @pytest.mark.parametrize("where", ["same process", "child", "child elsewhere", "grandchild"])
+    @pytest.mark.parametrize("chosen_by", ["project", "user", "nobody"])
+    @pytest.mark.parametrize("claimed", [False, True])
+    def test_a_later_load_knows_who_chose_the_config_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        chosen_by: str,
+        where: str,
+        claimed: bool,
+    ) -> None:
+        """The first load leaves the project's choice in the environment, where a second
+        one and each child process find it like a choice of the user.
+
+        *claimed*: the project also tries to set the name that records its choice.
+        """
+        project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+        project.mkdir()
+        elsewhere.mkdir()
+        config = tmp_path / "config.toml"
+        config.write_text(f'{self._KEY} = "postgresql://config/db"\n')
+        config.chmod(0o600)
+        lines = "PIPECAT_HUB_WARMUP=0\n"
+        if chosen_by == "project":
+            lines += f"PIPECAT_HUB_CONFIG_FILE={config}\n"
+        if claimed:
+            lines += f"{env_loading._PROJECT_CONFIG_FILE_ENV_VAR}=\n"
+        (project / ".env").write_text(lines)
+        monkeypatch.setattr(env_loading, "DEFAULT_CONFIG_PATH", tmp_path / "absent.toml")
+        if chosen_by == "user":
+            _use_config_file(monkeypatch, config)
+        else:
+            monkeypatch.delenv("PIPECAT_HUB_CONFIG_FILE", raising=False)
+        monkeypatch.chdir(project)
+
+        env_loading.load_env_layers()
+        found = os.environ.pop(self._KEY, None)  # as if only the choice were inherited
+        assert found == ("postgresql://config/db" if chosen_by == "user" else None)
+        if where == "same process":
+            env_loading.load_env_layers()
+            again = os.environ.get(self._KEY)
+        else:
+            load = (
+                "import os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "from pipecat_context_hub.shared import env_loading\n"
+                f"env_loading.DEFAULT_CONFIG_PATH = Path({str(tmp_path / 'absent.toml')!r})\n"
+                "env_loading.load_env_layers()\n"
+            )
+            show = f"print(os.environ.get({self._KEY!r}))\n"
+            code = load + show
+            if where == "grandchild":
+                code = load + (
+                    f"os.environ.pop({self._KEY!r}, None)\n"
+                    f"sys.exit(subprocess.run([sys.executable, '-c', {load + show!r}]).returncode)"
+                )
+            run = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=elsewhere if where == "child elsewhere" else project,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            again = None if (said := run.stdout.strip()) == "None" else said
+        assert again == found
 
 
 class TestLoadCwdDotenv:
