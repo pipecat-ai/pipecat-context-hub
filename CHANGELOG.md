@@ -50,9 +50,11 @@ This changelog retains repository and Context Hub package history.
   calls it only from its HTTP server and HTTP clients, which the hub never uses.
 
 ### Fixed
-- **`refresh` reports a README or a docs file of a repo that it cannot read.** It was left out of
-  the index without a word, and the repo counted as up to date. It is now an error of that repo,
-  which the next `refresh` indexes again.
+- **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
+  The file, or the Pipecat version that it names, was left out of the index without a word, and the
+  repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes
+  again. A dependency file with valid TOML or JSON of an unexpected shape no longer stops the
+  `refresh`.
 - **On Windows, `repos add` and `repos remove` edit the list that is in use** when `config.toml`
   spells `PIPECAT_HUB_EXTRA_REPOS` in another case. They added a second key before, and one of the
   two was ignored. If a file has both, the first counts, and a warning names the other.

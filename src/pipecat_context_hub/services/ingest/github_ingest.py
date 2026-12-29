@@ -801,16 +801,17 @@ def _build_readme_chunk(
     )
 
 
+# The three parsers below raise ``OSError`` if the file cannot be read: a retry can
+# help. One that is malformed has no version, because a retry finds the same.
 def _parse_pipecat_version_from_pyproject(path: Path) -> str | None:
     """Extract pipecat-ai version constraint from pyproject.toml."""
     import tomllib
 
+    raw = path.read_bytes()
     try:
-        with open(path, "rb") as f:
-            data = tomllib.load(f)
+        deps = list(tomllib.loads(raw.decode("utf-8")).get("project", {}).get("dependencies", []))
     except Exception:
         return None
-    deps = data.get("project", {}).get("dependencies", [])
     for dep_str in deps:
         try:
             from packaging.requirements import InvalidRequirement, Requirement
@@ -827,11 +828,7 @@ def _parse_pipecat_version_from_requirements(path: Path) -> str | None:
     """Extract pipecat-ai version constraint from requirements.txt."""
     from packaging.requirements import InvalidRequirement, Requirement
 
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
-        return None
-    for line in lines:
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or line.startswith("-"):
             continue
@@ -848,15 +845,15 @@ def _parse_pipecat_version_from_package_json(path: Path) -> str | None:
     """Extract @pipecat-ai/client-js version from package.json."""
     import json as _json
 
+    text = path.read_text(encoding="utf-8", errors="replace")
     try:
-        data = _json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        data = _json.loads(text)
+        for section in ("dependencies", "devDependencies"):
+            version = data.get(section, {}).get("@pipecat-ai/client-js")
+            if version:
+                return str(version)
     except Exception:
         return None
-    for section in ("dependencies", "devDependencies"):
-        deps = data.get(section, {})
-        version = deps.get("@pipecat-ai/client-js")
-        if version:
-            return str(version)
     return None
 
 
@@ -875,7 +872,8 @@ def _extract_pipecat_version(example_dir: Path, repo_root: Path) -> str | None:
     """Walk upward from example_dir looking for pipecat-ai dependency.
 
     Checks pyproject.toml, requirements.txt, and package.json at each level.
-    Returns the version constraint string or None.
+    Returns the version constraint string or None. Raises ``OSError`` if one of
+    them cannot be read.
     """
     resolved_root = repo_root.resolve()
     current = example_dir
@@ -1180,6 +1178,15 @@ class GitHubRepoIngester:
             if chunk_version:
                 logger.debug("Framework version from git tag: %s", chunk_version)
 
+        def version_in(directory: Path) -> str | None:
+            try:
+                return _extract_pipecat_version(directory, repo_path)
+            except OSError as exc:
+                error = f"Error reading the Pipecat version of {repo_slug}: {exc}"
+                if error not in errors:  # a file further up is read for each example
+                    errors.append(error)
+                return None
+
         is_root_fallback = repo_path in example_dirs
         duplicate_files_skipped = 0
 
@@ -1199,7 +1206,7 @@ class GitHubRepoIngester:
             if is_framework:
                 ex_version = chunk_version
             else:
-                ex_version = _extract_pipecat_version(ex_dir, repo_path)
+                ex_version = version_in(ex_dir)
 
             # When the repo root IS the example, skip top-level non-source
             # dirs (tests/, docs/, .github/, …) to avoid polluting example
@@ -1335,9 +1342,7 @@ class GitHubRepoIngester:
             # `framework_checkout_version` is None) rather than
             # `framework_checkout_version` directly, so a None checkout
             # version doesn't leave root-level framework files unversioned.
-            root_version = (
-                chunk_version if is_framework else _extract_pipecat_version(repo_path, repo_path)
-            )
+            root_version = chunk_version if is_framework else version_in(repo_path)
 
             root_files = _iter_root_level_code_files(repo_path)
             for code_file in root_files:

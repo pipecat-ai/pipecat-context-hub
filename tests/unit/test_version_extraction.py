@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import UTC
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from pipecat_context_hub.services.ingest.github_ingest import (
     _extract_pipecat_version,
@@ -61,9 +65,6 @@ class TestParsePyproject:
         pyproject.write_text('[project]\nname = "monorepo-root"\ndependencies = []\n')
         assert _parse_pipecat_version_from_pyproject(pyproject) is None
 
-    def test_missing_file(self, tmp_path: Path) -> None:
-        assert _parse_pipecat_version_from_pyproject(tmp_path / "nonexistent.toml") is None
-
 
 class TestParseRequirements:
     """Test _parse_pipecat_version_from_requirements."""
@@ -94,9 +95,6 @@ class TestParseRequirements:
         reqs.write_text("-r base.txt\npipecat-ai>=0.0.100\n")
         assert _parse_pipecat_version_from_requirements(reqs) == ">=0.0.100"
 
-    def test_missing_file(self, tmp_path: Path) -> None:
-        assert _parse_pipecat_version_from_requirements(tmp_path / "nope.txt") is None
-
 
 class TestParsePackageJson:
     """Test _parse_pipecat_version_from_package_json."""
@@ -116,8 +114,61 @@ class TestParsePackageJson:
         pkg.write_text(json.dumps({"dependencies": {"react": "^18.0.0"}}))
         assert _parse_pipecat_version_from_package_json(pkg) is None
 
-    def test_missing_file(self, tmp_path: Path) -> None:
-        assert _parse_pipecat_version_from_package_json(tmp_path / "nope.json") is None
+
+class TestUnusableFile:
+    """A file that cannot be read is an error, because a retry can help. A malformed one
+    has no version."""
+
+    @pytest.mark.parametrize(
+        ("parse", "name", "malformed"),
+        [
+            (
+                _parse_pipecat_version_from_pyproject,
+                "pyproject.toml",
+                [
+                    b"[project",
+                    b"\xff",
+                    b"project = 1",
+                    b"[project]\ndependencies = 1",
+                    b"[project]\ndependencies = [1]",
+                ],
+            ),
+            (
+                _parse_pipecat_version_from_requirements,
+                "requirements.txt",
+                [b"\xff", b"pipecat-ai >>1"],
+            ),
+            (
+                _parse_pipecat_version_from_package_json,
+                "package.json",
+                [b"{", b"\xff", b"[]", b'{"dependencies": []}', b'{"devDependencies": 1}'],
+            ),
+        ],
+        ids=["pyproject", "requirements", "package.json"],
+    )
+    def test_each_parser(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        parse: Callable[[Path], str | None],
+        name: str,
+        malformed: list[bytes],
+    ) -> None:
+        path = tmp_path / name
+        for content in malformed:
+            path.write_bytes(content)
+            assert parse(path) is None, content
+            assert _extract_pipecat_version(tmp_path, tmp_path) is None, content
+
+        def fail(*_: Any, **__: Any) -> Any:
+            raise OSError("disk error")
+
+        monkeypatch.setattr(Path, "open", fail)
+        monkeypatch.setattr("io.open", fail)
+        with pytest.raises(OSError, match="disk error"):
+            parse(path)
+        with pytest.raises(OSError, match="disk error"):
+            _extract_pipecat_version(tmp_path, tmp_path)
 
 
 class TestExtractPipecatVersion:

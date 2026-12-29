@@ -184,7 +184,13 @@ class SourceIngester:
             )
 
         # 3. Get commit SHA
-        commit_sha = _get_commit_sha(clone_dir)
+        try:
+            commit_sha = GitRepo(str(clone_dir)).head.commit.hexsha
+        except Exception as exc:
+            return IngestResult(
+                source=f"source:{self._repo_slug}",
+                errors=[f"Error reading the commit of {self._repo_slug}: {exc}"],
+            )
 
         now = datetime.now(tz=UTC)
 
@@ -472,14 +478,6 @@ class SourceIngester:
             errors=errors,
             duration_seconds=duration,
         )
-
-
-def _get_commit_sha(clone_dir: Path) -> str:
-    """Get HEAD commit SHA from git repo."""
-    try:
-        return GitRepo(str(clone_dir)).head.commit.hexsha
-    except Exception:
-        return "unknown"
 
 
 def _find_python_files(src_dir: Path) -> list[Path]:

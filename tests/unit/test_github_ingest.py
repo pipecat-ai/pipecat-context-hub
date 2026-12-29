@@ -1089,6 +1089,44 @@ class TestGitHubRepoIngester:
 
         assert [e for e in result.errors if "README" in e and "disk error" in e]
 
+    @pytest.mark.parametrize("layout", ["examples/a/bot.py", "a/bot.py"])
+    @pytest.mark.parametrize("name", ["pyproject.toml", "requirements.txt", "package.json"])
+    async def test_a_dependency_file_that_cannot_be_read_is_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, layout: str
+    ):
+        """Without one, the refresh would record the repo as complete without its version.
+
+        The file at the root is read for each example, and is one error."""
+        code = "from pipecat.pipeline.pipeline import Pipeline\n\nPipeline([])\n"
+        repo_dir = _create_fake_repo(
+            tmp_path / "data" / "repos",
+            "test-org_test-repo",
+            {name: "", layout: code, layout.replace("a/", "b/"): code, "main.py": code},
+        )
+        read_bytes, read_text = Path.read_bytes, Path.read_text
+
+        def failing(read):
+            def wrapped(path: Path, *args, **kwargs):
+                if path.name == name:
+                    raise OSError("disk error")
+                return read(path, *args, **kwargs)
+
+            return wrapped
+
+        monkeypatch.setattr(Path, "read_bytes", failing(read_bytes))
+        monkeypatch.setattr(Path, "read_text", failing(read_text))
+        ingester = GitHubRepoIngester(self._make_config(tmp_path), _make_mock_writer())
+        from git import Repo as GitRepo
+
+        sha = GitRepo(str(repo_dir)).head.commit.hexsha
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, sha, None)
+        ):
+            result = await ingester.ingest()
+
+        about = [error for error in result.errors if "Pipecat version" in error]
+        assert about == ["Error reading the Pipecat version of test-org/test-repo: disk error"]
+
     async def test_ingest_upsert_failure_is_reported_as_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
