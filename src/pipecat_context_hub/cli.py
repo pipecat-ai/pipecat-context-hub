@@ -1602,9 +1602,11 @@ def refresh(
     preflight_recovered_repos: set[str] = set()
     # Captured on success so the main clone loop below can reuse it for the
     # framework repo instead of repeating an identical clone_or_fetch call —
-    # see the reuse site further down. None when the pre-flight didn't run,
-    # didn't complete, or --reset-index will invalidate the checkout anyway.
+    # see the reuse site further down. None when the pre-flight didn't run or
+    # didn't complete.
     preflight_clone_result: CloneResult | None = None
+    # With Postgres storage `--reset-index` deletes nothing in the data dir.
+    reset_deletes_clones = reset_index and config.storage.database_url is None
     if fw_pin_is_concrete and _FRAMEWORK_REPO in config.sources.effective_repos:
         preflight_github = GitHubRepoIngester(config, _PinPreflightWriter())
         try:
@@ -1702,7 +1704,7 @@ def refresh(
     # deleted `data_dir/repos` (and with it that repaired clone) between the
     # two — the main loop clones from scratch there, so nothing was recovered
     # as far as this run's final state is concerned.
-    if preflight_recovered_repos and not reset_index:
+    if preflight_recovered_repos and not reset_deletes_clones:
         github.recovered_repos.update(preflight_recovered_repos)
 
     @dataclass
@@ -1925,12 +1927,10 @@ def refresh(
                 if (
                     repo_slug == framework_slug
                     and preflight_clone_result is not None
-                    and not reset_index
+                    and not reset_deletes_clones
                 ):
                     # The pre-flight above already cloned/fetched and resolved
-                    # this exact tag; --reset-index invalidates that checkout
-                    # (storage was deleted since), so it only reuses it here
-                    # when the index wasn't reset.
+                    # this exact tag, and the clone is still there.
                     clone = preflight_clone_result
                 else:
                     clone = await asyncio.to_thread(

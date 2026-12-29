@@ -2297,6 +2297,26 @@ class TestWhatARefreshPublishes:
         world.patch.setattr(pg.PostgresServingIndex, "close", close)
         assert served == [True] * searchable
 
+    @pytest.mark.parametrize("reset", [False, True])
+    def test_a_pinned_framework_is_fetched_once(self, world: _World, reset: bool) -> None:
+        """A reset leaves the clones alone, so a second fetch could only fail."""
+        world.start()
+        world.online = dict.fromkeys(_LIVE_SOURCES, _NEW)
+        clone = GitHubRepoIngester.clone_or_fetch
+        fetched: list[str] = []
+
+        def once(self: GitHubRepoIngester, slug: str, *args: Any, **options: Any) -> CloneResult:
+            fetched.append(slug)
+            if fetched.count(slug) > 1:
+                raise OSError("offline")
+            return clone(self, slug, *args, **options)
+
+        world.patch.setattr(GitHubRepoIngester, "clone_or_fetch", once)
+        result = world.refresh("--framework-version", "v2.0.0", *["--reset-index"] * reset)
+        assert result.exit_code == 0, result.output
+        assert {record[1] for record in world.dump()[0]} == set(_LIVE_SOURCES)
+        assert fetched.count(_FRAMEWORK) == 1
+
     def test_a_reset_that_fails_keeps_only_what_is_wanted(self, world: _World) -> None:
         """The live index stays for the sake of a source that failed, not for one that is
         excluded or no longer configured by now, or that has no records there."""
