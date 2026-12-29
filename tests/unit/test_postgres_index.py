@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, NamedTuple
+from unittest.mock import MagicMock
 from urllib.parse import quote
 
 import pytest
@@ -2828,6 +2829,41 @@ class TestAddress:
         for private in ("10.1.2.3", "bob", ".pgpass"):
             assert private not in text
         assert "bob" in caplog.text
+
+    @pytest.mark.parametrize("where", ["connect", "execute"])
+    @pytest.mark.parametrize("kind", [psycopg.OperationalError, psycopg.errors.InvalidPassword])
+    def test_the_pool_logs_no_home_directory(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        where: str,
+        kind: type[Exception],
+    ) -> None:
+        """It logs what the driver says when a connection, or its setup, fails."""
+        password_file = Path.home() / ".pgpass"
+        error = kind(f'FATAL: no password for "bob" retrieved from file "{password_file}"')
+        conn = MagicMock()
+        first = iter([conn])
+
+        def connect(*_: Any, **__: Any) -> Any:
+            if (made := next(first, None)) is None and where == "connect":
+                raise error
+            return made or conn
+
+        conn.execute.side_effect = error
+        monkeypatch.setattr(psycopg.Connection, "connect", connect)
+        monkeypatch.setattr(pg, "_CONNECT_TIMEOUT_SECS", 1)
+        url = SecretStr("postgresql://bob@db/hub")
+        index = pg.PostgresServingIndex(StorageConfig(data_dir=tmp_path, database_url=url))
+        try:
+            assert "no connection within 1 seconds" in str(index.unavailable_reason())
+        finally:
+            index.close()
+        logged = [r.getMessage() for r in caplog.records if r.name == "psycopg.pool"]
+        assert any(f"~{os.sep}.pgpass" in message for message in logged), logged
+        assert str(Path.home()) not in caplog.text
+        assert error.sqlstate == kind.sqlstate  # type: ignore[attr-defined]
 
     def test_address_can_set_its_own_keepalives(self) -> None:
         options = pg._connect_options("postgresql://db/hub?keepalives_idle=5")

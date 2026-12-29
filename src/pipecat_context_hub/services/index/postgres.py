@@ -34,7 +34,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
-from typing import Any, TypeVar
+from typing import Any, Self, TypeVar
 
 import psycopg
 from psycopg import sql
@@ -242,6 +242,28 @@ def _connect_options(url: str) -> dict[str, Any]:
         "connect_timeout": _CONNECT_TIMEOUT_SECS,
         **{key: value for key, value in _KEEPALIVE.items() if key not in given},
     }
+
+
+@contextlib.contextmanager
+def _home_shortened() -> Iterator[None]:
+    """Shorten the home directory in the text of a driver error. It stays the same error.
+
+    The pool logs such errors itself, and one can name the user's password file.
+    """
+    try:
+        yield
+    except psycopg.Error as exc:
+        exc.args = (redact_home_in_text(str(exc)),)
+        raise
+
+
+class _Connection(psycopg.Connection[tuple[Any, ...]]):
+    """The class of every connection of the hub."""
+
+    @classmethod
+    def connect(cls, *args: Any, **options: Any) -> Self:
+        with _home_shortened():
+            return super().connect(*args, **options)
 
 
 def describe_database(url: str) -> str:
@@ -767,6 +789,7 @@ def _configure(conn: _Conn) -> None:
     conn.execute("SET join_collapse_limit = 1")
 
 
+@_home_shortened()
 def _configure_reader(conn: _Conn) -> None:
     _configure(conn)
     # Parallel hash joins take memory that all sessions share, 64 MB in a container by
@@ -797,7 +820,7 @@ class PostgresIndexStore:
         self._lock = threading.RLock()
         self._tokenizer = _Tokenizer()
         try:
-            self._conn: _Conn = psycopg.connect(url, **_connect_options(url))
+            self._conn: _Conn = _Connection.connect(url, **_connect_options(url))
         except psycopg.Error as exc:
             raise _unavailable(self.location, exc) from exc
         try:
@@ -1240,7 +1263,7 @@ class PostgresIndexStore:
             logger.warning(
                 "An old copy of the index could not be deleted yet (%s). "
                 "The next refresh tries again",
-                str(exc).strip(),
+                redact_home_in_text(str(exc).strip()),
             )
 
         with self._lock:
@@ -1382,8 +1405,9 @@ class PostgresServingIndex:
             max_workers=_SEARCH_CONNECTIONS, thread_name_prefix="hub-postgres-search"
         )
         # Opens on first use, and replaces connections that the server dropped.
-        self._pool: ConnectionPool[_Conn] = ConnectionPool(
+        self._pool: ConnectionPool[_Connection] = ConnectionPool(
             url,
+            connection_class=_Connection,
             min_size=0,
             max_size=_POOL_SIZE,
             open=False,
@@ -1397,7 +1421,7 @@ class PostgresServingIndex:
         )
         try:
             # Reports why a connection fails; the pool only says that it timed out.
-            psycopg.connect(url, connect_timeout=_CONNECT_TIMEOUT_SECS).close()
+            _Connection.connect(url, connect_timeout=_CONNECT_TIMEOUT_SECS).close()
         except psycopg.Error as exc:
             raise _unavailable(self.location, exc) from exc
         self._pool.open()
