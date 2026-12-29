@@ -48,6 +48,11 @@ shared hub is hosted are not.
 - **The number of a build is random** (63 bits), so no other build ever has it, not even after the
   schema was dropped and made anew or a backup was restored. A call that still reads the old one
   then fails with a request to retry; it can never read another build under the same number.
+- **A copy numbers its records anew**, from 1 without gaps, or after the highest id if they are taken
+  back into a build that has others. So an id is never higher than the number of records that its
+  build was given, and an index with higher ones is put right by the next refresh. Keeping the
+  distances between the old ids would not be enough: a record that replaces one of another source
+  keeps its place, so the ids of one source can lie as far apart as the whole build.
 - **The writer** (`PostgresIndexStore`) uses one connection that holds an advisory lock.
   It ignores the time limits that the role or the database sets, which are meant for readers.
 - **An interrupted refresh is not continued** (owner's decision, 2026-12-28). Sources that it had

@@ -558,6 +558,52 @@ class TestBuilds:
         assert builds == (2,)  # the live one and the one before it
         assert tables == (6,)
 
+    def test_ids_grow_only_with_the_records(self, storage: StorageConfig, database: str) -> None:
+        """One repo fails at every refresh while another one changes. The restored records
+        were numbered after the highest id, on top of the ids they had, so ids doubled."""
+
+        def repo(name: str, version: int) -> list[ChunkedRecord]:
+            return [_make_record(f"{name}{i}-{version}", "text", repo=name) for i in range(5)]
+
+        # The rows of the failing repo lie apart: some keep the place of another source's.
+        shared = [_make_record(f"shared{i}", "some text", repo="good") for i in range(3)]
+        _publish(storage, [*shared, *repo("good", 0), *repo("bad", 0)])
+        _publish(storage, [record.model_copy(update={"repo": "bad"}) for record in shared[::2]])
+        with psycopg.connect(database, autocommit=True) as conn:
+
+            def ids(build: int, repo: str = "%") -> list[tuple[str, int, int, int]]:
+                """Each record with its id in the three tables."""
+                return conn.execute(
+                    "SELECT DISTINCT c.chunk_id, c.id, v.id, p.id"
+                    f" FROM pipecat_hub.chunk_{build} c"
+                    f" LEFT JOIN pipecat_hub.vec_{build} v USING (id)"
+                    f" LEFT JOIN pipecat_hub.post_{build} p USING (id)"
+                    " WHERE c.repo LIKE %s ORDER BY c.id",
+                    (repo,),
+                ).fetchall()
+
+            def live() -> int:
+                row = conn.execute("SELECT build FROM pipecat_hub.live").fetchone()
+                assert row is not None
+                return int(row[0])
+
+            # As an index has them that was written before this was fixed.
+            for table in ("chunk", "vec", "post"):
+                conn.execute(f"UPDATE pipecat_hub.{table}_{live()} SET id = id + {2**62}")
+            order = [row[0] for row in ids(live(), "bad")]
+            for version in range(1, 70):
+                store = pg.PostgresIndexStore(storage)
+                asyncio.run(store.delete_by_repo("good"))
+                asyncio.run(store.upsert(repo("good", version)))
+                store.restore("bad", [], from_live=True)
+                store.publish()
+                store.close()
+                found = ids(live())
+                assert all(chunk == vec == post for _, chunk, vec, post in found)
+                assert [row[0] for row in ids(live(), "bad")] == order
+                # The records of the copy, those written, and those taken back.
+                assert max(row[1] for row in found) <= 13 + 5 + 7
+
     def test_a_search_stays_on_the_build_it_began_with(
         self, storage: StorageConfig, serving: Any
     ) -> None:

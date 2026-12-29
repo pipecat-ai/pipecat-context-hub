@@ -154,7 +154,13 @@ _BUILD_TABLES = (
         positions int[] NOT NULL,
         PRIMARY KEY (term, id) INCLUDE (tf))""",
 )
-_TABLES = ("chunk", "vec", "post")
+# What a copy of records takes from each table. The id comes first, because it is given anew.
+_COPIED = {
+    "chunk": _CHUNK_COLUMNS,
+    "vec": "id, filters, embedding",
+    "post": "id, term, tf, positions",
+}
+_TABLES = tuple(_COPIED)
 # How the vector half's post-filters match (`_apply_post_filters`): these are prefixes,
 # the others are members of a list.
 _PREFIX_FILTER_KEYS = ("path", "class_name", "module_path")
@@ -854,16 +860,42 @@ class PostgresIndexStore:
             for statement in _BUILD_TABLES:
                 conn.execute(sql.SQL(statement).format(pgvector=sql.Identifier(pgvector), **tables))
             if source is not None:
-                for name, old in _names(source).items():
-                    conn.execute(
-                        sql.SQL("INSERT INTO {} SELECT * FROM {}").format(tables[name], old)
-                    )
+                self._copy(source, build, sql.SQL("true"), [], after=0)
                 conn.execute(
                     "INSERT INTO pipecat_hub.metadata (build, key, value)"
                     " SELECT %s, key, value FROM pipecat_hub.metadata WHERE build = %s",
                     (build, source),
                 )
         return build
+
+    def _copy(
+        self, source: int, build: int, where: sql.SQL, params: list[Any], *, after: int
+    ) -> None:
+        """Copy the records that match *where* from the build *source* to *build*.
+
+        They keep their order and are numbered *after* + 1, + 2 and so on, whatever gaps
+        they had. So the ids of a build never exceed the records it was given, however many
+        refreshes came before.
+        """
+        old, new = _names(source), _names(build)
+        for name, columns in _COPIED.items():
+            self._conn.execute(
+                sql.SQL(
+                    "WITH number AS MATERIALIZED ("
+                    " SELECT id AS old, %s + row_number() OVER (ORDER BY id) AS new"
+                    " FROM {chunk} WHERE {where})"
+                    " INSERT INTO {to} ({columns}) SELECT number.new{others}"
+                    " FROM {table} t JOIN number ON number.old = t.id"
+                ).format(
+                    chunk=old["chunk"],
+                    where=where,
+                    to=new[name],
+                    columns=sql.SQL(columns),
+                    others=sql.SQL(columns.removeprefix("id")),
+                    table=old[name],
+                ),
+                [after, *params],
+            )
 
     def _drop(self, build: int) -> None:
         with self._conn.transaction():
@@ -1055,7 +1087,7 @@ class PostgresIndexStore:
         self, conn: _Conn, live: _BuildReader | None, repo: str | None, keys: list[str]
     ) -> None:
         where = sql.SQL("content_type = 'doc' AND repo IS NULL" if repo is None else "repo = %s")
-        params = [] if repo is None else [repo]
+        params: list[Any] = [] if repo is None else [repo]
         build = _names(self._reader.build)
         found = sql.SQL("SELECT id FROM {} WHERE {}").format(build["chunk"], where)
         self._delete_ids(conn, [row[0] for row in conn.execute(found, params)])
@@ -1070,28 +1102,8 @@ class PostgresIndexStore:
         )
         if live is None:
             return
-        old = _names(live.build)
-        # Numbered after every record here, in the same order.
-        offset = self._reader.rows("SELECT coalesce(max(id), 0) FROM {chunk}")[0][0]
-        for name, columns in (
-            ("chunk", _CHUNK_COLUMNS),
-            ("vec", "id, filters, embedding"),
-            ("post", "id, term, tf, positions"),
-        ):
-            conn.execute(
-                sql.SQL(
-                    "INSERT INTO {} ({}) SELECT id + %s{} FROM {}"
-                    " WHERE id IN (SELECT id FROM {} WHERE {})"
-                ).format(
-                    build[name],
-                    sql.SQL(columns),
-                    sql.SQL(columns.removeprefix("id")),
-                    old[name],
-                    old["chunk"],
-                    where,
-                ),
-                [offset, *params],
-            )
+        last = self._reader.rows("SELECT coalesce(max(id), 0) FROM {chunk}")[0][0]
+        self._copy(live.build, self._reader.build, where, params, after=last)
         conn.execute(
             "INSERT INTO pipecat_hub.metadata (build, key, value) SELECT %s, key, value"
             " FROM pipecat_hub.metadata WHERE build = %s AND key = ANY (%s)",
