@@ -128,6 +128,10 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   directory.
 - **An index in the data directory stays available** while a `refresh` writes to Postgres. Two
   refreshes that share a data directory still run one at a time, because they share the clones.
+- **Containers that share a data directory need care.** The lock that keeps two refreshes apart is
+  a file beside the data directory, not in it. Two containers that share only the volume of the
+  data directory do not share that lock, with either kind of storage. Do not run their refreshes at
+  the same time, or give each container its own data directory.
 - **A read stops after 8 seconds**, and a search that makes several of them starts no more after
   15 seconds. `serve` runs at most six reads of searches at once, so that they never block status
   and lookup calls. To choose another limit for one read, set `statement_timeout` for the user or

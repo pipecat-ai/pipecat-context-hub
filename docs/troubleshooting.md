@@ -41,6 +41,8 @@ Part of the [Pipecat Context Hub README](README.md).
   it), so two refreshes can't interleave writes to the same Chroma HNSW files.
   A second lock, `<dirname>.clones.lock`, covers the repo clones. With Postgres storage a
   `refresh` takes only that one, so readers of an index in the data dir are not stopped.
+  Both files are beside the data dir, so two containers that share only its volume do not share
+  them: never run their refreshes at the same time.
   Locking is best-effort: if the lock file is a symlink, not a regular file,
   has other hard links, or belongs to another user, it is not used and the
   command logs `Lock file … continuing without a lock` and proceeds unlocked

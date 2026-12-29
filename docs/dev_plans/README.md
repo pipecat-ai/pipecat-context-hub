@@ -3,13 +3,13 @@
 ## Current Tasks
 | Date | Type | Name | Status | Assignee | Branch | Plan |
 |---|---|---|---|---|---|---|
-| 2026-12-28 | feature | Optional Postgres storage for the index, chosen by `PIPECAT_HUB_DATABASE_URL`; Chroma with SQLite stays the default | In review | vr000m | `claude/project-thread-teki3y` | `20261228-feature-postgres-storage.md` |
 | 2026-10-15 | feature | Windows index locking: shared locks via `LockFileEx`, `--reset-index` vs running `serve`, Windows CI for the lock path | Planned (design notes) | vr000m | _(not started)_ | `20261015-feature-windows-index-locking.md` |
 | 2026-10-17 | feature | Repo catalog PR 1: catalog, generator and the `repos` command | Complete (signed off 2026-10-17; Phases 1, 2a-2d implemented; PR #144 merged) | vr000m | `feature/repo-catalog-pr1` | `20261017-feature-repo-catalog-pr1-catalog-and-repos.md` |
 
 ## Completed Tasks
 | Date | Type | Name | Status | Assignee | Branch | Plan |
 |---|---|---|---|---|---|---|
+| 2026-12-28 | feature | Optional Postgres storage for the index, chosen by `PIPECAT_HUB_DATABASE_URL`; Chroma with SQLite stays the default | Completed | vr000m | `claude/project-thread-teki3y` | `20261228-feature-postgres-storage.md` |
 | 2026-12-27 | feature | Rerank the best-matching window of each chunk instead of its first 1,000 characters | Complete | vr000m | `feature/rerank-best-window` | `20261227-feature-rerank-best-window.md` |
 | 2026-12-26 | feature | Stateless HTTP transport for `serve` (opt-in; stdio stays the default), with a search limit and lower reranker memory use | Complete | vr000m | `feature/stateless-http-transport` | `20261226-feature-stateless-http-transport.md` |
 | 2026-11-17 | fix | `search_docs` misses cross-provider additions (speaker diarization, 1.16); document the limitation and add an advisory server-instructions paragraph (no ranking change; table compaction deferred to a follow-up plan) | Complete (PR #170 open; 7 review-gauntlet rounds) | vr000m | `fix/search-docs-cross-provider-recall` | `20261117-fix-search-docs-cross-provider-recall.md` |

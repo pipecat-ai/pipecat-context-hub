@@ -1,6 +1,6 @@
 # Task: Optional Postgres storage for the index
 
-**Status**: In review
+**Status**: Completed
 **Component**: services/index, shared/config, cli
 **Assigned to**: vr000m
 **Priority**: High
@@ -141,6 +141,10 @@ machine, with the default corpus (28,392 records). The reranker was not availabl
   the tag was deleted upstream. Naming the commit instead avoids this.
 - If a `refresh --reset-index` indexes nothing, and a source that is in the live index failed, the
   live index stays, with the repos that are excluded by now. The next plain `refresh` removes them.
+- The lock for the repo clones is a file beside the data directory. Two containers that share only
+  the volume of the data directory do not share that file, so their refreshes can work in the same
+  clones at once, and one could index files of another revision. This is the same for the embedded
+  storage and older than this plan; the docs say not to do it (owner's decision, 2026-12-29).
 - The `metadata.db` read contract covers only the embedded index.
 - Keyword searches are slower than SQLite's (see Results).
 - `get_hub_status` shows the database's host name to every client. A hub open to others may want
