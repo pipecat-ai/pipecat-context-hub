@@ -243,6 +243,30 @@ def test_part_of_a_word_never_counts(part: str, word: str) -> None:
         assert best_window(_chunk(content), part) == content[:1000], offset
 
 
+@pytest.mark.parametrize(
+    ("query", "part"),
+    [
+        ("d\u00e9but", "but"),
+        ("de\u0301but", "but"),
+        ("param\u00e8tre", "param"),
+        ("chuy\u1ec3n", "chuy"),
+    ],
+)
+def test_part_of_an_accented_word_never_counts(query: str, part: str) -> None:
+    content = _with_word(3000, 1900, part)
+    assert best_window(_chunk(content), query) == content[:1000]
+    content = _with_word(3000, 1900, query)
+    assert best_window(_chunk(content), part) == content[:1000]
+
+
+@pytest.mark.parametrize(
+    "query", ["TTS\u306e\u9045\u5ef6", "TTS\ub97c", "TTS\u00d72", "le d\u00e9but du TTS"]
+)
+def test_word_beside_other_letters_counts(query: str) -> None:
+    content = _with_word(3000, 1900, "TTS")
+    assert best_window(_chunk(content), query) == content[1600:2600]
+
+
 def test_part_of_a_word_does_not_hide_the_word() -> None:
     content = _with_word(3000, 995, "zebras")
     content = content[:1901] + "zebra" + content[1906:]

@@ -21,8 +21,12 @@ _STEP_CHARS = 800
 _MAX_PREFIX_CHARS = 160
 
 # Matched before lowercasing: ``lower()`` turns some other letters, such as the
-# Kelvin sign, into ASCII ones, and can change the length of the text.
-_WORD_RE = re.compile(r"[A-Za-z0-9]{3,}")
+# Kelvin sign, into ASCII ones, and can change the length of the text. Accented
+# Latin letters and combining accents belong to the word, or "début" would
+# contain the word "but". Other scripts do not, so "TTSの遅延" contains "TTS".
+_WORD_RE = re.compile(
+    r"[A-Za-z0-9\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0300-\u036f\u1e00-\u1eff]{3,}"
+)
 
 
 def _prefix(chunk: ChunkedRecord) -> str:
@@ -50,16 +54,17 @@ def best_window(chunk: ChunkedRecord, query: str) -> str:
     """Return at most ``WINDOW_CHARS`` characters of ``chunk`` to score for ``query``.
 
     The result is the start of the content unless a later window contains more
-    distinct query words. The earliest window wins a tie. Only whole words
-    count. Windows start at every multiple of ``_STEP_CHARS``, and also at each
-    query word that crosses one, so that every query word of up to
-    ``_STEP_CHARS`` characters is whole in at least one window.
+    distinct query words. The earliest window wins a tie. Only whole words of
+    ASCII letters and digits count. Windows start at every multiple of
+    ``_STEP_CHARS``, and also at each query word that crosses one, so that every
+    query word of up to ``_STEP_CHARS`` characters is whole in at least one
+    window.
     """
     content = chunk.content
     first = content[:WINDOW_CHARS]
     if len(content) <= WINDOW_CHARS:
         return first
-    wanted = {word.lower() for word in _WORD_RE.findall(query)}
+    wanted = {word.lower() for word in _WORD_RE.findall(query) if word.isascii()}
     if not wanted:
         return first
 

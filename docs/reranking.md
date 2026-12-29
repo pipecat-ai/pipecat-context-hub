@@ -12,7 +12,8 @@ for semantic relevance after RRF merge, significantly improving result quality
   (the start on a tie). A later part begins with a one-line label, such as the
   function name or file path, within the same 1,000 characters.
   Only words of three or more English letters or digits count, and they must
-  match exactly, apart from case. So a paraphrase that shares no such words with
+  match exactly, apart from case. A word with an accented letter does not count.
+  So a paraphrase that shares no such words with
   the code still scores the start, and so does a query that has none, such as one
   in Japanese. Previews in tool results always show the start of the chunk.
 - **First run:** `uv run pipecat-context-hub refresh` downloads the model (size
