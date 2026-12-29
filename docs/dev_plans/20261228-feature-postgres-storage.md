@@ -60,8 +60,8 @@ shared hub is hosted are not.
   there. One function (`_settle_sources`) makes this true for every source, just before
   publishing, and logs a warning for each one that it takes back or leaves out.
 - **A source without records.** A repo that was indexed without an error and has nothing to index
-  is complete and empty. An error shows a failure, never a count, so the ingesters report each
-  file that they cannot read. Docs without a record are a failure: an error page that is sent
+  is complete and empty, and is skipped while it is unchanged. An error shows a failure, never a
+  count, so the ingesters report each file that they cannot read. Docs without a record are a failure: an error page that is sent
   with status 200 looks the same.
 - **An excluded tag** is compared with the commit that it names in the local clone. If the clone
   or the tag is not there, that cannot be decided, and the repo is left out with a warning that
@@ -69,9 +69,13 @@ shared hub is hosted are not.
 - **A `--reset-index` build** has nothing to take back from. It is published without the sources
   that failed, never with half of one, and the exit code is the usual one. A later plain `refresh`
   fetches them (owner's decision, 2026-12-28).
-- **An empty build** replaces the live one only if every source was removed on purpose or has
-  become empty. Then no build is live; the same transaction drops the empty one. If failures made
-  it empty, the live one stays.
+- **An empty build** goes live like every other. Readers treat it as no index, with the same
+  message and exit code, and the next refresh starts from it. There is one exception, decided right
+  after the sources are settled (`_only_failures_emptied`): the live index stays, and the empty
+  build is dropped, if the live one has records of a source that is still wanted and that this
+  refresh failed to complete. This happens only with `--reset-index`, because otherwise such a
+  source is taken back from the live build. A source that never was in the index, or that is
+  excluded or pruned by now, keeps nothing alive.
 - **The reader** (`PostgresServingIndex`) looks up the live build once for each tool call and
   stays on it, for the deprecation map too. It needs neither the refresh lock nor reopening. A
   one-shot command and an export stay on one build for all their reads.
@@ -135,8 +139,8 @@ machine, with the default corpus (28,392 records). The reranker was not availabl
 - After an interrupted refresh, the next one does all of its work again.
 - A repo with an excluded tag is missing while its clone does not have that tag, for example after
   the tag was deleted upstream. Naming the commit instead avoids this.
-- If every source fails in a `refresh --reset-index`, the live index stays, with the repos that
-  are excluded by now. The next plain `refresh` removes them.
+- If a `refresh --reset-index` indexes nothing, and a source that is in the live index failed, the
+  live index stays, with the repos that are excluded by now. The next plain `refresh` removes them.
 - The `metadata.db` read contract covers only the embedded index.
 - Keyword searches are slower than SQLite's (see Results).
 - `get_hub_status` shows the database's host name to every client. A hub open to others may want

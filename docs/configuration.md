@@ -115,15 +115,16 @@ are left as they were. The two are separate: a `refresh` updates only the one in
 - **A source is replaced whole or not at all.** If the docs or a repo cannot be fetched, or fail
   while they are indexed, the new copy keeps what the index in use has of them, and the next
   `refresh` tries again. A repo that you exclude or prune is removed, and so are the records of
-  one that has nothing to index any more. If that was the last one,
-  there is no index any more, and searches say so.
+  one that has nothing to index any more. If nothing is left,
+  searches say that there is no index, until a `refresh` finds something again.
 - **An excluded tag needs the clone.** `PIPECAT_HUB_TAINTED_REFS` can name a tag, and only the
   clone in the data directory knows its commit. If the clone or the tag is not there, `refresh`
   leaves the repo out and says so in a warning. Name the commit instead to avoid that.
 - **`refresh --reset-index` can publish a partial index.** It also builds a new copy, but from
   nothing, so a source that fails is missing afterwards, whole. The summary at the end marks it
-  `error`, and a later plain `refresh` fetches it. If every source fails, the index in use stays,
-  excluded repos included, until the next `refresh`. A reset does not touch the files in the data
+  `error`, and a later plain `refresh` fetches it. If nothing could be indexed, and a source
+  that is in the index in use failed, that index stays, excluded repos included, until the next
+  `refresh`. A reset does not touch the files in the data
   directory.
 - **An index in the data directory stays available** while a `refresh` writes to Postgres. Two
   refreshes that share a data directory still run one at a time, because they share the clones.

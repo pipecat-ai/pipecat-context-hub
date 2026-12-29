@@ -536,7 +536,7 @@ class TestBuilds:
         _publish(storage, [_make_record("old", "old text")])
         store = pg.PostgresIndexStore(storage, reset=True)
         assert store.get_index_stats()["total"] == 0
-        store.publish()  # nothing was indexed: refused
+        store.discard()
         store.close()
         assert _ids(_keyword(serving(), "text")) == ["old"]
         # The next refresh starts from the live build, not from nothing.
@@ -1619,6 +1619,17 @@ class _World:
         row = self.admin.execute("SELECT build FROM pipecat_hub.live").fetchone()
         return int(row[0])
 
+    def builds(self) -> set[int]:
+        """The builds that are on disk, each with its tables and its row."""
+        tables = self.admin.execute(
+            "SELECT split_part(tablename, '_', 2)::bigint, count(*) FROM pg_tables"
+            " WHERE schemaname = 'pipecat_hub' AND tablename ~ '_[0-9]+$' GROUP BY 1"
+        ).fetchall()
+        rows = self.admin.execute("SELECT id FROM pipecat_hub.build").fetchall()
+        assert {count for _, count in tables} == {3}
+        assert {build for build, _ in tables} == {build for (build,) in rows}
+        return {build for build, _ in tables}
+
     def rewind(self, build: int) -> None:
         """Make an older build live again. It is kept, because it is always the one before."""
         self.admin.execute("UPDATE pipecat_hub.live SET build = %s, previous = NULL", (build,))
@@ -1828,35 +1839,27 @@ class TestWhatARefreshPublishes:
             ).fetchall()
             assert builds == [(live,), (store._reader.build,)]
 
-    @pytest.mark.parametrize("empty", [False, True])
     @pytest.mark.parametrize("lost", ["before", "commit undone", "commit done"])
     def test_the_database_is_lost_while_the_new_index_goes_live(
-        self, world: _World, empty: bool, lost: str, caplog: pytest.LogCaptureFixture
+        self, world: _World, lost: str, caplog: pytest.LogCaptureFixture
     ) -> None:
         """The error is true whatever the server made of the last transaction."""
         world.start(_REPO)
         before = world.dump()
-        world.online = {} if empty else {_REPO: _NEW}
-        if empty:
-            world.configure()
+        world.online = {_REPO: _NEW}
         going_live = pg.PostgresIndexStore._going_live
-        commit, drop = psycopg.Transaction._commit_gen, pg.PostgresIndexStore._drop
+        commit = psycopg.Transaction._commit_gen
         switching = False
 
         @contextlib.contextmanager
-        def watched(store: Any, **options: Any) -> Iterator[Any]:
+        def watched(store: Any) -> Iterator[Any]:
             nonlocal switching
             switching = True
-            with going_live(store, **options) as conn:
+            with going_live(store) as conn:
                 yield conn
-                if lost == "before" and not empty:
+                if lost == "before":
                     store._conn.close()
                     conn.execute("SELECT 1")
-
-        def dropped(store: Any, build: int) -> None:
-            if switching and lost == "before":
-                store._conn.close()
-            drop(store, build)
 
         def lose(self: Any) -> Any:
             if switching and self._outer_transaction:
@@ -1868,7 +1871,6 @@ class TestWhatARefreshPublishes:
 
         with world.patch.context() as patched:
             patched.setattr(pg.PostgresIndexStore, "_going_live", watched)
-            patched.setattr(pg.PostgresIndexStore, "_drop", dropped)
             patched.setattr(psycopg.Transaction, "_commit_gen", lose)
             result = world.refresh("--prune")
         assert result.exit_code == EXIT_INDEX_UNREADY, result.output
@@ -1877,8 +1879,6 @@ class TestWhatARefreshPublishes:
         assert (unsure in caplog.text) is (lost != "before")
         if lost != "commit done":
             assert world.dump() == before
-        elif empty:
-            assert world.admin.execute("SELECT FROM pipecat_hub.live").fetchone() is None
         else:
             assert world.published() == {_REPO: _NEW}
         world.configure("org/other")
@@ -1886,25 +1886,106 @@ class TestWhatARefreshPublishes:
         assert world.refresh("--prune").exit_code == 0
         assert world.published() == {"org/other": _NEW}
 
+    @pytest.mark.parametrize("docs_work", [False, True])
+    @pytest.mark.parametrize("had_docs", [False, True])
     @pytest.mark.parametrize("reset", [False, True])
-    @pytest.mark.parametrize("why", ["excluded", "pruned", "empty", "fetch"])
-    def test_an_empty_index(self, world: _World, why: str, reset: bool) -> None:
-        """Without its last source there is no index any more. A failure never does that."""
-        world.start(_REPO)
-        world.online, world.failing = {_REPO: _NEW} if why == "empty" else {}, {_REPO: why}
+    @pytest.mark.parametrize("why", ["empty", "pruned", "excluded", "fetch", "ingest"])
+    def test_an_empty_index(
+        self,
+        world: _World,
+        caplog: pytest.LogCaptureFixture,
+        why: str,
+        reset: bool,
+        had_docs: bool,
+        docs_work: bool,
+    ) -> None:
+        """It goes live like any other, and searches then say that there is no index. Only
+        after a reset, the live one stays if the new one lacks what this run failed to index."""
+
+        def expected(before: dict[str, str], reset: bool) -> tuple[dict[str, str], bool]:
+            """What is live after a refresh, and whether that is the build from before."""
+            kept = {} if reset else before
+            docs = _NEW if docs_work else kept.get(_DOCS)
+            repo = {"empty": _EMPTY, "fetch": kept.get(_REPO), "ingest": kept.get(_REPO)}.get(why)
+            after = {source: at for source, at in ((_DOCS, docs), (_REPO, repo)) if at}
+            failed = [_DOCS] * (not docs_work) + [_REPO] * (why in ("fetch", "ingest"))
+            stays = not set(after.values()) - {_EMPTY} and any(s in before for s in failed)
+            return (before, True) if stays else (after, False)
+
+        world.start(_REPO, *[_DOCS] * had_docs)
+        assert world.refresh().exit_code == 0  # so that there is a build before the live one
+        published = world.published()
+        world.online = {_DOCS: _NEW} if docs_work else {}
+        if why in ("empty", "ingest"):
+            world.online[_REPO] = _NEW
+        world.failing = {_REPO: why}
         world.configure(*[_REPO] * (why != "pruned"), excluded=_REPO * (why == "excluded"))
-        options = ["--prune"] * (why == "pruned") + ["--reset-index"] * reset
-        assert world.refresh(*options).exit_code == 0
-        if why == "fetch" or reset:
-            assert world.published() == {_REPO: _OLD}
-        else:
-            index = pg.PostgresServingIndex(world.storage)
-            assert "holds no index yet" in (index.unavailable_reason() or "")
-            index.close()
+        world.patch.setattr(cli, "_prewarm_models", lambda *_, **__: None)
+        for again in (False, True):
+            unchanged = published.get(_REPO) == _EMPTY
+            builds, live = world.builds(), world.live()
+            published, stays = expected(published, reset and not again)
+            options = ["--prune"] * (why == "pruned") + ["--reset-index"] * (reset and not again)
+            result = world.refresh(*options)
+            assert result.exit_code == 0, result.output
+            assert (world.live() == live) is stays
+            assert world.builds() == (builds if stays else {live, world.live()})
+            assert world.published() == published
+            assert bool(re.search(rf"^{_REPO} +skipped ", result.output, re.M)) is unchanged
+            self._assert_read(world, caplog, searchable=bool(set(published.values()) - {_EMPTY}))
         world.configure("org/other")
-        world.online = {"org/other": _NEW}
+        world.online = {"org/other": _NEW, _DOCS: _NEW}
         assert world.refresh("--prune").exit_code == 0
-        assert world.published() == {"org/other": _NEW}
+        assert world.published() == {"org/other": _NEW, _DOCS: _NEW}
+        self._assert_read(world, caplog, searchable=True)
+
+    @staticmethod
+    def _assert_read(world: _World, caplog: pytest.LogCaptureFixture, *, searchable: bool) -> None:
+        """Every way to read the index finds one, or says that there is none."""
+        index = pg.PostgresServingIndex(world.storage)
+        try:
+            reason = index.unavailable_reason()
+            assert reason is None if searchable else "holds no index yet" in (reason or "")
+        finally:
+            index.close()
+        served: list[bool] = []
+        world.patch.setattr(
+            "pipecat_context_hub.server.transport.serve_stdio",
+            lambda *_, **__: served.append(True),
+        )
+        for command in ("status", "serve"):
+            caplog.clear()
+            result = CliRunner().invoke(cli.main, [command], catch_exceptions=False)
+            assert result.exit_code == (0 if searchable else EXIT_INDEX_UNREADY), result.output
+            said = result.stderr + caplog.text  # `serve` logs it
+            assert ("holds no index yet" in said) is not searchable
+        assert served == [True] * searchable
+
+    def test_a_reset_that_fails_keeps_only_what_is_wanted(self, world: _World) -> None:
+        """The live index stays for the sake of a source that failed, not for one that is
+        excluded or no longer configured by now, or that has no records there."""
+        for policy, stays in {
+            "": True,
+            "new commit": True,
+            "excluded": False,
+            "old commit": False,
+            "old tag": False,
+            "tag that is nowhere": False,
+            "not configured": False,
+        }.items():
+            world.start(_REPO)
+            live = world.live()
+            world.arrange({_REPO: _Case(True, "fetch", policy, None, None)})
+            assert world.refresh("--reset-index").exit_code == 0
+            assert (world.live() == live) is stays, policy
+            assert world.published() == ({_REPO: _OLD} if stays else {}), policy
+        world.start(_REPO, "org/hollow")
+        world.online, world.failing = dict.fromkeys((_REPO, "org/hollow"), _NEW), {}
+        world.failing = {"org/hollow": "empty"}
+        assert world.refresh().exit_code == 0
+        world.online, world.failing = {_REPO: _NEW}, {_REPO: "empty"}
+        assert world.refresh("--reset-index").exit_code == 0
+        assert world.published() == {_REPO: _EMPTY}
 
     @pytest.mark.parametrize(
         ("tool", "arguments"),

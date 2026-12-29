@@ -150,7 +150,10 @@ Four rules, each enforced in one place:
   with its marker and all other metadata about it (`_FRAMEWORK_PROVENANCE_METADATA_KEYS` lists the
   framework's), and none is excluded. An interrupted refresh is dropped, never continued. An
   error, not a count, says that an ingest failed, so an ingester reports every file that it cannot
-  read. An error handler around an index write must let `FatalIndexError` through.
+  read. An empty build goes live too, unless `_only_failures_emptied`, right after it, finds that
+  only failures made it empty; `PostgresServingIndex._latest_reader` alone says that a build
+  without records is no index. An error handler around an index write must let `FatalIndexError`
+  through.
 - One tool call reads one build: `PostgresServingIndex.one_call`, around the whole call in
   `create_server`. Reads whose results are combined go in `one_state`, which also fails when a
   caller swallowed the refusal of one of them (`indexed_repos` does). The deprecation map is loaded for the build that the call reads, never cached

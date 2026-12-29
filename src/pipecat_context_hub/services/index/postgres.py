@@ -786,13 +786,14 @@ class PostgresIndexStore:
         ).fetchall():
             logger.info("Dropping what a refresh that did not finish left")
             self._drop(unfinished)
-        live = None if reset else _live_build(conn)
-        # What a source goes back to when this refresh does not complete it. After
-        # `--reset-index` that is nothing: the new index lacks it.
-        self._fallback = (
+        live = _live_build(conn)
+        self._live = (
             None if live is None else _BuildReader(live[0], pgvector, self._run, self._tokenizer)
         )
-        build = self._create(None if live is None else live[0], pgvector)
+        # What a source goes back to when this refresh does not complete it. After
+        # `--reset-index` that is nothing: the new index lacks it.
+        self._fallback = None if reset else self._live
+        build = self._create(None if self._fallback is None else self._fallback.build, pgvector)
         self._reader = _BuildReader(build, pgvector, self._run, self._tokenizer)
         self._find_next_id()
         logger.info("Writing index build %d in %s", build, self.location)
@@ -884,11 +885,11 @@ class PostgresIndexStore:
                 ) from exc
 
     @contextlib.contextmanager
-    def _going_live(self, *, after: str) -> Iterator[_Conn]:
-        """One transaction that changes which build is live.
+    def _going_live(self) -> Iterator[_Conn]:
+        """The transaction that changes which build is live.
 
         When the connection ends during its commit, the server may have done it or not. The
-        error then names both outcomes; *after* is the new one.
+        error then names both outcomes.
         """
         committing = False
         try:
@@ -901,7 +902,7 @@ class PostgresIndexStore:
             raise DatabaseLostError(
                 f"The index database at {self.location} stopped working at the end of the "
                 f"refresh: {str(exc.__cause__).strip()}. Either the index from before is still "
-                f"live, or {after}. `pipecat-context-hub status` shows which; run `refresh` "
+                "live, or the new one is. `pipecat-context-hub status` shows which; run `refresh` "
                 "again to be sure."
             ) from exc.__cause__
 
@@ -1036,6 +1037,12 @@ class PostgresIndexStore:
         """The metadata of the build that :meth:`restore` takes sources from."""
         return {} if self._fallback is None else self._fallback.metadata()
 
+    def live_sources(self) -> tuple[dict[str, int], dict[str, str]]:
+        """The records of each source in the live build, and its metadata, also after a reset."""
+        if self._live is None:
+            return {}, {}
+        return self._live.counts_by_repo(), self._live.metadata()
+
     def restore(self, repo: str | None, metadata_keys: Iterable[str], *, from_live: bool) -> None:
         """Delete *repo*'s records (None: the crawled docs) and *metadata_keys*, and put
         the live build's in their place if *from_live*, in one transaction."""
@@ -1095,31 +1102,27 @@ class PostgresIndexStore:
         """Nothing to compact: there is no graph. Returns the records held."""
         return self.vector_count()
 
+    def discard(self) -> None:
+        """Drop this build, so that the live one stays."""
+        with self._using():
+            self._drop(self._reader.build)
+        logger.warning("Nothing could be indexed, so the live index was not replaced")
+
     def publish(self) -> None:
-        """Make this build the live one, in one transaction.
+        """Make this build the live one, in one transaction, also if it has no records.
 
         The build it replaces is kept, because searches may still be reading it;
-        older ones are dropped. An empty build is dropped instead. If sources could go
-        back to the live build, it is empty because each of them was removed on purpose or
-        has nothing to index, so no build is live afterwards. Otherwise every source
-        failed, and that must not replace a working index.
+        older ones are dropped.
         """
         build = self._reader.build
         if self._reader.stats()["total"] == 0:
-            if self._fallback is None:
-                logger.warning("Nothing was indexed, so the live index was not replaced")
-                with self._using():
-                    self._drop(build)
-                return
-            with self._going_live(after="there is none, because no source is left") as conn:
-                conn.execute("DELETE FROM pipecat_hub.live WHERE address = %s", (_ADDRESS,))
-                self._drop(build)
-            logger.warning("No source is left, so there is no index any more")
-            return
+            logger.warning(
+                "The new index has no records, so searches answer that there is no index"
+            )
         with self._using() as conn:
             for table in _names(build).values():
                 conn.execute(sql.SQL("VACUUM (ANALYZE) {}").format(table))
-        with self._going_live(after="the new one is") as conn:
+        with self._going_live() as conn:
             conn.execute(
                 "UPDATE pipecat_hub.build SET published_at = now() WHERE id = %s", (build,)
             )
@@ -1265,6 +1268,8 @@ class PostgresServingIndex:
         self._tokenizer = _Tokenizer()
         self._pinned: _BuildReader | None = None
         self._counts: dict[str, tuple[object, Any]] = {}
+        #: The last build that was found to have records.
+        self._not_empty: int | None = None
         self._lock = threading.Lock()
         self._closed = False
         # Every search read runs here, so together they hold no more connections than this.
@@ -1388,7 +1393,12 @@ class PostgresServingIndex:
         live = self._with_connection(_live_build)
         if live is None:
             raise _not_built(self.location)
-        return _BuildReader(*live, self._run, self._tokenizer)
+        reader = _BuildReader(*live, self._run, self._tokenizer)
+        if reader.build != self._not_empty:  # a live build never changes
+            if not reader.rows("SELECT 1 FROM {chunk} LIMIT 1"):
+                raise _not_built(self.location)
+            self._not_empty = reader.build
+        return reader
 
     def snapshot(self) -> _Snapshot:
         call = _CALL.get()

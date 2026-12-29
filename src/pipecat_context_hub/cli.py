@@ -267,6 +267,30 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
         store.restore(None if docs else source, keys, from_live=from_live)
 
 
+def _only_failures_emptied(config: HubConfig, store: PostgresIndexStore) -> bool:
+    """Whether a settled build has no records because this run failed, so that the live
+    index must stay.
+
+    That is so if the live index has records of a source that is still wanted, and that this
+    run did not complete. It happens only after ``--reset-index``, because otherwise such a
+    source went back to its live state. A source that failed but has no records there, or
+    that is excluded or no longer configured by now, keeps nothing alive.
+    """
+    if store.get_index_stats()["total"]:
+        return False
+    counts, live = store.live_sources()
+    metadata = store.get_all_metadata()
+    for source in counts:
+        docs = source == DOCS_COUNT_KEY
+        marker = _DOCS_HASH_KEY if docs else _repo_sha_key(source)
+        wanted = docs or source in config.sources.effective_repos
+        # Settled, so each marker that is there vouches for a complete source.
+        failed = wanted and marker in live and marker not in metadata
+        if failed and not _is_excluded(config, source, live[marker]):
+            return True
+    return False
+
+
 def _distrust_skip_markers(index_store: IndexStore | PostgresIndexStore) -> None:
     """Stop every skip marker from vouching for records the vector half lacks.
 
@@ -1595,8 +1619,8 @@ def refresh(
 
     if reset_index and config.storage.database_url is not None:
         # The new build replaces the live one even if it lacks sources that failed, unless
-        # it is empty; a later plain `refresh` fetches them. The data dir may also hold an
-        # embedded index, which is not this one.
+        # failures left it empty; a later plain `refresh` fetches them. The data dir may
+        # also hold an embedded index, which is not this one.
         logger.warning(
             "Rebuilding the index from nothing; the live one stays in use until this refresh ends"
         )
@@ -1998,10 +2022,13 @@ def refresh(
                 index_store.get_metadata(_repo_delete_pending_key(repo_slug)) is not None
             )
             vector_empty = index_store.get_metadata(_repo_vector_empty_key(repo_slug)) is not None
+            # In a Postgres build the marker is enough: `_settle_sources` lets only a
+            # complete source keep it, so one without records has nothing to index.
+            has_records = indexed_records > 0 or postgres is not None
             if (
                 not force
                 and stored_sha == commit_sha
-                and indexed_records > 0
+                and has_records
                 and repo_slug not in github.recovered_repos
                 and not delete_pending
                 and not vector_empty
@@ -2024,7 +2051,7 @@ def refresh(
                         "from corrupt state — forcing re-ingest",
                         repo_slug,
                     )
-                elif not force and stored_sha == commit_sha and indexed_records == 0:
+                elif not force and stored_sha == commit_sha and not has_records:
                     logger.warning(
                         "Repo %s SHA unchanged (sha=%s…) but no indexed records "
                         "found — re-ingesting",
@@ -2449,7 +2476,10 @@ def refresh(
             _settle_sources(config, postgres)
             by_type = postgres.get_index_stats()["counts_by_type"]
             postgres.set_metadata("content_type_counts", json.dumps(by_type))
-        index_store.publish()
+        if postgres is not None and _only_failures_emptied(config, postgres):
+            postgres.discard()
+        else:
+            index_store.publish()
 
         # ----- Summary table -----
         _print_refresh_summary(
