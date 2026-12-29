@@ -205,12 +205,12 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 ## Findings
 
 - **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
-- **Phase 2 result: every limit passed.** Measured on the code in 57da4d0 (after the eighth review round and `/code-review`), with 73 repositories indexed and pipecat at 8ffe5512. On the default repositories alone, four of the ten sampled sets are too small and the run fails. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+- **Phase 2 result: every limit passed.** Measured on the code in e58aa05 (after the eighth review round and two runs of `/code-review`), with 73 repositories indexed and pipecat at 8ffe5512. On the default repositories alone, four of the ten sampled sets are too small and the run fails. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
 
 | Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
 |---|---|---|---|---|---|
 | source python, past | 100 | 11% -> 85% (+74/-0) | 30% -> 98% (+68/-0) | 44% -> 98% (+54/-0) | 21% -> 1% |
-| source python, before | 100 | 76% -> 73% (+0/-3) | 91% -> 91% (+0/-0) | 97% -> 97% (+0/-0) | 1% -> 1% |
+| source python, before | 100 | 76% -> 73% (+0/-3) | 91% -> 91% (+0/-0) | 97% -> 96% (+0/-1) | 1% -> 1% |
 | code python, past | 100 | 16% -> 81% (+67/-2) | 36% -> 94% (+59/-1) | 53% -> 99% (+46/-0) | 42% -> 4% |
 | code python, before | 100 | 90% -> 88% (+0/-2) | 99% -> 99% (+0/-0) | 99% -> 99% (+0/-0) | 3% -> 3% |
 | source ts/js, past | 100 | 17% -> 93% (+76/-0) | 35% -> 99% (+64/-0) | 45% -> 99% (+54/-0) | 54% -> 6% |
@@ -222,11 +222,11 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 | handwritten | 27 | 7% -> 19% (+3/-0) | 26% -> 33% (+2/-0) | 41% -> 41% (+1/-1) | 15% -> 15% |
 | no answer (source, code, docs) | 36 | - | - | - | 100% -> 100% |
 
-- **Small top-1 cost on queries that already worked.** Over the five before-the-cut sets, 7 of 500 queries moved from first to second or third and none moved up to first. In the top 5, one was gained and one lost. No single set shows a significant loss, but pooled they do (sign test p = 0.016), so the cost is real. Python `source` lost 3 points, exactly its limit.
+- **Small top-1 cost on queries that already worked.** Over the five before-the-cut sets, 7 of 500 queries moved from first to second or third and none moved up to first. In the top 5, one was gained and one lost; in the top 10, one was lost. No single set shows a significant loss, but pooled they do (sign test p = 0.016), so the cost is real. Python `source` lost 3 points, exactly its limit.
 - **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
 - **Common words** alone moved 0% to 3% of windows.
-- **Cost:** `best_window` took 0.4 ms per search at the median and 1.8 ms at p95, 2.3 and 2.8 ms for five concepts, and 43 and 44 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 10.2 ms per pair before and 9.9 ms after, with 252 and 248 tokens.
+- **Cost:** `best_window` took 0.4 ms per search at the median and 1.6 ms at p95, 2.8 and 3.6 ms for five concepts, and 44 and 46 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 10.6 ms per pair before and 10.7 ms after, with 252 and 248 tokens.
 - **Load:** no measurable slowdown. `benchmark-http-load` at 16 clients for 15 seconds a step ran eight times, alternating between 8aaee82 (`main`) and 839a6ad in balanced order (branch, main, main, branch, then the reverse). The first run is left out, because the load average reached 100 during it:
 
   | Code | Runs | Searches/s, median (range) | Server CPU per search | The same two, one search in four with five concepts |
@@ -236,8 +236,8 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 
   Other programs used one to five cores during these runs, so searches per second mostly shows how busy the machine was. CPU per search is the better comparison. In the quietest pair, `main` reached 10.0 and 9.5 and the branch 11.0 and 9.1. Two earlier pairs with `main` always first had the branch slower (3.8 to 6.9 against 6.8 to 12.2), as did `benchmark-rerank` at batch size 4 (237 and 262 ms against 204 and 200 ms).
 - **Rerank time:** no difference when both texts alternate in one process. On the candidates of the load benchmark's 24 single searches the median was 189.8 ms before and 190.3 ms after (96 calls each). On the 10 queries of `benchmark-rerank` it was 175.0 and 177.9 ms at batch size 4 (70 calls each), and 299.0 and 297.4 ms at 32 (50 calls each). Only 4 of the 200 texts in those 10 queries differ, so the slower `benchmark-rerank` figures above came from the machine, not from the text.
-- **MCP client:** 46 live checks pass on 839a6ad, installed as a separate tool and called over stdio by the MCP SDK's client: items 1 to 6, 10, 34 to 37 and 46 to 50, and the 30 ranking checks below. Items 34 to 37 and 46 to 48 ran one symbol each.
-- **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the index refreshed on 2026-12-12. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10, with `low_confidence` true, to first, with `low_confidence` false. Repeated on 4ce0195 with the same result.
+- **MCP client:** 46 live checks pass on 839a6ad, installed as a separate tool and called over stdio by the MCP SDK's client: items 1 to 6, 10, 34 to 37 and 46 to 50, and the 30 ranking checks below. Items 34 to 37 and 46 to 48 ran one symbol each. All 46 passed again on e58aa05.
+- **Smoke:** 30 live ranking checks (items 7 to 33d, 52, 61 and 67) pass on the working tree with the index refreshed on 2026-12-12. None that passed before fails; item 67 passes only with the change: `TTSService.append_to_audio_context` went from outside the top 10, with `low_confidence` true, to first, with `low_confidence` false. Repeated on 4ce0195 and on e58aa05 with the same result.
 
 - **Mutation check:** passed on 233b494. With `content[:1000]` restored in `_score`, `test_scores_one_best_window_per_candidate` fails because the matching words are not in the scored text.
 
@@ -297,6 +297,10 @@ Found by `/code-review` after the eighth round and fixed in 57da4d0:
 - **Accented words.** The word pattern split a word at each accented letter, so a query with "début" matched "but" and could move the window to an unrelated part. Accented Latin letters and combining accents now belong to the word, and only words of ASCII letters and digits count. Text without accents is handled as before: 6,000 random comparisons with the old pattern showed no difference.
 - **A failed run.** The benchmark first missed the 50 ms limit on this fix, with 73 ms at p95 for the largest chunk. The machine was overloaded: timed alternately, the old pattern took 60.2 ms and the new one 61.8 ms. It passed with 44 ms once the load had dropped, with the same ranking table as before the fix.
 
+Found by a second `/code-review` and fixed in e58aa05:
+
+- **Words in the label (differs from the plan above).** The plan counts only the content of later windows. The class name in a query then counted for the start of a method but not for a later window whose label has it, so "TTSService reconnect" tied and the start was scored. A later window now counts its label too, and must also have a query word that the start lacks, so a label alone still never wins. For 60 queries of a class name and one word past the cut, the target was in the top 5 for 24 before and 52 after. The benchmark passed every limit. Its table changed for one query, which fell out of the top 10 in the Python `source` set before the cut.
+
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
@@ -307,10 +311,10 @@ Accepted, not fixed:
 
 ## Final Results
 
-Measured on 57da4d0 with pipecat 8ffe5512 indexed. The full table is under Findings. The load figures are from 839a6ad, before the accented-word fix, which adds about 3% to the time of choosing windows.
+Measured on e58aa05 with pipecat 8ffe5512 indexed. The full table is under Findings. The load and rerank times are from before the accented-word and label fixes. The first adds about 3% to the time of choosing windows.
 
 - Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
-- Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up to first. One entered the top 5 and one left it.
+- Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up to first. One entered the top 5, one left it, and one left the top 10.
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
-- Cost: 1.8 ms per search at p95; rerank time did not change, and the server used the same CPU time per search within 2%.
+- Cost: 1.6 ms per search at p95; rerank time did not change, and the server used the same CPU time per search within 2%.
 - Every acceptance limit passed.
