@@ -698,6 +698,9 @@ def _configure(conn: _Conn) -> None:
 
 def _configure_reader(conn: _Conn) -> None:
     _configure(conn)
+    # Parallel hash joins take memory that all sessions share, 64 MB in a container by
+    # default. A few long queries at once used it up, and then others failed.
+    conn.execute("SET max_parallel_workers_per_gather = 0")
     # A limit that the address, the role or the database sets is left as it is.
     conn.execute(
         "SELECT set_config('statement_timeout', %s, false)"

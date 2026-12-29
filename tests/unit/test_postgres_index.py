@@ -981,6 +981,15 @@ class TestBuilds:
         assert limits == [("1",)]
         assert _ids(_keyword(index, words)) == ["all"]
 
+    def test_searches_take_no_shared_memory(self, storage: StorageConfig, serving: Any) -> None:
+        """Parallel hash joins of a few long queries used up what the server has of it, and
+        the searches of others failed."""
+        _publish(storage, [_make_record("old", "text")])
+        workers = serving()._with_connection(
+            lambda conn: conn.execute("SHOW max_parallel_workers_per_gather").fetchone()
+        )
+        assert workers == ("0",)
+
     def test_closed_index_answers_no_more(self, storage: StorageConfig, serving: Any) -> None:
         _publish(storage, [_make_record("old", "text")])
         index = serving()
