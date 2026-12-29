@@ -94,6 +94,7 @@ just audit              # pip-audit + bandit
 just sbom               # generate CycloneDX SBOM
 just benchmark-stability  # opt-in refresh/serve/search stability benchmark
 just benchmark-rerank     # opt-in reranker batch size/thread comparison
+just benchmark-rerank-window  # opt-in: best-matching window vs first 1,000 characters; run after changing rerank_window.py or cross_encoder.py
 just benchmark-http-load  # opt-in load test of `serve --transport http`
 just dashboard-refresh  # refresh index + rebuild all dashboard data
 just dashboard-build    # rebuild dashboard data without re-indexing
@@ -198,7 +199,7 @@ src/pipecat_context_hub/
 │   ├── onnx_backend.py       # ONNX Runtime inference (bi-encoder + cross-encoder); repo-id resolution, cache probe
 │   ├── ingest/               # Docs crawler, GitHub ingester, Python AST, TS tree-sitter, taxonomy, version extraction, deprecation map
 │   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, reopening (open_ready_index_store: the one reader open for serve + CLI; open_index_for_export: the same, taking the refresh hold itself, for the dashboard scripts; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
-│   └── retrieval/            # HybridRetriever, decompose, rerank, evidence
+│   └── retrieval/            # HybridRetriever, decompose, rerank, rerank_window (best_window: the one choice of the text that the cross-encoder scores), evidence
 └── server/
     ├── main.py               # MCP server setup (_SERVER_VERSION here; INSTRUCTIONS_CLIENT_WINDOW / INSTRUCTIONS_TRUST_PHRASES guard the 4096-char instructions window)
     ├── transport.py          # stdio transport + parent-death / grandparent-death watchdogs (idle = fallback)

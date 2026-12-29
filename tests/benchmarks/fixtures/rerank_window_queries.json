@@ -1,0 +1,261 @@
+{
+  "handwritten": [
+    {
+      "query": "drop the previously scheduled delayed context flush when another user turn begins",
+      "evidence": "a new turn supersedes it",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/processors/aggregators/llm_response_universal.py",
+      "module_path": "pipecat.processors.aggregators.llm_response_universal",
+      "class_name": "LLMUserAggregator",
+      "method_name": "_realtime_handoff_flush"
+    },
+    {
+      "query": "dispatch incoming job requests and job responses from the bus to their handlers",
+      "evidence": "self._handle_job_request(message)",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/workers/base_worker.py",
+      "module_path": "pipecat.workers.base_worker",
+      "class_name": "BaseWorker",
+      "method_name": "on_bus_message"
+    },
+    {
+      "query": "clamp float tensor from TTS model and convert to 16-bit PCM bytes",
+      "evidence": "* 32767",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/services/pocket_tts/tts.py",
+      "module_path": "pipecat.services.pocket_tts.tts",
+      "class_name": "PocketTTSService",
+      "method_name": "run_tts"
+    },
+    {
+      "query": "Azure speech word timestamps for Chinese Japanese Korean text",
+      "evidence": "self._handle_cjk_word_boundary",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/services/azure/tts.py",
+      "module_path": "pipecat.services.azure.tts",
+      "class_name": "AzureTTSService",
+      "method_name": "_handle_word_boundary"
+    },
+    {
+      "query": "don't hold back the end frame or shutdown hangs while a speculative reply is gated",
+      "evidence": "holding it hangs",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/turns/speculation_gate.py",
+      "module_path": "pipecat.turns.speculation_gate",
+      "class_name": "SpeculationGate",
+      "method_name": "process"
+    },
+    {
+      "query": "send each text chunk to NVIDIA speech synthesis as a separate gRPC streaming call",
+      "evidence": "SynthesizeOnline(",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/services/nvidia/tts.py",
+      "module_path": "pipecat.services.nvidia.tts",
+      "class_name": "NvidiaTTSService",
+      "method_name": "_run_tts_per_sentence"
+    },
+    {
+      "query": "rescale level probabilities that do not add up to one when scoring",
+      "evidence": "gave no probability for any level",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/classifiers/llm/classifier.py",
+      "module_path": "pipecat.classifiers.llm.classifier",
+      "class_name": "LLMClassifier",
+      "method_name": "_result"
+    },
+    {
+      "query": "notify listeners when the user becomes muted or unmuted",
+      "evidence": "on_user_mute_started",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/processors/aggregators/llm_response_universal.py",
+      "module_path": "pipecat.processors.aggregators.llm_response_universal",
+      "class_name": "LLMUserAggregator",
+      "method_name": "_maybe_mute_frame"
+    },
+    {
+      "query": "end of turn stays incomplete when too little audio is buffered for a full frame",
+      "evidence": "Not enough samples for a complete frame",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/audio/turn/krisp_viva_turn.py",
+      "module_path": "pipecat.audio.turn.krisp_viva_turn",
+      "class_name": "KrispVivaTurn",
+      "method_name": "append_audio"
+    },
+    {
+      "query": "run local speech recognition model in a background thread and clean up rich transcript tags",
+      "evidence": "rich_transcription_postprocess(",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/services/funasr/stt.py",
+      "module_path": "pipecat.services.funasr.stt",
+      "class_name": "FunASRSTTService",
+      "method_name": "run_stt"
+    },
+    {
+      "query": "convert YUV420 or NV12 webcam frames to RGB with OpenCV",
+      "evidence": "COLOR_YUV2RGB_NV12",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/transports/smallwebrtc/transport.py",
+      "module_path": "pipecat.transports.smallwebrtc.transport",
+      "class_name": "SmallWebRTCClient",
+      "method_name": "_convert_frame"
+    },
+    {
+      "query": "handle an opening response tag split across streamed chunks after the transcript has closed",
+      "evidence": "_match_tag(stripped, _RESPONSE_OPEN)",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/services/nvidia/omni/llm.py",
+      "module_path": "pipecat.services.nvidia.omni.llm",
+      "class_name": "_TranscriptResponseExtractor",
+      "method_name": "feed"
+    },
+    {
+      "query": "let Gemini finish what it is saying before it addresses a delayed tool result",
+      "evidence": "WHEN_IDLE",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/services/google/gemini_live/llm.py",
+      "module_path": "pipecat.services.google.gemini_live.llm",
+      "class_name": "GeminiLiveLLMService",
+      "method_name": "_tool_result"
+    },
+    {
+      "query": "wrap a class constructor to translate an old keyword argument to the new one",
+      "evidence": "@functools.wraps(init)",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/utils/deprecation.py",
+      "module_path": "pipecat.utils.deprecation",
+      "class_name": "",
+      "method_name": "renamed_init_field"
+    },
+    {
+      "query": "start a fresh watchdog for every new speech-to-text connection",
+      "evidence": "The watchdog stops when its connection closes",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/services/cartesia/turns/stt.py",
+      "module_path": "pipecat.services.cartesia.turns.stt",
+      "class_name": "CartesiaTurnsSTTService",
+      "method_name": "_receive_messages"
+    },
+    {
+      "query": "only report the bot's tone of voice when it differs from the previous one",
+      "evidence": "delivery == self._expression_delivery",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/evals/events.py",
+      "module_path": "pipecat.evals.events",
+      "class_name": "EvalEventStream",
+      "method_name": "_expression_event"
+    },
+    {
+      "query": "each parallel branch is wrapped with an entry and exit processor to control pushed frames",
+      "evidence": "We add a source before the pipeline and a sink after",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/pipeline/parallel_pipeline.py",
+      "module_path": "pipecat.pipeline.parallel_pipeline",
+      "class_name": "ParallelPipeline",
+      "method_name": "__init__"
+    },
+    {
+      "query": "escape regex metacharacters in the start and end delimiters",
+      "evidence": "Escape special regex characters",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/utils/text/pattern_pair_aggregator.py",
+      "module_path": "pipecat.utils.text.pattern_pair_aggregator",
+      "class_name": "PatternPairAggregator",
+      "method_name": "_process_complete_patterns"
+    },
+    {
+      "query": "parse JSON from an incoming protobuf message into an input transport message",
+      "evidence": "InputTransportMessageFrame(message=msg)",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/serializers/protobuf.py",
+      "module_path": "pipecat.serializers.protobuf",
+      "class_name": "ProtobufFrameSerializer",
+      "method_name": "deserialize"
+    },
+    {
+      "query": "remove punctuation from configured wake words before building match patterns",
+      "evidence": "so the phrases are too",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/turns/user_start/wake_phrase_user_turn_start_strategy.py",
+      "module_path": "pipecat.turns.user_start.wake_phrase_user_turn_start_strategy",
+      "class_name": "WakePhraseUserTurnStartStrategy",
+      "method_name": "__init__"
+    },
+    {
+      "query": "restore the previous voice activity detector state if changing the sample rate fails",
+      "evidence": "Snapshot current state for rollback",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/audio/vad/aic_quail_vad.py",
+      "module_path": "pipecat.audio.vad.aic_quail_vad",
+      "class_name": "AICQuailVADAnalyzer",
+      "method_name": "set_sample_rate"
+    },
+    {
+      "query": "warn when both a system instruction and an initial system message are given to OpenAI Responses",
+      "evidence": "heck for conflict: system_instruction",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/adapters/llm/services/open_ai_responses_adapter.py",
+      "module_path": "pipecat.adapters.llm.services.open_ai_responses_adapter",
+      "class_name": "OpenAIResponsesLLMAdapter",
+      "method_name": "get_llm_invocation_params"
+    },
+    {
+      "query": "warn when the configured sample rate differs from what Together outputs",
+      "evidence": "Together TTS streams at",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/services/together/tts.py",
+      "module_path": "pipecat.services.together.tts",
+      "class_name": "TogetherTTSService",
+      "method_name": "__init__"
+    },
+    {
+      "query": "processors for a simulated caller persona with its own LLM in the eval client",
+      "evidence": "persona.llm,",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/evals/client.py",
+      "module_path": "pipecat.evals.client",
+      "class_name": "EvalClient",
+      "method_name": "_processors"
+    },
+    {
+      "query": "track that a spoken reply is still owed after a tool output is written",
+      "evidence": "self._reply_owed = True",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/services/rime/realtime/llm.py",
+      "module_path": "pipecat.services.rime.realtime.llm",
+      "class_name": "RimeRealtimeLLMService",
+      "method_name": "push_frame"
+    },
+    {
+      "query": "include the judge's reason in the failure when a tool call evaluation does not pass",
+      "evidence": "judge said",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/evals/matcher.py",
+      "module_path": "pipecat.evals.matcher",
+      "class_name": "ExpectationMatcher",
+      "method_name": "_check_call_judge"
+    },
+    {
+      "query": "emit the whole text as one token when not inside a tag",
+      "evidence": "full input as a single token",
+      "repo": "pipecat-ai/pipecat",
+      "path": "src/pipecat/utils/text/skip_tags_aggregator.py",
+      "module_path": "pipecat.utils.text.skip_tags_aggregator",
+      "class_name": "SkipTagsAggregator",
+      "method_name": "aggregate"
+    }
+  ],
+  "no_answer": [
+    "how long to proof sourdough bread before baking",
+    "best hiking trails near Mount Rainier in July",
+    "change the oil filter on a 2015 Honda Civic",
+    "difference between Roth and traditional retirement accounts",
+    "who won the 1998 football world cup final",
+    "how to prune tomato plants for a larger harvest",
+    "symptoms of vitamin D deficiency in adults",
+    "knitting pattern for a cable stitch scarf",
+    "what is the capital gains tax rate in Portugal",
+    "how to remove red wine stains from carpet",
+    "train a puppy to walk on a leash",
+    "history of the Ottoman Empire in the sixteenth century"
+  ]
+}

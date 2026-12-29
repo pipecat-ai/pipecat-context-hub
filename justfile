@@ -34,6 +34,12 @@ benchmark-perf-report out="artifacts/benchmarks/chromadb-perf.json":
 benchmark-rerank:
     PIPECAT_HUB_ENABLE_RERANK_BENCHMARK=1 uv run pytest tests/benchmarks/test_rerank_settings.py -m benchmark -v -s
 
+# Optional: PIPECAT_HUB_RERANK_WINDOW_OUTPUT (path of a JSON report with per-query ranks).
+# Compare reranking the best window of each chunk with its first 1,000 characters
+# (needs cached models and an index with more than the default repositories)
+benchmark-rerank-window:
+    PIPECAT_HUB_ENABLE_RERANK_WINDOW_BENCHMARK=1 uv run pytest tests/benchmarks/test_rerank_window.py -m benchmark -v -s
+
 # Optional: PIPECAT_HUB_HTTP_LOAD_SECS (seconds per step, default 20) and
 # PIPECAT_HUB_HTTP_LOAD_CLIENTS (client counts, default 1,4,16,100).
 # Load-test `serve --transport http` (needs a built index and cached models)

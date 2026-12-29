@@ -311,6 +311,39 @@ class TestCrossEncoderReranker:
         result = asyncio.run(ce.rerank([], "query"))
         assert result == []
 
+    def test_scores_one_best_window_per_candidate(self):
+        """The model gets one pair per candidate, holding a match past the first 1,000 characters."""
+        import asyncio
+
+        from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
+
+        class Recorder:
+            pairs: list[tuple[str, str]] = []
+
+            def predict(self, sentences: list[tuple[str, str]]) -> list[float]:
+                self.pairs = list(sentences)
+                return [float("watchdog" in text) for _, text in sentences]
+
+        late = _make_result("late", score=0.1)
+        late.chunk.content = "filler line\n" * 200 + "restart the watchdog\n"
+        short = _make_result("short", score=0.9)
+        candidates = [short, late]
+        before = [r.model_copy(deep=True) for r in candidates]
+
+        ce = CrossEncoderReranker(enabled=True)
+        model = Recorder()
+        ce._model = model
+        result = asyncio.run(ce.rerank(candidates, "watchdog"))
+
+        assert len(model.pairs) == 2
+        assert model.pairs[0] == ("watchdog", short.chunk.content)
+        assert "restart the watchdog" in model.pairs[1][1]
+        assert len(model.pairs[1][1]) <= 1000
+        assert [r.chunk.chunk_id for r in result] == ["late", "short"]
+        assert {r.chunk.chunk_id: r.chunk for r in result} == {
+            r.chunk.chunk_id: r.chunk for r in before
+        }
+
 
 class TestRerank:
     """Tests for the full rerank() pipeline."""
