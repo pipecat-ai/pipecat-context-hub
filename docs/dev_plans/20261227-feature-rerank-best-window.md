@@ -205,14 +205,14 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 ## Findings
 
 - **TypeScript/JavaScript sets (decided before any result).** Only 42 to 44 example chunks hold a unique comment past character 1,000, because 118 of 15,536 are longer than 1,500 characters. The `code` set therefore uses all it finds (at least 40), and a `source` TypeScript/JavaScript set of 100 was added under the same 80% target.
-- **Phase 2 result: every limit passed.** Measured on the code in e58aa05 (after the eighth review round and two runs of `/code-review`), with 73 repositories indexed and pipecat at 8ffe5512. On the default repositories alone, four of the ten sampled sets are too small and the run fails. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
+- **Phase 2 result: every limit passed.** Measured on be73636 (after the eighth review round and three runs of `/code-review`), with 73 repositories indexed and pipecat at 8ffe5512. On the default repositories alone, four of the ten sampled sets are too small and the run fails. Each cell is the first 1,000 characters -> the best window (queries gained/lost).
 
 | Set | n | Top 1 | Top 5 | Top 10 | Low confidence |
 |---|---|---|---|---|---|
-| source python, past | 100 | 11% -> 85% (+74/-0) | 30% -> 98% (+68/-0) | 44% -> 98% (+54/-0) | 21% -> 1% |
-| source python, before | 100 | 76% -> 73% (+0/-3) | 91% -> 91% (+0/-0) | 97% -> 96% (+0/-1) | 1% -> 1% |
+| source python, past | 100 | 11% -> 84% (+74/-1) | 30% -> 98% (+68/-0) | 44% -> 98% (+54/-0) | 21% -> 1% |
+| source python, before | 100 | 76% -> 73% (+0/-3) | 91% -> 91% (+0/-0) | 97% -> 97% (+0/-0) | 1% -> 1% |
 | code python, past | 100 | 16% -> 81% (+67/-2) | 36% -> 94% (+59/-1) | 53% -> 99% (+46/-0) | 42% -> 4% |
-| code python, before | 100 | 90% -> 88% (+0/-2) | 99% -> 99% (+0/-0) | 99% -> 99% (+0/-0) | 3% -> 3% |
+| code python, before | 100 | 90% -> 89% (+1/-2) | 99% -> 99% (+0/-0) | 99% -> 99% (+0/-0) | 3% -> 3% |
 | source ts/js, past | 100 | 17% -> 93% (+76/-0) | 35% -> 99% (+64/-0) | 45% -> 99% (+54/-0) | 54% -> 6% |
 | source ts/js, before | 100 | 86% -> 84% (+0/-2) | 99% -> 98% (+0/-1) | 100% -> 100% (+0/-0) | 4% -> 4% |
 | code ts/js, past | 42 | 2% -> 81% (+33/-0) | 12% -> 93% (+34/-0) | 21% -> 100% (+33/-0) | 33% -> 5% |
@@ -222,11 +222,11 @@ All figures come from the Phase 2 run on the shipped code, against its own `cont
 | handwritten | 27 | 7% -> 19% (+3/-0) | 26% -> 33% (+2/-0) | 41% -> 41% (+1/-1) | 15% -> 15% |
 | no answer (source, code, docs) | 36 | - | - | - | 100% -> 100% |
 
-- **Small top-1 cost on queries that already worked.** Over the five before-the-cut sets, 7 of 500 queries moved from first to second or third and none moved up to first. In the top 5, one was gained and one lost; in the top 10, one was lost. No single set shows a significant loss, but pooled they do (sign test p = 0.016), so the cost is real. Python `source` lost 3 points, exactly its limit.
+- **Small top-1 cost on queries that already worked.** Over the five before-the-cut sets, 7 of 500 queries moved from first to second or third and one moved up to first. In the top 5, one was gained and one lost; the top 10 did not change. No single set shows a significant loss, and pooled they stay just above the limit (sign test p = 0.07), so treat the cost as real. Python `source` lost 3 points, exactly its limit.
 - **Paraphrases gain little:** handwritten top 10 stayed at 41% (one gained, one lost).
 - **Low confidence** fell where the right result is now found and stayed at 100% for the no-answer questions.
-- **Common words** alone moved 0% to 3% of windows.
-- **Cost:** `best_window` took 0.4 ms per search at the median and 1.6 ms at p95, 2.8 and 3.6 ms for five concepts, and 44 and 46 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 10.6 ms per pair before and 10.7 ms after, with 252 and 248 tokens.
+- **Common words** alone move no windows, because they no longer count. While they did, they moved 0% to 3%.
+- **Cost:** `best_window` took 0.4 ms per search at the median and 1.5 ms at p95, 2.5 and 2.8 ms for five concepts, and 44 and 45 ms for 20 candidates of 99,755 characters queried with that chunk's 60 most common words. Model time was 11.9 ms per pair before and 12.0 ms after, with 252 and 248 tokens.
 - **Load:** no measurable slowdown. `benchmark-http-load` at 16 clients for 15 seconds a step ran eight times, alternating between 8aaee82 (`main`) and 839a6ad in balanced order (branch, main, main, branch, then the reverse). The first run is left out, because the load average reached 100 during it:
 
   | Code | Runs | Searches/s, median (range) | Server CPU per search | The same two, one search in four with five concepts |
@@ -301,6 +301,10 @@ Found by a second `/code-review` and fixed in e58aa05:
 
 - **Words in the label (differs from the plan above).** The plan counts only the content of later windows. The class name in a query then counted for the start of a method but not for a later window whose label has it, so "TTSService reconnect" tied and the start was scored. A later window now counts its label too, and must also have a query word that the start lacks, so a label alone still never wins. For 60 queries of a class name and one word past the cut, the target was in the top 5 for 24 before and 52 after. The benchmark passed every limit. Its table changed for one query, which fell out of the top 10 in the Python `source` set before the cut. Smoke item 68 holds three live queries for this rule, frozen in `tests/fixtures/rerank_window/smoke_item_68.json`; the 30 checks above do not include them.
 
+Found by a third `/code-review` and fixed in be73636:
+
+- **Common words (differs from the plan above).** The plan counts every word of three letters or more. Once a later window counted its label, that label gave it the class and method of the query for free, and one "and" or "what" that the start lacked was enough to win. `KrispVivaFilter.filter` fell from first to tenth for "how does KrispVivaFilter filter work and what does it call". A fixed list of 55 common words, the one the benchmark already had, no longer counts. For 600 questions that name a method (three phrasings over one new random sample of 200 methods; two of the phrasings were first used after the fix), first place against the first 1,000 characters went from 11 gained and 41 lost to 8 gained and 9 lost. The benchmark passed every limit; no set changed by more than one query. Smoke item 69 holds two live queries, frozen in `tests/fixtures/rerank_window/smoke_item_69.json`. The live ranking checks (35 with items 68 and 69) and the MCP client checks (51) passed on this fix.
+
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
 Accepted, not fixed:
@@ -311,10 +315,10 @@ Accepted, not fixed:
 
 ## Final Results
 
-Measured on e58aa05 with pipecat 8ffe5512 indexed. The full table is under Findings. The load and rerank times are from before the accented-word and label fixes. The first adds about 3% to the time of choosing windows.
+Measured on be73636, with pipecat 8ffe5512 indexed. The full table is under Findings. The load and rerank times are from before the accented-word, label and common-word fixes. The first adds about 3% to the time of choosing windows.
 
 - Text past character 1,000: the right result is in the top 5 for 93% to 99% of queries, up from 12% to 36%.
-- Text before it: 7 of 500 queries slipped from first place to second or third, and none moved up to first. One entered the top 5, one left it, and one left the top 10.
+- Text before it: 7 of 500 queries slipped from first place to second or third, and one moved up to first. One entered the top 5, one left it, and the top 10 did not change.
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
-- Cost: 1.6 ms per search at p95; rerank time did not change, and the server used the same CPU time per search within 2%.
+- Cost: 1.5 ms per search at p95; rerank time did not change, and the server used the same CPU time per search within 2%.
 - Every acceptance limit passed.
