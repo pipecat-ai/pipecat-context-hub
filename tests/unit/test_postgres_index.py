@@ -36,6 +36,7 @@ from urllib.parse import quote
 
 import pytest
 from click.testing import CliRunner
+from git import Repo as GitRepo
 from mcp import types
 from pydantic import SecretStr
 
@@ -48,6 +49,7 @@ from pipecat_context_hub.services.index.vector import EXACT_FILTER_KEYS, POST_FI
 from pipecat_context_hub.services.ingest import github_ingest
 from pipecat_context_hub.services.ingest.deprecation_map import (
     REGISTRY_RELATIVE_PATH,
+    REMOVALS_RELATIVE_PATH,
     DeprecationMap,
 )
 from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
@@ -2514,6 +2516,147 @@ class TestRefreshOnEachStorage:
             # The files have lost the docs by then. Postgres takes the old ones back.
             assert ("docs:content_hash" in metadata) is bool(counts.get(_DOCS))
             assert counts.get(_DOCS) or status == "error"
+
+
+class TestIndexesThatShareADataDir:
+    """They share the clones. What a refresh says of the framework is about the commit that
+    its index has, wherever the last refresh of another index left the clone."""
+
+    _PINS = {"v1.0.0": ({"InOld"}, "0"), "head": ({"InHead", "Gone"}, "1")}
+
+    @pytest.fixture
+    def refresh(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
+        """Run it on one of the storages with only the framework online, a real repository
+        with two commits. Gives its output, and the deprecated names and the version that the
+        index then has."""
+        origin = tmp_path / "origin"
+
+        def commit(files: dict[str, str]) -> None:
+            for name, text in files.items():
+                (origin / name).parent.mkdir(parents=True, exist_ok=True)
+                (origin / name).write_text(text)
+            git.git.add("-A")
+            git.index.commit("made")
+
+        def registry(key: str, name: str) -> str:
+            return json.dumps({key: [{"subject": name, "kind": "class", "message": "x"}]})
+
+        with GitRepo.init(origin) as git:
+            commit(
+                {
+                    "src/pipecat/__init__.py": "def run():\n    return 1\n",
+                    REGISTRY_RELATIVE_PATH.as_posix(): registry("deprecations", "InOld"),
+                }
+            )
+            git.git.update_ref("refs/tags/v1.0.0", "HEAD")
+            commit(
+                {
+                    REGISTRY_RELATIVE_PATH.as_posix(): registry("deprecations", "InHead"),
+                    REMOVALS_RELATIVE_PATH.as_posix(): registry("removals", "Gone"),
+                }
+            )
+        config = tmp_path / "gitconfig"
+        config.write_text(
+            f'[url "{origin.as_uri()}"]\n insteadOf = https://github.com/{_FRAMEWORK}.git\n'
+        )
+        for key, value in {
+            "GIT_CONFIG_GLOBAL": str(config),
+            "PIPECAT_HUB_DATA_DIR": str(tmp_path / "data"),
+            "PIPECAT_HUB_MIN_FREE_GB": "0",
+            "PIPECAT_HUB_RERANKER_ENABLED": "0",
+        }.items():
+            monkeypatch.setenv(key, value)
+        clone = GitHubRepoIngester.clone_or_fetch
+
+        def only_the_framework(
+            self: GitHubRepoIngester, slug: str, *args: Any, **options: Any
+        ) -> CloneResult:
+            if slug != _FRAMEWORK:
+                raise OSError("offline")
+            return clone(self, slug, *args, **options)
+
+        async def offline(self: DocsCrawler) -> str:
+            raise OSError("offline")
+
+        def embed(self: EmbeddingService, records: list[ChunkedRecord]) -> list[ChunkedRecord]:
+            vector = _random_embedding(0)
+            return [record.model_copy(update={"embedding": vector}) for record in records]
+
+        monkeypatch.setattr(DocsCrawler, "fetch_llms_txt", offline)
+        monkeypatch.setattr(GitHubRepoIngester, "clone_or_fetch", only_the_framework)
+        monkeypatch.setattr(EmbeddingService, "ensure_model", lambda self: None)
+        monkeypatch.setattr(EmbeddingService, "embed_records", embed)
+
+        def run(database: str | None, pin: str) -> tuple[str, set[str], str | None]:
+            if database is None:
+                monkeypatch.delenv("PIPECAT_HUB_DATABASE_URL", raising=False)
+            else:
+                monkeypatch.setenv("PIPECAT_HUB_DATABASE_URL", database)
+            result = CliRunner().invoke(
+                cli.main, ["refresh", "--framework-version", pin], catch_exceptions=False
+            )
+            assert result.exit_code == 0, result.output
+            storage = StorageConfig()
+            index: Any = (
+                IndexStore(storage) if database is None else pg.PostgresServingIndex(storage)
+            )
+            try:
+                metadata = index.get_all_metadata()
+            finally:
+                index.close()
+            found = DeprecationMap.load(storage.deprecation_map_for(lambda: metadata))
+            assert found.pipecat_commit_sha == metadata[f"repo:{_FRAMEWORK}:commit_sha"]
+            assert metadata["indexed_framework_version"] == "1.0.0"
+            return result.output, set(found.entries), metadata["indexed_framework_commits_ahead"]
+
+        return run
+
+    @needs_server
+    @pytest.mark.parametrize("pins", [("v1.0.0", "head"), ("head", "v1.0.0")])
+    @pytest.mark.parametrize("files_first", [True, False])
+    def test_the_other_one_moved_the_clone(
+        self,
+        refresh: Callable[..., Any],
+        storage: StorageConfig,
+        pins: tuple[str, str],
+        files_first: bool,
+    ) -> None:
+        assert storage.database_url is not None
+        ours, theirs = None, storage.database_url.get_secret_value()
+        if not files_first:
+            ours, theirs = theirs, ours
+        assert refresh(ours, pins[0])[1:] == self._PINS[pins[0]]
+        assert refresh(theirs, pins[1])[1:] == self._PINS[pins[1]]
+        output, *found = refresh(ours, pins[0])
+        assert re.search(rf"^{_FRAMEWORK} +skipped ", output, re.M), output
+        assert tuple(found) == self._PINS[pins[0]]
+
+    @pytest.mark.parametrize("pin", _PINS)
+    def test_the_clone_was_made_anew(
+        self, refresh: Callable[..., Any], tmp_path: Path, pin: str
+    ) -> None:
+        """It has no files until a commit is checked out."""
+        refresh(None, pin)
+        github_ingest._force_rmtree(tmp_path / "data/repos/pipecat-ai_pipecat")
+        output, *found = refresh(None, pin)
+        assert re.search(rf"^{_FRAMEWORK} +skipped ", output, re.M), output
+        assert tuple(found) == self._PINS[pin]
+
+    def test_a_commit_that_cannot_be_checked_out(
+        self,
+        refresh: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The map and what is said of it stay as they were."""
+        before = refresh(None, "head")
+
+        def fail(*_: Any) -> None:
+            raise OSError("no space left")
+
+        monkeypatch.setattr(GitHubRepoIngester, "checkout_commit", fail)
+        assert refresh(None, "head")[1:] == before[1:]
+        assert "preserving existing map: no space left" in caplog.text
 
 
 # ---------------------------------------------------------------------------

@@ -2258,8 +2258,8 @@ def refresh(
         # ----- 3. Deprecation map -----
         # Built solely from pipecat's machine-readable registry
         # (scripts/deprecations/deprecations.json) — the single source of truth.
-        # It reflects the current checkout, so --framework-version pins it to the
-        # registry as it stood at that tag.
+        # It is read from the checkout of the commit it is labelled with, so
+        # --framework-version pins it to the registry as it stood at that tag.
         from pipecat_context_hub.services.ingest.deprecation_map import (
             REGISTRY_RELATIVE_PATH,
             REMOVALS_RELATIVE_PATH,
@@ -2277,6 +2277,11 @@ def refresh(
             fw_path, fw_sha = prefetched[framework_slug]
             registry_path = fw_path / REGISTRY_RELATIVE_PATH
             try:
+                if framework_slug not in ingested_repos:
+                    # An unchanged repo was not checked out. Another index that uses this
+                    # data dir can have left the clone at another commit, and a new clone
+                    # has no files yet. The version stamp below reads HEAD too.
+                    await asyncio.to_thread(github.checkout_commit, fw_path, fw_sha)
                 dep_map = build_deprecation_map_from_registry(registry_path, commit_sha=fw_sha)
                 # Merge removed symbols (no-op until pipecat ships removals.json).
                 add_removals_from_registry(dep_map, fw_path / REMOVALS_RELATIVE_PATH)

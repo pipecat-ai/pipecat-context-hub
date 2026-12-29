@@ -58,6 +58,8 @@ This changelog retains repository and Context Hub package history.
   `refresh`.
 - **`refresh` reports docs without a page as an error.** An error page that the docs site sends as a
   success counted as an update of the docs. The next `refresh` now tries again.
+- **`check_deprecation` keeps its data when the clone of Pipecat is made anew.** If the index was
+  already up to date then, `refresh` replaced the list of deprecated APIs with an empty one.
 - **On Windows, `repos add` and `repos remove` edit the list that is in use** when `config.toml`
   spells `PIPECAT_HUB_EXTRA_REPOS` in another case. They added a second key before, and one of the
   two was ignored. If a file has both, the first counts, and a warning names the other.

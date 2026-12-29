@@ -120,7 +120,8 @@ shared hub is hosted are not.
   word that the query repeats is looked up once, and its score is multiplied.
 - **The deprecation map** stays a file in the data directory, one for each Pipecat commit. It is
   written before the build is published, and the build's metadata names it, so both change in the
-  same step. Several databases can share a data directory.
+  same step. Several databases can share a data directory. They share the clones too, so an unchanged
+  Pipecat is checked out again before the file and the version are taken from its clone.
 
 ## Results
 
