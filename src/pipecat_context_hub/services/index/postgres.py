@@ -663,11 +663,62 @@ class _BuildReader:
         return page
 
 
-# The schema that holds pgvector. It can be any.
-_PGVECTOR_SCHEMA = sql.SQL(
-    "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace"
-    " WHERE e.extname = 'vector'"
+# Whom the hub trusts with pgvector. `pg_database_owner`, which owns `public` since
+# Postgres 15, stands for the owner of the database.
+_TRUSTED_OWNERS = sql.SQL(
+    "SELECT oid FROM pg_roles"
+    " WHERE rolsuper OR rolname IN (current_user, 'pg_database_owner')"
+    " UNION ALL SELECT datdba FROM pg_database WHERE datname = current_database()"
 )
+# Readers trust the owner of the index in any case.
+_TRUSTED_BY_READERS = sql.SQL(
+    "{} UNION ALL SELECT nspowner FROM pg_namespace WHERE nspname = 'pipecat_hub'"
+).format(_TRUSTED_OWNERS)
+
+
+def _pgvector_query(trusted: sql.SQL | sql.Composed) -> sql.Composed:
+    """The schema that holds pgvector, which can be any, and what about it is not *trusted*.
+
+    The owner of the schema can rename it, and the owner of the extension can move that to
+    another one. Either could then put a `vector` of their own under the name that the hub
+    writes in its statements. Someone who may only create objects in the schema cannot: the
+    hub's types match pgvector's exactly, so an overload is never chosen.
+    """
+    return sql.SQL(
+        "SELECT n.nspname, unsafe.what, unsafe.owner"
+        " FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace"
+        " LEFT JOIN LATERAL ("
+        " SELECT o.what, pg_get_userbyid(o.owner) AS owner"
+        " FROM (VALUES ('schema', n.nspowner), ('extension', e.extowner)) o (what, owner)"
+        " WHERE o.owner NOT IN ({}) ORDER BY o.what DESC LIMIT 1) unsafe ON true"
+        " WHERE e.extname = 'vector'"
+    ).format(trusted)
+
+
+def _checked_pgvector(location: str, schema: str, unsafe: str | None, owner: str | None) -> str:
+    """*schema*, if its name can be written in a statement. The one place that decides it."""
+    if unsafe is None:
+        return schema
+    if unsafe == "schema":
+        problem = f"the schema {schema!r}, which holds it,"
+        remedy = "move it to a schema of one of these: `ALTER EXTENSION vector SET SCHEMA <schema>`"
+    else:
+        problem, remedy = "the extension", "install it again as one of these"
+    raise _untrusted(location, problem, owner, remedy)
+
+
+def _untrusted(
+    location: str, problem: str, owner: str | None, remedy: str
+) -> IndexUnavailableError:
+    # Only in the log: an MCP client gets the message.
+    logger.warning("In the database at %s, %s belongs to the user %r", location, problem, owner)
+    return IndexUnavailableError(
+        f"The hub does not use pgvector in the database at {location}: {problem} belongs to "
+        "another database user, who could make the hub run code with the rights of its own. "
+        "It trusts its own user, superusers and the owner of the database. Have an "
+        f"administrator {remedy} (docs/configuration.md)."
+    )
+
 
 # What `refresh` must not use: the owner of a table, or of the schema, can put code on it
 # that runs with the rights of whoever writes to it (a trigger, or a view in its place).
@@ -684,22 +735,24 @@ _UNSAFE_OBJECTS = (
 )
 
 
-def _live_build(conn: _Conn) -> tuple[int, str] | None:
+def _live_build(conn: _Conn, location: str) -> tuple[int, str] | None:
     """The live build and the schema that holds pgvector. None when there is no build that
     this version can read."""
     try:
         row = conn.execute(
-            # Without pgvector, a schema where nobody can put another `vector`.
             sql.SQL(
-                "SELECT b.id, coalesce(({}), 'pg_catalog')"
-                " FROM pipecat_hub.live l JOIN pipecat_hub.build b ON b.id = l.build"
+                "SELECT b.id, v.* FROM pipecat_hub.live l"
+                " JOIN pipecat_hub.build b ON b.id = l.build LEFT JOIN ({}) v ON true"
                 " WHERE l.address = %s AND b.format = %s"
-            ).format(_PGVECTOR_SCHEMA),
+            ).format(_pgvector_query(_TRUSTED_BY_READERS)),
             (_ADDRESS, _FORMAT),
         ).fetchone()
     except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
         return None  # nothing was ever written here
-    return None if row is None else (int(row[0]), str(row[1]))
+    if row is None:
+        return None
+    # Without pgvector, a schema where nobody can put another `vector`.
+    return int(row[0]), _checked_pgvector(location, row[1] or "pg_catalog", row[2], row[3])
 
 
 def _configure(conn: _Conn) -> None:
@@ -792,7 +845,7 @@ class PostgresIndexStore:
         ).fetchall():
             logger.info("Dropping what a refresh that did not finish left")
             self._drop(unfinished)
-        live = _live_build(conn)
+        live = _live_build(conn, self.location)
         self._live = (
             None if live is None else _BuildReader(live[0], pgvector, self._run, self._tokenizer)
         )
@@ -821,25 +874,57 @@ class PostgresIndexStore:
 
     def _find_pgvector(self) -> str:
         """The schema that holds pgvector, which is installed if it is missing."""
-        conn = self._conn
         # Looked up first, because creating one that exists can still need
         # rights that the role may lack.
-        found = conn.execute(_PGVECTOR_SCHEMA).fetchone()
+        found = self._installed_pgvector()
         if found is None:
             try:
-                with conn.transaction():
-                    # Where this user's new objects go; pg_catalog refuses them.
-                    conn.execute("SET LOCAL search_path TO DEFAULT")
-                    conn.execute("CREATE EXTENSION vector")
-                found = conn.execute(_PGVECTOR_SCHEMA).fetchone()
+                with self._conn.transaction():
+                    found = self._install_pgvector()
             except psycopg.Error as exc:
                 raise IndexUnavailableError(
                     f"The database at {self.location} needs the pgvector extension, and it "
                     f"could not be created: {str(exc).strip()}. Install pgvector on the server, "
                     "then run `CREATE EXTENSION vector` in this database as an administrator."
                 ) from exc
-        assert found is not None  # nosec B101 - it was found, or it was just created
-        return str(found[0])
+        return found
+
+    def _installed_pgvector(self) -> str | None:
+        row = self._conn.execute(_pgvector_query(_TRUSTED_OWNERS)).fetchone()
+        return None if row is None else _checked_pgvector(self.location, *row)
+
+    def _install_pgvector(self) -> str:
+        """Install pgvector where this user's new objects go, if that is a safe place."""
+        conn = self._conn
+        conn.execute("SET LOCAL search_path TO DEFAULT")
+        row = conn.execute("SELECT pg_catalog.current_schema()").fetchone()
+        conn.execute("SET LOCAL search_path TO pg_catalog, pg_temp")
+        schema = "" if row is None or row[0] is None else str(row[0])
+        # Before the extension's script runs there.
+        owner = conn.execute(
+            sql.SQL(
+                "SELECT pg_get_userbyid(nspowner), nspowner IN ({}) FROM pg_namespace"
+                " WHERE nspname = %s"
+            ).format(_TRUSTED_OWNERS),
+            (schema,),
+        ).fetchone()
+        if owner is None:
+            raise IndexUnavailableError(
+                f"The database at {self.location} needs the pgvector extension, and the search "
+                "path of the hub's user names no schema to create it in. Have an administrator "
+                "run `CREATE EXTENSION vector SCHEMA public` in this database."
+            )
+        if not owner[1]:
+            raise _untrusted(
+                self.location,
+                f"the schema {schema!r}, where it would be installed,",
+                owner[0],
+                "run `CREATE EXTENSION vector SCHEMA public` in this database",
+            )
+        conn.execute(sql.SQL("CREATE EXTENSION vector SCHEMA {}").format(sql.Identifier(schema)))
+        found = self._installed_pgvector()
+        assert found is not None  # nosec B101 - it was just created
+        return found
 
     def _find_next_id(self) -> None:
         self._next_id = int(self._reader.rows("SELECT coalesce(max(id), 0) + 1 FROM {chunk}")[0][0])
@@ -1402,7 +1487,7 @@ class PostgresServingIndex:
     def _latest_reader(self) -> _BuildReader:
         if self._pinned is not None:
             return self._pinned
-        live = self._with_connection(_live_build)
+        live = self._with_connection(lambda conn: _live_build(conn, self.location))
         if live is None:
             raise _not_built(self.location)
         reader = _BuildReader(*live, self._run, self._tokenizer)

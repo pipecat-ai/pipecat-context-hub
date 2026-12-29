@@ -83,6 +83,18 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   missing (an administrator may have to run `CREATE EXTENSION vector`), and a schema
   named `pipecat_hub`. A user that may not create schemas needs that one made for it:
   `CREATE SCHEMA pipecat_hub AUTHORIZATION <user>`.
+- **pgvector has to be in trusted hands.** Whoever owns the extension, or the schema that it is in,
+  could put something else in its place that runs with the rights of the hub's user. So `refresh`,
+  `serve` and the query commands use it only if each of the two belongs to their own user, to a
+  superuser or to the owner of the database. Readers also accept the owner of the schema
+  `pipecat_hub`. Other users may have the right to create objects in that schema. `refresh` installs
+  pgvector in the first schema of its user's search path, under the same rule. If the hub refuses,
+  its log names the owner. An administrator can then move the extension
+  (`ALTER EXTENSION vector SET SCHEMA public`), or make a trusted user the owner of its schema
+  (`ALTER SCHEMA <schema> OWNER TO <user>`). The owner of an extension cannot be changed: it has to
+  be dropped and created again as a trusted user. `DROP EXTENSION vector CASCADE` also deletes
+  every column of vectors in the database, those of other programs too, so run
+  `refresh --reset-index` afterwards.
 - **`refresh` writes only to a schema of its own user.** The owner of the schema `pipecat_hub`, or
   of the tables `build`, `metadata` and `live` in it, could make a write run their code with the
   rights of the hub's user. So `refresh` stops with exit code 2, before it writes to them, unless

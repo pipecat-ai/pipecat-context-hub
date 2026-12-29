@@ -164,7 +164,11 @@ Four rules, each enforced in one place:
 - A name in a query never finds an object that another database user put in a schema that both can
   use: `_configure` sets the search path to `pg_catalog, pg_temp` before any other statement. So
   write pgvector's schema before each of its names: `{pgvector}.vector`,
-  `OPERATOR({pgvector}.<=>)`. The objects of the schema `pipecat_hub` are named with it. The writer
+  `OPERATOR({pgvector}.<=>)`. Take that schema only from `_checked_pgvector` (through
+  `_find_pgvector` for the writer and `_live_build` for readers): the owner of the schema or of the
+  extension could put something else under the name, so both must be the hub's own user, a superuser
+  or the owner of the database, or for a reader the owner of `pipecat_hub`. Keep the types of the
+  arguments exactly pgvector's, or an overload by someone who may write to that schema could fit better. The objects of the schema `pipecat_hub` are named with it. The writer
   uses them only if its own user or a superuser owns the schema and the shared tables
   (`_refuse_unsafe_objects`, before its first write; a new shared table goes into that check).
   Readers do not check: they may be another user, and trust the owner of the index.

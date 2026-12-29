@@ -1086,6 +1086,149 @@ class TestBuilds:
                 conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
                 conn.execute(sql.SQL("DROP ROLE {}").format(role))
 
+    @pytest.mark.parametrize("role", ["writer", "reader", "install"])
+    def test_pgvector_is_used_only_from_a_trusted_owner(
+        self, tmp_path: Path, role: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The owner of its schema can rename that, and the owner of the extension can move
+        it. Then something else can stand under the name that the hub writes."""
+        assert _SERVER
+        end = uuid.uuid4().hex[:12]
+        users = [f"{name}_{end}" for name in ("hub", "other", "admin", "indexer", "root")]
+        hub, other, admin_user, indexer, root = users
+        name = f"pipecat_hub_test_{end}"
+        # Where the hub installs it: first in the default search path is "$user".
+        schema = hub if role == "install" else "ext"
+        trusted = [hub, root, admin_user, "pg_database_owner", *[indexer] * (role == "reader")]
+        url = conninfo.make_conninfo(_SERVER, dbname=name)
+        config = StorageConfig(
+            data_dir=tmp_path,
+            database_url=SecretStr(conninfo.make_conninfo(url, user=hub, password="x")),
+        )
+
+        def use() -> None:
+            """What the hub does with pgvector in this role."""
+            if role != "reader":
+                _publish(config, [_make_record("a", "text")])
+                return
+            index = pg.PostgresServingIndex(config)
+            try:
+                assert _ids(_vector(index, 0)) == ["a"]
+            finally:
+                index.close()
+
+        with psycopg.connect(_SERVER, autocommit=True) as server:
+            for user in users:
+                server.execute(f"CREATE ROLE {user} LOGIN PASSWORD 'x'")
+            server.execute(f"ALTER ROLE {root} SUPERUSER")
+            server.execute(f"CREATE DATABASE {name} OWNER {admin_user}")
+            try:
+                with psycopg.connect(url, autocommit=True) as conn:
+                    conn.execute(f"CREATE SCHEMA {schema}")
+                    if role == "install":
+                        # pgvector's own rule. So the hub's user is a superuser here.
+                        conn.execute(f"ALTER ROLE {hub} SUPERUSER")
+                    else:
+                        conn.execute(f"CREATE EXTENSION vector SCHEMA {schema}")
+                    if role == "writer":
+                        conn.execute(f"CREATE SCHEMA pipecat_hub AUTHORIZATION {hub}")
+                    if role == "reader":
+                        _publish(
+                            config.model_copy(update={"database_url": SecretStr(url)}),
+                            [_make_record("a", "text")],
+                        )
+                        conn.execute(f"ALTER SCHEMA pipecat_hub OWNER TO {indexer}")
+                        conn.execute(f"GRANT USAGE ON SCHEMA pipecat_hub TO {hub}")
+                        conn.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA pipecat_hub TO {hub}")
+                    cases = itertools.product(
+                        [*trusted, other], ["schema", "extension"][: 1 + (role != "install")]
+                    )
+                    for owner, owned in cases:
+                        if role == "install":
+                            conn.execute("DROP SCHEMA IF EXISTS pipecat_hub CASCADE")
+                            conn.execute("DROP EXTENSION IF EXISTS vector CASCADE")
+                        schema_owner, extension_owner = (
+                            (owner, root) if owned == "schema" else (root, owner)
+                        )
+                        conn.execute(f"ALTER SCHEMA {schema} OWNER TO {schema_owner}")
+                        conn.execute(f"GRANT ALL ON SCHEMA {schema} TO {hub}")
+                        # There is no command for it; a user who lost superuser rights
+                        # after installing pgvector is such an owner.
+                        conn.execute(
+                            "UPDATE pg_extension SET extowner = %s::regrole"
+                            " WHERE extname = 'vector'",
+                            (extension_owner,),
+                        )
+                        if owner != other:
+                            use()
+                            where = conn.execute(
+                                "SELECT extnamespace::regnamespace::text FROM pg_extension"
+                                " WHERE extname = 'vector'"
+                            ).fetchone()
+                            assert where == (schema,)
+                            continue
+                        caplog.clear()
+                        with pytest.raises(IndexUnavailableError) as refused:
+                            use()
+                        assert f"the {owned}" in str(refused.value)
+                        assert "docs/configuration.md" in str(refused.value)
+                        assert other not in str(refused.value) and other in caplog.text
+                        with pytest.raises(SystemExit) as stopped:
+                            if role == "reader":
+                                with cli_query._exit_when_unavailable():
+                                    reopening.open_index_for_reading(config)
+                            else:
+                                cli._open_index_store_or_exit(
+                                    HubConfig(storage=config),
+                                    logging.getLogger("test"),
+                                    rebuild=False,
+                                )
+                        assert stopped.value.code == EXIT_INDEX_UNREADY
+                        if role == "install":  # before the extension's script ran there
+                            assert "where it would be installed" in str(refused.value)
+                            left = conn.execute(
+                                "SELECT extname FROM pg_extension WHERE extname = 'vector'"
+                            ).fetchall()
+                            assert left == []
+            finally:
+                server.execute(f"DROP DATABASE {name} WITH (FORCE)")
+                for user in users:
+                    server.execute(f"DROP ROLE {user}")
+
+    def test_an_install_that_ends_in_the_wrong_hands_is_undone(
+        self, storage: StorageConfig, database: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The schema gets another owner between the check and the installation."""
+        other = f"other_{uuid.uuid4().hex[:12]}"
+        execute = psycopg.Connection.execute
+
+        def then_give_away(conn: Any, query: Any, *args: Any, **options: Any) -> Any:
+            result = execute(conn, query, *args, **options)
+            if isinstance(query, sql.Composed) and "CREATE EXTENSION" in query.as_string():
+                execute(conn, f"ALTER SCHEMA public OWNER TO {other}")
+            return result
+
+        with psycopg.connect(database, autocommit=True) as conn:
+            conn.execute(f"CREATE ROLE {other}")
+            try:
+                conn.execute("DROP EXTENSION IF EXISTS vector CASCADE")
+                with monkeypatch.context() as patched:
+                    patched.setattr(psycopg.Connection, "execute", then_give_away)
+                    with pytest.raises(IndexUnavailableError, match="schema 'public', which holds"):
+                        pg.PostgresIndexStore(storage)
+                left = conn.execute("SELECT FROM pg_extension WHERE extname = 'vector'").fetchall()
+                assert left == []
+                # Nor does it look for another place when there is none.
+                conn.execute("DROP SCHEMA IF EXISTS nowhere")
+                with monkeypatch.context() as patched:
+                    patched.setenv("PGOPTIONS", "-c search_path=nowhere")
+                    with pytest.raises(IndexUnavailableError, match="names no schema"):
+                        pg.PostgresIndexStore(storage)
+                pg.PostgresIndexStore(storage).close()
+            finally:
+                conn.execute(f"REASSIGN OWNED BY {other} TO CURRENT_USER")
+                conn.execute(f"DROP ROLE {other}")
+
     def test_the_hub_installs_pgvector_where_the_database_wants_it(
         self, storage: StorageConfig, database: str, serving: Any
     ) -> None:

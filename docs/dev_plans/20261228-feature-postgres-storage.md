@@ -93,6 +93,13 @@ shared hub is hosted are not.
 - **pgvector can be in any schema**, and other users may be able to write to that one. So the first
   statement of each session sets the search path to `pg_catalog` (and `pg_temp`, last), and the
   hub looks up the schema and writes it before each name of pgvector's.
+- **The owners of pgvector must be trusted**, that of the extension and that of its schema: the hub's
+  own user, a superuser, the owner of the database, or for a reader the owner of `pipecat_hub`. The
+  one can move the extension and the other can rename the schema, and then something else can stand
+  under the name that the hub writes. Someone who may only create objects in the schema cannot do
+  that. The statement that finds the schema checks both, for the writer and in each call of a
+  reader. An installation checks the schema first, because the extension's script runs in it, and
+  again in the same transaction.
 - **`refresh` writes only to its own schema.** Before its first write it checks that the schema and
   the shared tables belong to its user or to a superuser, and that they are tables. The owner could
   otherwise put a trigger there that runs with the rights of the hub's user. It checks again after

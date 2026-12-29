@@ -181,6 +181,10 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   it, belongs to another database user. If that user is yours, run `refresh` as that user. If not,
   have an administrator look at who made it, and drop the schema; the next `refresh` builds the
   index anew. The reason is in [the configuration guide](configuration.md#keeping-the-index-in-postgres).
+- **`does not use pgvector in the database at …`** — the pgvector extension, or the schema that
+  holds it, belongs to a user that the hub does not trust. Its log names that user. What to do is in
+  [the configuration guide](configuration.md#keeping-the-index-in-postgres), under "pgvector has to
+  be in trusted hands".
 - **`The index database at … stopped working during the refresh`** — the index in use is
   unchanged. Run `refresh` again; it starts from the beginning.
 - **`stopped working at the end of the refresh`** — the connection was lost while the new index
