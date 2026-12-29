@@ -842,6 +842,7 @@ class TestBuilds:
                 with pytest.raises(IndexUnavailableError, match=rf"hub\.live belongs .*{other}"):
                     pg.PostgresIndexStore(storage)
             finally:
+                conn.execute("RESET ROLE")
                 conn.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(role))
                 conn.execute(sql.SQL("DROP ROLE {}").format(role))
 
