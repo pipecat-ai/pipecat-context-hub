@@ -246,6 +246,8 @@ def _connect_options(url: str) -> dict[str, Any]:
         "autocommit": True,
         "prepare_threshold": None,
         "connect_timeout": _CONNECT_TIMEOUT_SECS,
+        # Else the driver gives text as bytes if the database or PGCLIENTENCODING says SQL_ASCII.
+        "client_encoding": "utf8",
         **{key: value for key, value in _KEEPALIVE.items() if key not in given},
     }
 

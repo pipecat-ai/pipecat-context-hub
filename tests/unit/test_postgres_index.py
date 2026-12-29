@@ -519,6 +519,25 @@ class TestBuilds:
         pg.PostgresIndexStore(storage).close()  # tables, but nothing published
         assert "holds no index yet" in serving().unavailable_reason()
 
+    @pytest.mark.parametrize("option", [False, True])
+    def test_text_is_text_whatever_the_encoding(
+        self, storage: StorageConfig, serving: Any, monkeypatch: Any, option: bool
+    ) -> None:
+        if option:
+            url = storage.database_url.get_secret_value()  # type: ignore[union-attr]
+            url = conninfo.make_conninfo(url, client_encoding="SQL_ASCII")
+            storage = storage.model_copy(update={"database_url": SecretStr(url)})
+        monkeypatch.setenv("PGCLIENTENCODING", "SQL_ASCII")
+        for _ in range(2):  # the second one finds the extension and copies the first
+            _publish(storage, [_make_record("x", "naïve 日本")])
+        reader = pg.PostgresServingIndex(storage)
+        try:
+            query = IndexQuery(query_text="naïve", limit=1)
+            found = asyncio.run(reader.snapshot().keyword_search(query))
+        finally:
+            reader.close()
+        assert [hit.chunk.content for hit in found] == ["naïve 日本"]
+
     def test_a_vector_can_be_larger_than_a_page(self, storage: StorageConfig, serving: Any) -> None:
         large = [_make_record(name, name) for name in ("near", "far")]
         for record, last in zip(large, (0.0, 9.0), strict=True):
