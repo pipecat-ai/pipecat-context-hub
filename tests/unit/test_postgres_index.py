@@ -2860,6 +2860,12 @@ class TestAddress:
             ("postgresql:///hub?hostaddr=::1", "postgresql://[::1]:5432/hub"),
             ("postgresql://db/hub?hostaddr=10.0.0.8", "postgresql://db:5432/hub"),
             (f"dbname=hub hostaddr=u:{_SECRET}@db", "postgresql://(invalid address)"),
+            ("postgresql://a,b/hub", "postgresql://a,b:5432,5432/hub"),
+            ("postgresql://a:1,b/hub", "postgresql://a,b:1,5432/hub"),
+            ("postgresql:///hub?service=prod", "postgresql://(service prod)/hub"),
+            ("service=prod", "postgresql://(service prod)/"),
+            ("postgresql://db/hub?service=prod", "postgresql://db:5432/hub"),
+            (f"service=u:{_SECRET}@db", "postgresql://(invalid address)"),
         ],
     )
     def test_description(self, url: str, shown: str) -> None:
@@ -2871,6 +2877,10 @@ class TestAddress:
         monkeypatch.setenv("PGPORT", "6000")
         assert pg.describe_database("postgresql:///hub") == "postgresql://db:6000/hub"
         assert pg.describe_database("postgresql://a:1/hub") == "postgresql://a:1/hub"
+        monkeypatch.setenv("PGDATABASE", "other")
+        assert pg.describe_database("postgresql://a:1") == "postgresql://a:1/other"
+        monkeypatch.setenv("PGSERVICE", "prod")
+        assert pg.describe_database("postgresql:///hub") == "postgresql://(service prod)/hub"
 
     @pytest.mark.parametrize("place", sorted(_PLACES))
     def test_no_password_is_shown(self, place: str, tmp_path: Path) -> None:

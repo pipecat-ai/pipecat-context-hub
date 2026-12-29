@@ -225,9 +225,16 @@ def _location(url: str) -> str | None:
     def given(key: str, variable: str) -> list[str]:
         return str(info.get(key) or os.environ.get(variable) or "").split(",")
 
+    name = str(info.get("dbname") or os.environ.get("PGDATABASE") or "")
+    service = str(info.get("service") or os.environ.get("PGSERVICE") or "")
+    if service and not (info.get("host") or info.get("hostaddr")):
+        # The driver reads the rest from its service file, which comes before the variables.
+        name = str(info.get("dbname") or "")
+        if not all(_DATABASE.fullmatch(part) for part in (service, name) if part):
+            return None
+        return f"postgresql://(service {service})/{name}"
     names, addresses = given("host", "PGHOST"), given("hostaddr", "PGHOSTADDR")
     ports = given("port", "PGPORT")
-    name = str(info.get("dbname") or "")
     if not all(_is_host(host) for host in (*names, *addresses) if host):
         return None
     hosts = names if any(names) else addresses
@@ -236,7 +243,7 @@ def _location(url: str) -> str | None:
     if name and not _DATABASE.fullmatch(name):
         return None
     shown = ",".join(f"[{host}]" if ":" in host else host for host in hosts)
-    return f"postgresql://{shown or 'localhost'}:{','.join(ports) or 5432}/{name}"
+    return f"postgresql://{shown or 'localhost'}:{','.join(p or '5432' for p in ports)}/{name}"
 
 
 def _connect_options(url: str) -> dict[str, Any]:
