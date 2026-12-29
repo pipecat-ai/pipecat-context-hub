@@ -88,6 +88,14 @@ _PLACES: dict[str, tuple[str, str | None]] = {
     "url, IPv6, raw": ("postgresql://u:{pw}@[::1]:6000/hub", "postgresql://[::1]:6000/hub"),
     "url, socket": ("postgresql://u:{quoted}@/hub?host=/run/pg", "postgresql:///run/pg:5432/hub"),
     "url, socket, raw": ("postgresql://u:{pw}@/hub?host=/run/pg", "postgresql:///run/pg:5432/hub"),
+    "url, not UTF-8": ("postgresql://u:{quoted}%ff@db/hub", None),
+    "url, empty label": ("postgresql://u:{quoted}@a..b/hub", None),
+    "url, long label": (f"postgresql://u:{{quoted}}@{'a' * 64}.example/hub", None),
+    "url, long name in IDNA": (f"postgresql://u:{{quoted}}@{'ü' * 60}/hub", None),
+    "url, longest label": (
+        f"postgresql://u:{{quoted}}@{'a' * 63}.example./hub",
+        f"postgresql://{'a' * 63}.example.:5432/hub",
+    ),
     "option": ("postgresql://db/hub?user=u&password={quoted}", "postgresql://db:5432/hub"),
     "option, raw": ("postgresql://db/hub?user=u&password={pw}", "postgresql://db:5432/hub"),
     "address as ?host=": ("postgresql:///hub?host=u:{pw}@db", None),
@@ -1543,6 +1551,9 @@ class TestAddress:
             f"postgresql://u:{_SECRET}@127.0.0.1:1/x",
             f"postgresql://u:x@{_SECRET}@127.0.0.1:1/x",
             f"postgresql://u:{_SECRET}/x@127.0.0.1:1/x",
+            f"postgresql://u:{_SECRET}%ff@127.0.0.1:1/x",
+            f"postgresql://u:{_SECRET}@a..b:1/x",
+            f"postgresql://u:{_SECRET}@{'a' * 64}.example:1/x",
         ],
     )
     def test_unusable_address(self, url: str, tmp_path: Path, monkeypatch: Any) -> None:

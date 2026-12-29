@@ -184,8 +184,15 @@ _DATABASE = re.compile(r"[\w.$ -]+")
 
 
 def _is_host(value: str) -> bool:
+    if _SOCKET_DIR.fullmatch(value):
+        return True
+    try:
+        # As the driver does to look the name up: an empty or too long label fails.
+        value.encode("idna")
+    except UnicodeError:
+        return False
     if ":" not in value:
-        return bool(_HOST_NAME.fullmatch(value) or _SOCKET_DIR.fullmatch(value))
+        return bool(_HOST_NAME.fullmatch(value))
     address, _, zone = value.partition("%")
     try:
         ipaddress.IPv6Address(address)
@@ -205,7 +212,7 @@ def _location(url: str) -> str | None:
         return None
     try:
         info = conninfo_to_dict(url)
-    except psycopg.Error:
+    except (psycopg.Error, UnicodeError):  # UnicodeError: percent-encoding that is not UTF-8
         return None
     hosts = str(info.get("host") or "").split(",")
     ports = str(info.get("port") or "").split(",")
