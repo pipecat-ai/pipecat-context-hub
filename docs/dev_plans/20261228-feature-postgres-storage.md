@@ -149,6 +149,8 @@ machine, with the default corpus (28,392 records). The reranker was not availabl
   missing until the machine has refreshed too.
 - Old deprecation map files (about 0.6 MB each) are not deleted, because another database may
   use them.
+- An older version of the hub that shares the data directory deletes the deprecation map files with
+  `refresh --reset-index`. No lock of this version can prevent that: it deletes them at any time.
 - A search that is still running after two more refreshes were published fails, and asks for a
   retry.
 - After an interrupted refresh, the next one does all of its work again.

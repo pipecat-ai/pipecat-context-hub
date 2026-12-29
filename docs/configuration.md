@@ -161,6 +161,9 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   that machine has run `refresh` for the same Pipecat commit. There is one such file for each
   indexed Pipecat commit, `deprecation_map_pg_<commit>.json`, of about 0.6 MB. Old ones are not deleted, because
   another database may use them; you can delete them yourself.
+- **Do not share the data directory with an older version of the hub.** Its
+  `refresh --reset-index` deletes the whole directory, the list of deprecated APIs too, even
+  while a newer version is refreshing. Another `refresh` brings the list back.
 - **The [index metadata contract](index-contract.md) covers only the files.** Tools that read
   `metadata.db` directly do not see an index in Postgres.
 
