@@ -292,8 +292,11 @@ class SourceIngester:
             except ValueError:
                 errors.append(f"RST file escapes repo: {rst_file}")
                 continue
-
-            type_defs = parse_rst_types(rst_file)
+            try:
+                type_defs = parse_rst_types(rst_file)
+            except OSError as exc:
+                errors.append(f"Error reading {rst_file.relative_to(clone_dir).as_posix()}: {exc}")
+                continue
             if not type_defs:
                 continue
 

@@ -1113,6 +1113,25 @@ class TestSymlinksAreNotFollowed:
 
         assert [p.name for p in seen] == ["types.rst"]
 
+    async def test_a_docs_file_that_cannot_be_read_is_an_error(self, tmp_path: Path, monkeypatch):
+        """Without one, the refresh would record the source as complete without its types."""
+        clone_dir = self._clone(tmp_path)
+        (clone_dir / "docs").mkdir()
+        types = clone_dir / "docs" / "types.rst"
+        types.write_text("anything")
+        read_text = Path.read_text
+
+        def fail(path: Path, *args, **kwargs):
+            if path == types:
+                raise OSError("disk error")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail)
+
+        result, _ = await self._ingest(tmp_path)
+
+        assert [e for e in result.errors if "types.rst" in e and "disk error" in e]
+
     def test_symlinked_subdir_does_not_make_a_ts_project(self, tmp_path: Path):
         clone_dir = tmp_path / "repo"
         clone_dir.mkdir()

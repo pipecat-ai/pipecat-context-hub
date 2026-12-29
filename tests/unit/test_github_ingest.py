@@ -1063,6 +1063,32 @@ class TestGitHubRepoIngester:
         assert result.errors[0].startswith(first + "\n  ")
         assert result.errors[0].count("\n  ") == first.count("\n  ") + 1
 
+    async def test_a_readme_that_cannot_be_read_is_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Without one, the refresh would record the repo as complete without its README."""
+        repo_dir = _create_fake_repo(
+            tmp_path / "data" / "repos", "test-org_test-repo", {"README.txt": "A repo."}
+        )
+        read_text = Path.read_text
+
+        def fail(path: Path, *args, **kwargs):
+            if path.name == "README.txt":
+                raise OSError("disk error")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail)
+        ingester = GitHubRepoIngester(self._make_config(tmp_path), _make_mock_writer())
+        from git import Repo as GitRepo
+
+        sha = GitRepo(str(repo_dir)).head.commit.hexsha
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, sha, None)
+        ):
+            result = await ingester.ingest()
+
+        assert [e for e in result.errors if "README" in e and "disk error" in e]
+
     async def test_ingest_upsert_failure_is_reported_as_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):

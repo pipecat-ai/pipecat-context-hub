@@ -759,7 +759,8 @@ def _build_readme_chunk(
 ) -> ChunkedRecord | None:
     """Build a doc chunk from the repo README for zero-code-chunk repos.
 
-    Returns ``None`` if no README is found or if it is empty.
+    Returns ``None`` if no README is found or if it is empty. Raises ``OSError``
+    if it cannot be read.
     """
     for name in ("README.md", "readme.md", "README.rst", "README.txt", "README"):
         readme_path = repo_path / name
@@ -768,11 +769,7 @@ def _build_readme_chunk(
     else:
         return None
 
-    try:
-        content = readme_path.read_text(encoding="utf-8", errors="replace").strip()
-    except Exception:
-        return None
-
+    content = readme_path.read_text(encoding="utf-8", errors="replace").strip()
     if not content:
         return None
 
@@ -1398,7 +1395,11 @@ class GitHubRepoIngester:
         # This ensures repos like iOS/Android SDKs (no code files matching
         # _CODE_EXTENSIONS) are still discoverable via search_docs.
         if not records:
-            readme_record = _build_readme_chunk(repo_path, repo_slug, commit_sha, now)
+            try:
+                readme_record = _build_readme_chunk(repo_path, repo_slug, commit_sha, now)
+            except OSError as exc:
+                errors.append(f"Error reading the README of {repo_slug}: {exc}")
+                readme_record = None
             if readme_record:
                 records.append(readme_record)
                 logger.info(
