@@ -15,7 +15,9 @@ Every query has one known target chunk and runs twice through
 ``HybridRetriever``: once as shipped, and once with ``best_window`` replaced by
 the first 1,000 characters of the chunk. Sampled queries are comments or
 sentences copied from the index, so they favour keyword search; the handwritten
-ones paraphrase behaviour that appears past character 1,000 of the target.
+ones paraphrase behaviour that appears past character 1,000 of the target. Two
+more sets use the names that the label of a later window repeats: a class name
+with one word from late in a method, and questions that name a method.
 
 It always measures the default models on the default index: ``tests/conftest.py``
 removes the other ``PIPECAT_HUB_*`` settings, and the acceptance limits were set
@@ -58,16 +60,23 @@ _MIN_WORDS = 6
 # Example chunks are cut near 1,000 characters except for long single functions,
 # so few TypeScript or JavaScript ones hold a comment past the cut.
 _SMALLER_SETS = {"code ts/js, past": 40}
+# More queries and longer chunks than the other sets. When "and" alone could choose
+# a window, about 5% of these questions lost first place, and fewer near the cut.
+_QUESTIONS = 300
+_MIN_QUESTION_CHUNK = 1500
+_MAX_WORD_CHUNKS = 150  # a word in more chunks than this says little about its target
 _LIMIT = 10
 _TOPS = (1, 5, 10)
 _LARGEST_CANDIDATES = 20
 _LARGEST_QUERY_WORDS = 60
 _COST_QUERIES_PER_SET = 5
 
-# Acceptance limits from docs/dev_plans/20261227-feature-rerank-best-window.md.
+# Acceptance limits from docs/dev_plans/20261227-feature-rerank-best-window.md. Its
+# Findings give the one for questions, which was set after the plan was signed.
 _MIN_PAST_TOP5 = 0.80
 _MAX_DOCS_PAST_LOSS = 0.02
 _MAX_BEFORE_LOSS = {1: 0.03, 5: 0.02}
+_MAX_QUESTION_LOSS = {1: 0.02, 5: 0.02}
 _MAX_HANDWRITTEN_NET_LOSS = 2
 _MIN_HANDWRITTEN = 24
 _MIN_NO_ANSWER = 10
@@ -77,6 +86,16 @@ _MAX_WINDOW_MS = 50.0
 _PY_COMMENT = re.compile(r"(?m)^[ \t]*# ([A-Z][^\n]{30,120})$")
 _JS_COMMENT = re.compile(r"(?m)^[ \t]*// ([A-Z][^\n]{30,120})$")
 _SENTENCE = re.compile(r"(?:(?<=\n)|(?<=\. ))([A-Z][^.\n|<>{}`\[\]]{40,160}\.)(?=\s|$)")
+
+_WORD = re.compile(r"[A-Za-z0-9]{3,}")
+
+_LATE_WORD_SET = "class name + late word, past"
+_QUESTION_SET = "question naming a method"
+_QUESTION_FORMS = (
+    "how does {owner} {method} work and what does it call",
+    "what does {owner} {method} do and when is it called",
+    "where is {method} in {owner} used and why does it need this",
+)
 
 _JS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx")
 
@@ -166,6 +185,77 @@ def _sample(
         if len(rows) == _SAMPLE:
             break
     return rows
+
+
+def _long_methods(chunks: list[ChunkedRecord]) -> list[tuple[ChunkedRecord, str, str]]:
+    """Python methods longer than the cut that no other chunk shares a name with."""
+
+    def names(chunk: ChunkedRecord) -> tuple[str, str]:
+        meta = chunk.metadata
+        return meta.get("class_name") or "", meta.get("method_name") or ""
+
+    count = Counter(names(chunk) for chunk in chunks)
+    methods = [
+        (chunk, *names(chunk))
+        for chunk in chunks
+        if len(chunk.content) > _CUT
+        and chunk.path.endswith(".py")
+        and all(names(chunk))
+        and count[names(chunk)] == 1
+    ]
+    random.Random(_SEED).shuffle(methods)
+    return methods
+
+
+def _late_words(chunks: list[ChunkedRecord]) -> list[_Row]:
+    """A class name and a word that only one chunk of the class has, past the cut."""
+    words = [{word.lower() for word in _WORD.findall(chunk.content)} for chunk in chunks]
+    everywhere = Counter(word for found in words for word in found)
+    in_class: dict[str, Counter[str]] = {}
+    for chunk, found in zip(chunks, words, strict=True):
+        in_class.setdefault(chunk.metadata.get("class_name") or "", Counter()).update(found)
+    rng = random.Random(_SEED)
+    rows: list[_Row] = []
+    for chunk, owner, method in _long_methods(chunks):
+        start = {match.group().lower() for match in _WORD.finditer(chunk.content[:_CUT])}
+        label = {word.lower() for word in _WORD.findall(f"{chunk.path} {owner} {method}")}
+        late = sorted(
+            {
+                word
+                for match in _WORD.finditer(chunk.content, _CUT)
+                if (word := match.group().lower()).isalpha()
+                and len(word) > 4
+                and in_class[owner][word] == 1
+                and everywhere[word] <= _MAX_WORD_CHUNKS
+            }
+            - start
+            - label
+            - COMMON_WORDS
+        )
+        if late:
+            rows.append(_Row(f"{owner} {rng.choice(late)}", chunk.chunk_id, _name(chunk)))
+        if len(rows) == _SAMPLE:
+            break
+    return rows
+
+
+def _questions(chunks: list[ChunkedRecord]) -> list[_Row]:
+    """One question for each method, with its name written as separate words."""
+    methods = [
+        found
+        for found in _long_methods(chunks)
+        if len(found[0].content) > _MIN_QUESTION_CHUNK and not found[2].startswith("__")
+    ]
+    return [
+        _Row(
+            _QUESTION_FORMS[number % len(_QUESTION_FORMS)].format(
+                owner=owner, method=" ".join(method.replace("_", " ").split())
+            ),
+            chunk.chunk_id,
+            _name(chunk),
+        )
+        for number, (chunk, owner, method) in enumerate(methods[:_QUESTIONS])
+    ]
 
 
 def _handwritten(chunks: list[ChunkedRecord], cases: list[dict[str, str]]) -> list[_Row]:
@@ -323,6 +413,8 @@ def _check_set(name: str, rows: list[_Row]) -> list[str]:
         allowed = {10: _MAX_HANDWRITTEN_NET_LOSS}
     elif name == "docs, past":
         allowed = {5: _MAX_DOCS_PAST_LOSS * len(rows)}
+    elif name == _QUESTION_SET:
+        allowed = {top: share * len(rows) for top, share in _MAX_QUESTION_LOSS.items()}
     elif name.endswith(", before"):
         allowed = {top: share * len(rows) for top, share in _MAX_BEFORE_LOSS.items()}
     elif _share(rows, "window", 5) < _MIN_PAST_TOP5:
@@ -444,6 +536,12 @@ def test_rerank_window(monkeypatch: pytest.MonkeyPatch) -> None:
                     "index more repositories (`repos add`, then `refresh`)"
                 )
                 sets[f"{name}, {side}"] = (content_type, rows)
+        for name, rows, needed in (
+            (_LATE_WORD_SET, _late_words(chunks["source"]), _SAMPLE),
+            (_QUESTION_SET, _questions(chunks["source"]), _QUESTIONS),
+        ):
+            assert len(rows) >= needed, f"{name}: only {len(rows)} of {needed} queries found"
+            sets[name] = ("source", rows)
         handwritten = _handwritten(chunks["source"], fixture["handwritten"])
         assert len(handwritten) >= _MIN_HANDWRITTEN, f"only {len(handwritten)} targets resolve"
         sets["handwritten"] = ("source", handwritten)
