@@ -175,6 +175,15 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   log (stderr), on the line `The index database at … reported`. It is not in the answer to an MCP
   client, because it can name the user and the server. A running `serve` recovers by itself once
   the database is back.
+- **`The index database at … stopped working during the refresh`** — the index in use is
+  unchanged. Run `refresh` again; it starts from the beginning.
+- **`stopped working at the end of the refresh`** — the connection was lost while the new index
+  went live, so the hub cannot know whether it did. `pipecat-context-hub status` shows which index
+  is in use. Both are complete; run `refresh` again to be sure that it is the new one.
+- **`Leaving … out of the index`** — the settings exclude what the index had of that repo, or they
+  exclude a tag that its clone does not have (deleted upstream, or the clone is gone). If the repo
+  could not be fetched, the next `refresh` that can fetch it decides again. Name a commit in
+  `PIPECAT_HUB_TAINTED_REFS` instead of a tag to avoid the second case.
 - **`The index database took too long to answer`** — one read ran into the limit of 8 seconds, or
   into the `statement_timeout` you set, or a whole search took more than 15 seconds. Search for fewer or less common words, or check the load
   of the server.

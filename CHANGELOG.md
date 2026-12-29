@@ -49,6 +49,14 @@ This changelog retains repository and Context Hub package history.
   (3.13.0 is the latest). `orjson` is installed because `chromadb` requires it, and `chromadb`
   calls it only from its HTTP server and HTTP clients, which the hub never uses.
 
+### Fixed
+- **`refresh` reports a README or a docs file of a repo that it cannot read.** It was left out of
+  the index without a word, and the repo counted as up to date. It is now an error of that repo,
+  which the next `refresh` indexes again.
+- **On Windows, `repos add` and `repos remove` edit the list that is in use** when `config.toml`
+  spells `PIPECAT_HUB_EXTRA_REPOS` in another case. They added a second key before, and one of the
+  two was ignored. If a file has both, the first counts, and a warning names the other.
+
 ## [0.10.2] - 2026-11-24
 
 ### Changed

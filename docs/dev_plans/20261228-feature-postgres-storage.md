@@ -29,41 +29,59 @@ shared hub is hosted are not.
 - The driver is an optional extra. Without it, the error says what to install.
 - Keyword results are identical to today's. Vector results are the exact nearest records.
 - `serve` answers normally during a refresh, and no search mixes two indexes.
-- A refresh that fails or is stopped leaves the index in use unchanged.
+- A refresh that fails or is stopped leaves the index in use unchanged, and has no effect on what
+  the next one publishes.
 - Two refreshes cannot write to one database at once, also from two machines.
 
 ## Design
 
 - **A build for each refresh.** `chunk_<n>` (text and metadata), `vec_<n>` (vectors) and
-  `post_<n>` (words with positions) hold one complete index. A refresh copies the live build,
+  `post_<n>` (words with positions) hold one complete index. A refresh first drops what an
+  interrupted one left. Then it copies the live build,
   changes the copy and publishes it by updating one row (`live`) in one transaction. The
   build before it is kept for searches that are still running; older ones are dropped. A failure
   to drop them does not fail the refresh, and the next one tries again.
 - **Separate tables, not partitions of shared ones.** Dropping a build is then a plain
-  `DROP TABLE` that never locks the live one.
-- **The writer** (`PostgresIndexStore`) uses one connection that holds an advisory lock. An
-  unpublished build that it finds when it opens is an interrupted refresh, and is continued.
+  `DROP TABLE` that never locks the live one. A read of a build also names one of its own tables,
+  so it fails with a request to retry once the build is dropped, even where it asks only for
+  metadata, which all builds keep in one table.
+- **The writer** (`PostgresIndexStore`) uses one connection that holds an advisory lock.
   It ignores the time limits that the role or the database sets, which are meant for readers.
+- **An interrupted refresh is not continued** (owner's decision, 2026-12-28). Sources that it had
+  finished are indexed again. Continuing one meant to work out what a run with other settings had
+  left, and each review round found another case where that went wrong.
 - **What may be published.** In a published build, each source is complete at the revision that
-  its marker names, or it is exactly as in the live build, marker included, or it is absent,
-  because it was removed on purpose or never was complete. No record is there without a marker.
-  One function (`_settle_sources`) makes this true, just before publishing and also when an
-  interrupted build is opened. It takes back from the live build what a refresh did not complete.
-  A repo's marker is written in the transaction that clears its pending flag, so finished sources
-  are not indexed again. Policy is checked there too: what is excluded by now is not taken back.
+  its marker names, or it is exactly as in the live build, marker included, because this refresh
+  did not complete it, or it is absent, with everything that describes it, because policy or
+  pruning removed it or it never was complete. No source or revision that policy excludes is
+  there. One function (`_settle_sources`) makes this true for every source, just before
+  publishing, and logs a warning for each one that it takes back or leaves out.
+- **A source without records.** A repo that was indexed without an error and has nothing to index
+  is complete and empty. An error shows a failure, never a count, so the ingesters report each
+  file that they cannot read. Docs without a record are a failure: an error page that is sent
+  with status 200 looks the same.
+- **An excluded tag** is compared with the commit that it names in the local clone. If the clone
+  or the tag is not there, that cannot be decided, and the repo is left out with a warning that
+  names it. The next refresh that can fetch it decides again.
 - **A `--reset-index` build** has nothing to take back from. It is published without the sources
   that failed, never with half of one, and the exit code is the usual one. A later plain `refresh`
   fetches them (owner's decision, 2026-12-28).
-- **An empty build** replaces the live one only if every source was removed on purpose. Then no
-  build is live. If failures made it empty, the live one stays.
+- **An empty build** replaces the live one only if every source was removed on purpose or has
+  become empty. Then no build is live; the same transaction drops the empty one. If failures made
+  it empty, the live one stays.
 - **The reader** (`PostgresServingIndex`) looks up the live build once for each tool call and
   stays on it, for the deprecation map too. It needs neither the refresh lock nor reopening. A
   one-shot command and an export stay on one build for all their reads.
 - **Slow searches** cannot block other calls. A read stops after 8 seconds unless Postgres sets
   another limit, a search starts no read after 15 seconds, and searches together use at most six
   of the eight connections.
-- **pgvector can be in any schema.** Each session looks up which one, and its search path is
-  `pg_catalog` and that schema only.
+- **A connection lost during the last commit** can mean that the new index is live, or not. The
+  error says so, and that `status` shows which.
+- **pgvector can be in any schema**, and other users may be able to write to that one. So the first
+  statement of each session sets the search path to `pg_catalog` (and `pg_temp`, last), and the
+  hub looks up the schema and writes it before each name of pgvector's.
+- **Searches do not use parallel query.** Parallel hash joins of a few long queries used up the
+  shared memory of a container, and searches of other clients failed.
 - **Locks in the data directory.** Every refresh takes `clones.lock`, because refreshes share the
   clones. Only one that writes the embedded index takes `refresh.lock` as well.
 - **The address** is checked in one place (`_location`), against a strict pattern and then
@@ -92,7 +110,9 @@ machine, with the default corpus (28,392 records). The reranker was not availabl
 | Full `refresh` into an empty database | 28,392 records, no errors, 725 s (670 s into Chroma and SQLite) |
 | `refresh` with nothing to update | 19 s, of which about 7 s copies the live build |
 | 2,029 calls to `serve --transport http` while a refresh ran and published | No errors; median 82 ms |
-| `refresh --force` killed after 40 s | The live index was unchanged, and the next refresh continued |
+| `refresh --force` killed after 40 s | The live index was unchanged |
+| Parallel query on and off, 62,990 records, one search at a time (Postgres 18.7 on a Mac) | Keyword median 25 ms with both; vector median 21 ms on, 25 ms off; same results |
+| The same with three clients that send queries of 1,000 characters, 28,000 made-up records | On: all 295 long queries and 4 of 60 short ones of another client failed for lack of shared memory. Off: the 12 long ones ran into the time limit, and all short ones were answered |
 | Database stopped and started under a running `serve` | A tool error after 10 s, then answers again without a restart |
 
 ## Known limits
@@ -104,9 +124,9 @@ machine, with the default corpus (28,392 records). The reranker was not availabl
   use them.
 - A search that is still running after two more refreshes were published fails, and asks for a
   retry.
-- If a refresh is interrupted after it indexed a new Pipecat commit, and the next one cannot
-  fetch Pipecat, the commit before it is published again, because the version of the new one was
-  not recorded.
+- After an interrupted refresh, the next one does all of its work again.
+- A repo with an excluded tag is missing while its clone does not have that tag, for example after
+  the tag was deleted upstream. Naming the commit instead avoids this.
 - If every source fails in a `refresh --reset-index`, the live index stays, with the repos that
   are excluded by now. The next plain `refresh` removes them.
 - The `metadata.db` read contract covers only the embedded index.

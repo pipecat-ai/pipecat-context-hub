@@ -96,13 +96,18 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   `GRANT USAGE ON SCHEMA <schema> TO reader`. The hub finds it there by itself.
 
 - **A `refresh` never disturbs searches.** It fills a separate copy and switches to it at
-  the end, in one step. If it is interrupted, the index in use is unchanged and the next
-  `refresh` continues, without indexing again the sources that were finished. The previous copy is kept until the next refresh, so allow for three
+  the end, in one step. If it is interrupted, the index in use is unchanged. The next `refresh`
+  deletes the unfinished copy and starts again, so it also indexes again what the interrupted one
+  had finished. The previous copy is kept until the next refresh, so allow for three
   copies during a refresh, at about 300 MB each for the default repos.
 - **A source is replaced whole or not at all.** If the docs or a repo cannot be fetched, or fail
   while they are indexed, the new copy keeps what the index in use has of them, and the next
-  `refresh` tries again. A repo that you exclude or prune is removed. If that was the last one,
+  `refresh` tries again. A repo that you exclude or prune is removed, and so are the records of
+  one that has nothing to index any more. If that was the last one,
   there is no index any more, and searches say so.
+- **An excluded tag needs the clone.** `PIPECAT_HUB_TAINTED_REFS` can name a tag, and only the
+  clone in the data directory knows its commit. If the clone or the tag is not there, `refresh`
+  leaves the repo out and says so in a warning. Name the commit instead to avoid that.
 - **`refresh --reset-index` can publish a partial index.** It also builds a new copy, but from
   nothing, so a source that fails is missing afterwards, whole. The summary at the end marks it
   `error`, and a later plain `refresh` fetches it. If every source fails, the index in use stays,
@@ -143,6 +148,9 @@ layers, first-writer-wins, in this order:
    scalars, e.g. `PIPECAT_HUB_EXTRA_REPOS = ["org/repo-a", "org/repo-b"]`, is
    accepted and coerced to the same comma-separated form as the env-var
    form). See [`config.toml.example`](../config.toml.example).
+   On Windows, the names of the keys can be in any case, like those of environment
+   variables, and `repos add` and `repos remove` keep your spelling. If the file has
+   one key in two spellings, the first counts, and a warning names the other.
    Keep it private — `chmod 600 ~/.config/pipecat-context-hub/config.toml`.
    Its values go straight into the process environment, so on POSIX systems a
    world-writable file, or one owned by another user, is ignored with a

@@ -122,7 +122,8 @@ section (the variable table sits just above it).
 
 `PIPECAT_HUB_DATABASE_URL` is the one key that a project cannot set: `load_cwd_dotenv()` skips it,
 and `load_global_config()` does too when the cwd `.env` named the config file. Both loaders compare
-a key only as `_environment_key()` returns it: Windows ignores the case of variable names. A script that must
+a key only as `_environment_key()` returns it: Windows ignores the case of variable names. `config_key_spellings()` finds a
+setting in `config.toml` by that rule, for the loader and the writer. A script that must
 use only its own data dir takes its environment from `scratch_env()`, because the data dir alone
 no longer isolates a `refresh`.
 
@@ -142,17 +143,23 @@ A change to the filters, tokenizer or scoring in `fts.py` or `vector.py` needs t
 `postgres.py` (it takes the filter keys from `vector.py`'s `EXACT_FILTER_KEYS` / `POST_FILTER_KEYS`).
 A change to its tables, or to what they hold, needs a new `_FORMAT`.
 
-Three rules, each enforced in one place:
+Four rules, each enforced in one place:
 
 - What a Postgres build may publish: `cli.py`'s `_settle_sources`, just before `publish()`. Every
   source is complete at the revision its marker names, or as it is in the live build, or absent
-  with its marker. A repo's marker is written in the transaction that clears its pending flag. An
-  error handler around an index write must let `FatalIndexError` through.
+  with its marker and all other metadata about it (`_FRAMEWORK_PROVENANCE_METADATA_KEYS` lists the
+  framework's), and none is excluded. An interrupted refresh is dropped, never continued. An
+  error, not a count, says that an ingest failed, so an ingester reports every file that it cannot
+  read. An error handler around an index write must let `FatalIndexError` through.
 - One tool call reads one build: `PostgresServingIndex.one_call`, around the whole call in
   `create_server`. The deprecation map is loaded for the build that the call reads, never cached
-  for the server.
+  for the server. A read of a table that all builds share goes through `_BuildReader.shared_rows`,
+  so that it fails once the build is dropped.
 - Searches use at most `_SEARCH_CONNECTIONS` of the pool: `_Snapshot._search`. Add no search read
   that goes around it.
+- No session uses an object that another database user made: `_configure` sets the search path to
+  `pg_catalog, pg_temp` before any other statement. So write pgvector's schema before each of its
+  names: `{pgvector}.vector`, `OPERATOR({pgvector}.<=>)`.
 
 In `postgres.py`, `_location()` alone decides whether an address is accepted and what is shown of
 it. A message that reaches an MCP client never quotes the driver: use `_unavailable()`, which logs
