@@ -147,6 +147,7 @@ src/pipecat_context_hub/
 │       ├── hybrid.py               # HybridRetriever (8 tool methods)
 │       ├── rerank.py               # RRF + code-intent reranking
 │       ├── cross_encoder.py        # Cross-encoder reranker
+│       ├── rerank_window.py        # best_window: the part of a chunk the cross-encoder scores
 │       └── evidence.py             # Citation + evidence assembly
 └── server/
     ├── main.py                     # MCP server setup
@@ -198,6 +199,9 @@ Benchmarks:
   refresh/serve cycles, concurrent retrieval, RSS/thread/FD growth
 - **Rerank settings** (`tests/benchmarks/test_rerank_settings.py`) — reranker
   batch size and thread count against latency, throughput and memory
+- **Rerank window** (`tests/benchmarks/test_rerank_window.py`) — compares
+  reranking the best-matching part of each chunk with its first 1,000 characters
+  on known-target queries, and fails when an acceptance limit is missed
 - **HTTP load** (`tests/benchmarks/test_http_load.py`) — starts
   `serve --transport http` and runs concurrent clients against it, reporting
   throughput, latency and memory
@@ -212,6 +216,13 @@ just benchmark-stability
 # Reranker settings and HTTP load (need a built index and cached models)
 just benchmark-rerank
 just benchmark-http-load
+
+# Rerank window: run after changing rerank_window.py or cross_encoder.py
+# (the default repositories are too few; index more with `repos add`, then `refresh`)
+just benchmark-rerank-window
+
+# Rerank window: also write per-query ranks to a JSON report
+PIPECAT_HUB_RERANK_WINDOW_OUTPUT=window.json just benchmark-rerank-window
 
 # Reranker settings: change the seconds per setting (default 3; shorter runs are unreliable)
 PIPECAT_HUB_RERANK_BENCHMARK_SECS=10 just benchmark-rerank

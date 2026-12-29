@@ -649,6 +649,45 @@ the indexed pipecat version; re-verify against the current registry if they drif
     through `hub-http`, and expect a non-empty index and hits. Remove it with
     `claude mcp remove hub-http -s local`. Then press Ctrl-C on the server: it
     logs `Shutdown: index closed.` and `echo $?` prints `0`.
+67. **A match late in a long function.** Run
+    `uv run pipecat-context-hub search-api "Sometimes the HTTP service can take more than 3 seconds without sending"`
+    and expect `TTSService.append_to_audio_context` first, with
+    `low_confidence` `false`. The text is a comment about 1,700 characters into
+    that method's chunk. Until the reranker chose its window, it scored only the first
+    1,000 characters. Rank before: 17, so not in the top 10, with `low_confidence` `true`.
+    Rank after: 1, with `low_confidence` `false`. If upstream removed the comment, take another
+    query from the JSON report of `just benchmark-rerank-window`, which is
+    written only when `PIPECAT_HUB_RERANK_WINDOW_OUTPUT` names a file. Unit
+    counterpart: `test_frozen_live_failure_smoke_item_67`.
+68. **Query words in a window's label (when `rerank_window.py` changes).** A
+    later window starts with a label, such as the function name or file path.
+    Run each query and expect the target first, with `low_confidence` `false`:
+
+    | Command | Expected first | When it was missing from the top 10 |
+    |---|---|---|
+    | `search-api "TTSService pending"` | `TTSService._handle_tts_speak` | the label did not count for later windows |
+    | `search-examples "worker falling"` | `examples/multi-worker/sensor-controller/sensor.py` | the same |
+    | `search-examples "transcription translation"` | `examples/transcription/transcription-gladia-translation.py` | words of the label were dropped from the query |
+
+    The first two failed before e58aa05. The third failed only with a fix that
+    was rejected, so check it when you change how the label counts. The ranks
+    are for pipecat at 8ffe5512. If upstream changed a target, take another query
+    whose words are in the target's label or past character 1,000, but not all
+    in its first 1,000 characters. Unit counterpart:
+    `test_frozen_live_queries_smoke_item_68`, with the text of all three chunks.
+69. **Common words in a question (when `rerank_window.py` changes).** Run each
+    query with `search-api` and expect the target first, with `low_confidence`
+    `false`:
+
+    | Query | Expected first | Rank while common words counted |
+    |---|---|---|
+    | `how does KrispVivaFilter filter work and what does it call` | `KrispVivaFilter.filter` | 10 |
+    | `how does MiniMaxHttpTTSService run tts work and what does it call` | `MiniMaxHttpTTSService.run_tts` | 7 |
+
+    The label of a later window repeats the class and method, so an "and" that
+    the start lacks was enough to score an unrelated part. The ranks are for
+    pipecat at 8ffe5512. Unit counterpart:
+    `test_frozen_live_queries_smoke_item_69`, with the text of both chunks.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.

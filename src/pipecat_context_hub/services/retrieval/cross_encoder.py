@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol, cast
 
+from pipecat_context_hub.services.retrieval.rerank_window import best_window
 from pipecat_context_hub.shared.config import _ALLOWED_RERANKER_MODELS
 from pipecat_context_hub.shared.types import IndexResult
 
@@ -104,7 +105,7 @@ class CrossEncoderReranker:
         top = candidates[: self._top_n]
         rest = candidates[self._top_n :]
 
-        pairs = [(query, r.chunk.content[:1000]) for r in top]
+        pairs = [(query, best_window(r.chunk, query)) for r in top]
         scores = self._model.predict(pairs)
 
         # Rebuild results with sigmoid-normalized cross-encoder scores.
