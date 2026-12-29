@@ -20,6 +20,7 @@ import pytest
 
 from pipecat_context_hub.shared import env_keys, env_loading, paths
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
+from pipecat_context_hub.shared.config_writer import update_extra_repos
 from pipecat_context_hub.shared.env_loading import (
     _INVOCATION_SCOPED_KEYS,
     PRUNE_ENV_VAR,
@@ -130,6 +131,41 @@ class TestKeyCase:
         config.chmod(0o600)
         env_loading.load_env_layers()
         assert key not in os.environ
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("spelling", ["lower name", "mixed name", "all lower"])
+    def test_the_writer_finds_the_key_that_the_loader_reads(
+        self,
+        windows: bool,
+        config: Path,
+        spelling: str,
+        reverse: bool,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An edit changes the list in use, under the file's own spelling of its key. With
+        two spellings in one file, both use the first one on Windows."""
+        repos = env_keys.EXTRA_REPOS_ENV
+        lines = {repos: "a/usual", self._spell(repos, spelling): "a/other"}
+        for names in ([self._spell(repos, spelling)], sorted(lines, reverse=reverse)):
+            config.write_text("".join(f'{name} = ["{lines[name]}"]  # mine\n' for name in names))
+            config.chmod(0o600)
+            used = names[0] if windows else repos
+            os.environ.pop(repos, None)
+            caplog.clear()
+
+            result = update_extra_repos(add=["b/new"])
+
+            before = [lines[used]] if used in names else []
+            assert (result.before, result.after) == (before, [*before, "b/new"])
+            written = tomllib.loads(config.read_text())
+            assert written == {name: [lines[name]] for name in names} | {used: result.after}
+            env_loading.load_env_layers()
+            assert os.environ[repos] == ",".join(result.after)
+            assert ("in another spelling" in caplog.text) is (windows and len(names) == 2)
+            if windows and len(names) == 2:
+                assert repr(names[1]) in caplog.text
+            for name in names if not windows else []:
+                os.environ.pop(name, None)
 
     @pytest.mark.parametrize("source", [".env", "config.toml"])
     def test_other_keys_follow_the_platform(self, windows: bool, config: Path, source: str) -> None:

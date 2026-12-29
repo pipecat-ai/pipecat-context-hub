@@ -22,6 +22,7 @@ import logging
 import os
 import stat
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Final, Literal
 
@@ -1121,16 +1122,38 @@ def check_config_write_target(path: Path) -> None:
         raise ConfigNotTrusted(refusal, logged=True)
 
 
+def config_key_spellings(names: Iterable[str]) -> dict[str, str]:
+    """The top-level keys *names* of a config file: each setting, and how the file spells it.
+
+    The one rule by which the loader and the writer find a setting in the file. On
+    Windows, where a file can hold one setting in two spellings, the first one counts.
+    """
+    spellings: dict[str, str] = {}
+    for name in names:
+        key = _environment_key(name)
+        spellings.setdefault(key if key.startswith(_ENV_PREFIX) else name, name)
+    return spellings
+
+
 def parse_global_config(path: Path) -> dict[str, object]:
     """Read ``path`` via :func:`read_trusted_config` and parse it as TOML.
 
+    Settings are named as the environment names them (:func:`config_key_spellings`).
     A missing file yields ``{}``. :class:`ConfigNotTrusted` propagates;
     invalid TOML raises ``tomllib.TOMLDecodeError`` unwrapped.
     """
     text = read_trusted_config(path)
     if text is None:
         return {}
-    return tomllib.loads(text)
+    data = tomllib.loads(text)
+    spellings = config_key_spellings(data)
+    for name in data.keys() - set(spellings.values()):
+        _module_logger.warning(
+            "config.toml key %r repeats a setting that is already there in another spelling; "
+            "skipping",
+            name,
+        )
+    return {key: data[name] for key, name in spellings.items()}
 
 
 def load_global_config() -> dict[str, str]:
@@ -1171,8 +1194,7 @@ def load_global_config() -> dict[str, str]:
         return applied
 
     loaded = 0
-    for name, value in data.items():
-        key = _environment_key(name)
+    for key, value in data.items():
         if not key.startswith(_ENV_PREFIX):
             if isinstance(value, dict):
                 # A TOML *table* header, not a stray scalar. Settings written
@@ -1186,11 +1208,11 @@ def load_global_config() -> dict[str, str]:
                     _module_logger.warning(
                         "config.toml table %r is not read; %s must be top-level "
                         "key(s), not nested under a section header — skipping",
-                        name,
+                        key,
                         ", ".join(repr(k) for k in nested),
                     )
                     continue
-            _module_logger.warning("config.toml key %r is not a PIPECAT_HUB_* var; skipping", name)
+            _module_logger.warning("config.toml key %r is not a PIPECAT_HUB_* var; skipping", key)
             continue
         # Invocation-scoped first: these keys are deliberately absent from
         # `_KNOWN_KEYS`, so checking typos first would emit two contradictory
