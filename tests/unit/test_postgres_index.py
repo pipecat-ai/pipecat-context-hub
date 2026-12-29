@@ -402,6 +402,22 @@ class TestSameAnswersAsEmbedded:
 # ---------------------------------------------------------------------------
 
 
+# Every read of one build through the index that serves it.
+_READS: dict[str, Callable[[Any], Any]] = {
+    "metadata": lambda index: index.get_all_metadata(),
+    "stats": lambda index: index.get_index_stats(),
+    "counts_by_repo": lambda index: index.get_counts_by_repo(),
+    "vector_count": lambda index: index.vector_count(),
+    "vector_page": lambda index: index.get_vector_page(offset=0, limit=9, include=[])["ids"],
+    "vector_search": lambda index: _vector(index, 0),
+    "keyword_search": lambda index: _keyword(index, "text"),
+    "keyword_search: phrase": lambda index: _keyword(index, "some.text"),
+    "keyword_search: lookup": lambda index: _keyword(
+        index, "", filters={"content_type": "doc"}, filter_only=True
+    ),
+}
+
+
 @needs_server
 class TestBuilds:
     @pytest.fixture
@@ -544,6 +560,28 @@ class TestBuilds:
         """The pool's own retries wait ever longer, and block every other attempt."""
         index = serving()
         assert index._pool.reconnect_timeout <= pg._CONNECT_TIMEOUT_SECS
+
+    @pytest.mark.parametrize("read", sorted(_READS))
+    def test_every_read_of_a_dropped_build_fails(
+        self, storage: StorageConfig, serving: Any, read: str
+    ) -> None:
+        """Also a read of a table that all builds share, which is still there."""
+        _publish(storage, [_make_record("old", "some text")], {"version": "1"})
+        index = serving()
+        with index.one_state():
+            assert _READS[read](index)
+            index._counts.clear()
+            _publish(storage, [_make_record("new", "some text")])
+            assert _READS[read](index)  # still there: it is the one before the live one
+            index._counts.clear()
+            _publish(storage, [_make_record("newer", "some text")])
+            with pytest.raises(IndexUnavailableError, match="replaced during this call"):
+                _READS[read](index)
+        assert _READS[read](index)
+
+    def test_the_reads_above_are_all_there_are(self) -> None:
+        reads = {name for name in vars(pg._BuildReader) if not name.startswith("_")}
+        assert reads - {"rows", "shared_rows"} == {read.split(":")[0] for read in _READS}
 
     def test_database_made_anew(self, storage: StorageConfig, serving: Any, database: str) -> None:
         """Its builds are numbered from 1 again, which must not pass for the old ones."""

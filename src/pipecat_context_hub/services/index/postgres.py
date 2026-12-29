@@ -442,6 +442,16 @@ class _BuildReader:
         """Run *query*, in which ``{chunk}``, ``{vec}`` and ``{post}`` are this build's tables."""
         return self._run(sql.SQL(query).format(**self._tables), params)
 
+    def shared_rows(self, query: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
+        """Run *query* on tables that all builds share.
+
+        They stay when this build is dropped, and would then answer that it holds nothing.
+        Naming one of its own tables as well makes the query fail like every other read,
+        and holds up a drop until the query has ended.
+        """
+        guarded = sql.SQL("WITH own AS (SELECT FROM {chunk}) {query}")
+        return self._run(guarded.format(query=sql.SQL(query), **self._tables), params)
+
     # -- vector half -------------------------------------------------------
 
     def vector_search(self, query: IndexQuery) -> list[IndexResult]:
@@ -594,7 +604,9 @@ class _BuildReader:
 
     def metadata(self) -> dict[str, str]:
         return dict(
-            self.rows("SELECT key, value FROM pipecat_hub.metadata WHERE build = %s", [self.build])
+            self.shared_rows(
+                "SELECT key, value FROM pipecat_hub.metadata WHERE build = %s", [self.build]
+            )
         )
 
     def counts_by_repo(self) -> dict[str, int]:
