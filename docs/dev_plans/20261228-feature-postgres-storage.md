@@ -155,6 +155,8 @@ machine, with the default corpus (28,392 records). The reranker was not availabl
   the tag was deleted upstream. Naming the commit instead avoids this.
 - If a `refresh --reset-index` indexes nothing, and a source that is in the live index failed, the
   live index stays, with the repos that are excluded by now. The next plain `refresh` removes them.
+  It also stays if the only new commit of a repo is excluded and the indexed one is not, because a
+  plain `refresh` keeps that version too (owner's decision, 2026-12-29).
 - The lock for the repo clones is a file beside the data directory. Two containers that share only
   the volume of the data directory do not share that file, so their refreshes can work in the same
   clones at once, and one could index files of another revision. This is the same for the embedded

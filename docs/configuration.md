@@ -139,7 +139,8 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   nothing, so a source that fails is missing afterwards, whole. The summary at the end marks it
   `error`, and a later plain `refresh` fetches it. If nothing could be indexed, and a source
   that is in the index in use failed, that index stays, excluded repos included, until the next
-  `refresh`. A reset does not touch the files in the data
+  `refresh`. It also stays if only the newest commit of a repo is excluded and the indexed one is
+  not, because a plain `refresh` keeps that one too. A reset does not touch the files in the data
   directory.
 - **An index in the data directory stays available** while a `refresh` writes to Postgres. Two
   refreshes that share a data directory still run one at a time, because they share the clones.
