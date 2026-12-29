@@ -197,8 +197,8 @@ Anything not set in any layer falls back to `HubConfig`'s field defaults
 
 One setting is different: `PIPECAT_HUB_DATABASE_URL` is ignored in a project
 `.env`, with a warning, and also in a config file that a `.env` names with
-`PIPECAT_HUB_CONFIG_FILE`, also in the programs that the hub starts. A repo you cloned could otherwise send the hub, and
-the Postgres password stored on your machine (`~/.pgpass`, `PGPASSWORD`), to a
+`PIPECAT_HUB_CONFIG_FILE`. A hub command that such a hub starts ignores that config file's
+address too. A repo you cloned could otherwise send the hub, and the Postgres password stored on your machine (`~/.pgpass`, `PGPASSWORD`), to a
 server of its choice. Set it in the environment or in your own `config.toml`.
 
 For every other setting, a project `.env` outranks `config.toml` — that's true for every

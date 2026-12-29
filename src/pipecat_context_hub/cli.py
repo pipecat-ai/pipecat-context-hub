@@ -2335,7 +2335,8 @@ def refresh(
             # run, or the swap failed leaving no ``latest`` collection): that stops the refresh, exit 2.
             try:
                 kept = index_store.compact_vector()
-                logger.info("Compacted vector index after forced refresh (%d records)", kept)
+                if postgres is None:  # which has nothing to compact
+                    logger.info("Compacted vector index after forced refresh (%d records)", kept)
             except FatalIndexError:
                 raise
             except Exception:

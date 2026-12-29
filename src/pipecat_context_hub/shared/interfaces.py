@@ -71,7 +71,8 @@ class IndexReader(Protocol):
 class ServingIndex(IndexReader, Protocol):
     """The read surface ``serve`` exposes to tool handlers.
 
-    Satisfied by ``IndexStore`` and by ``serve``'s reopening handle.
+    Satisfied by ``IndexStore``, by ``serve``'s reopening handle and by
+    ``PostgresServingIndex``.
     """
 
     @property
