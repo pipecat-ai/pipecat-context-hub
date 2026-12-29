@@ -104,6 +104,9 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   ALTER DEFAULT PRIVILEGES IN SCHEMA pipecat_hub GRANT SELECT ON TABLES TO reader;
   ```
 
+  Grant no more than that. `GRANT ALL` includes `TRIGGER`, with which the other user can make a
+  `refresh` run their code with the rights of the hub's user.
+
   If pgvector is in a schema other than `public`, each user also needs `USAGE` on that one:
   `GRANT USAGE ON SCHEMA <schema> TO reader`. The hub finds it there by itself.
 
