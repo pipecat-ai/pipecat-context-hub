@@ -57,10 +57,6 @@ _FRAMEWORK_VERSION_ENV = "PIPECAT_HUB_FRAMEWORK_VERSION"
 # StorageConfig(data_dir=...) still wins — the env var only sets the default.
 _DATA_DIR_ENV = "PIPECAT_HUB_DATA_DIR"
 
-# Metadata key by which an index in Postgres names its deprecation map: the Pipecat
-# commit that the map was built from.
-DEPRECATION_MAP_KEY = "deprecation_map_id"
-
 
 def _default_database_url() -> SecretStr | None:
     """``PIPECAT_HUB_DATABASE_URL``, or None when it is unset or blank."""
@@ -215,7 +211,7 @@ class StorageConfig(BaseModel):
         """
         if self.database_url is None:
             return self.deprecation_map_path
-        commit = metadata().get(DEPRECATION_MAP_KEY, "")
+        commit = metadata().get("deprecation_map_commit_sha", "")
         if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
             commit = "none"
         return self.data_dir / f"deprecation_map_pg_{commit}.json"

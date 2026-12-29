@@ -54,7 +54,7 @@ from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
 from pipecat_context_hub.services.ingest.github_ingest import CloneResult, GitHubRepoIngester
 from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
 from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
-from pipecat_context_hub.shared.config import DEPRECATION_MAP_KEY, HubConfig, StorageConfig
+from pipecat_context_hub.shared.config import HubConfig, StorageConfig
 from pipecat_context_hub.shared.corpus_hint import corpus_hint
 from pipecat_context_hub.shared.env_loading import load_env_layers
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
@@ -1334,6 +1334,7 @@ def _commit(message: str) -> tuple[str, bytes]:
 _COMMITS = {"old": _commit("old"), "new": _commit("new")}
 _OLD, _NEW = (sha for sha, _ in _COMMITS.values())
 _VERSIONS = {_OLD: "1.0.0", _NEW: "2.0.0"}
+_MAP_KEY = "deprecation_map_commit_sha"
 _EMPTY = "nothing to index"  # what `published` says of a source that is complete without records
 
 
@@ -1689,9 +1690,7 @@ class _World:
             assert key.endswith(":commit_sha") and value == _NEW, key
             found[key.split(":")[1]] = _EMPTY
         about = {
-            key: metadata[key]
-            for key in metadata
-            if key == DEPRECATION_MAP_KEY or "framework" in key or "deprecation" in key
+            key: metadata[key] for key in metadata if "framework" in key or "deprecation" in key
         }
         if _FRAMEWORK in found:
             revision = _NEW if found[_FRAMEWORK] == _EMPTY else found[_FRAMEWORK]
@@ -1700,7 +1699,6 @@ class _World:
                 "indexed_framework_version": _VERSIONS[revision],
                 "indexed_framework_commits_ahead": "0",
                 "deprecation_map_commit_sha": revision,
-                DEPRECATION_MAP_KEY: revision,
             }
             path = self.storage.deprecation_map_for(lambda: metadata)
             assert DeprecationMap.load(path).pipecat_commit_sha == revision
@@ -2072,7 +2070,7 @@ class TestWhatARefreshPublishes:
 
             patched.setattr(pg.PostgresIndexStore, "publish", stop)
             assert world.refresh().exit_code == EXIT_INDEX_UNREADY
-        assert world.storage.deprecation_map_for(lambda: {DEPRECATION_MAP_KEY: _NEW}).exists()
+        assert world.storage.deprecation_map_for(lambda: {_MAP_KEY: _NEW}).exists()
         assert known() == {"In1_0_0"}
         assert world.refresh().exit_code == 0
         assert known() == {"In2_0_0"}
@@ -2111,7 +2109,7 @@ class TestAddress:
         self, tmp_path: Path, commit: str | None, name: str
     ) -> None:
         """One data dir can serve several indexes. The name comes from a database."""
-        metadata = {} if commit is None else {DEPRECATION_MAP_KEY: commit}
+        metadata = {} if commit is None else {_MAP_KEY: commit}
         url = SecretStr("postgresql://db/hub")
         in_postgres = StorageConfig(data_dir=tmp_path, database_url=url)
         assert in_postgres.deprecation_map_for(lambda: metadata) == tmp_path / name

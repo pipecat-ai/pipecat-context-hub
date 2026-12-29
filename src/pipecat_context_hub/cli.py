@@ -30,7 +30,7 @@ from pipecat_context_hub.cli_install import register_install_command
 from pipecat_context_hub.cli_query import register_query_commands
 from pipecat_context_hub.cli_repos import register_repos_commands, repos_group
 from pipecat_context_hub.shared import env_loading
-from pipecat_context_hub.shared.config import DEPRECATION_MAP_KEY, HubConfig, ServerConfig
+from pipecat_context_hub.shared.config import HubConfig, ServerConfig
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.repo_access import clone_failure_message
 from pipecat_context_hub.shared.index_lock import (
@@ -87,7 +87,6 @@ _FRAMEWORK_PROVENANCE_METADATA_KEYS: tuple[str, ...] = (
     "indexed_framework_version",
     "indexed_framework_commits_ahead",
     "deprecation_map_commit_sha",
-    DEPRECATION_MAP_KEY,
 )
 
 
@@ -2287,7 +2286,9 @@ def refresh(
                 # Merge removed symbols (no-op until pipecat ships removals.json).
                 add_removals_from_registry(dep_map, fw_path / REMOVALS_RELATIVE_PATH)
                 dep_map.save(
-                    config.storage.deprecation_map_for(lambda: {DEPRECATION_MAP_KEY: fw_sha})
+                    config.storage.deprecation_map_for(
+                        lambda: {"deprecation_map_commit_sha": fw_sha}
+                    )
                 )
             except Exception as exc:
                 # Either the registry was present-but-unreadable/malformed
@@ -2432,8 +2433,6 @@ def refresh(
             # bug, not untrusted input.
             assert fw_state.dep_map_commit_sha is not None  # nosec B101
             metadata_to_set["deprecation_map_commit_sha"] = fw_state.dep_map_commit_sha
-            if postgres is not None:
-                metadata_to_set[DEPRECATION_MAP_KEY] = fw_state.dep_map_commit_sha
 
             exact_version = exact_release_version(fw_state.checked_out_tag)
             if exact_version is not None:
