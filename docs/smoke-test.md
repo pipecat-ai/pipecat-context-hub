@@ -659,6 +659,22 @@ the indexed pipecat version; re-verify against the current registry if they drif
     query from the JSON report of `just benchmark-rerank-window`, which is
     written only when `PIPECAT_HUB_RERANK_WINDOW_OUTPUT` names a file. Unit
     counterpart: `test_frozen_live_failure_smoke_item_67`.
+68. **Query words in a window's label (when `rerank_window.py` changes).** A
+    later window starts with a label, such as the function name or file path.
+    Run each query and expect the target first, with `low_confidence` `false`:
+
+    | Command | Expected first | When it was missing from the top 10 |
+    |---|---|---|
+    | `search-api "TTSService pending"` | `TTSService._handle_tts_speak` | the label did not count for later windows |
+    | `search-examples "worker falling"` | `examples/multi-worker/sensor-controller/sensor.py` | the same |
+    | `search-examples "transcription translation"` | `examples/transcription/transcription-gladia-translation.py` | words of the label were dropped from the query |
+
+    The first two failed before e58aa05. The third failed only with a fix that
+    was rejected, so check it when you change how the label counts. The ranks
+    are for pipecat at 8ffe5512. If upstream changed a target, take another query
+    whose words are in the target's label or past character 1,000, but not all
+    in its first 1,000 characters. Unit counterpart:
+    `test_frozen_live_queries_smoke_item_68`, with the text of all three chunks.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.

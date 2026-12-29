@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import re
 from datetime import datetime, timezone
@@ -391,3 +392,26 @@ def test_frozen_live_failure_smoke_item_67() -> None:
     text = best_window(chunk, query)
     assert query in text
     assert text.startswith("# pipecat.services.tts_service.TTSService.append_to_audio_context\n")
+
+
+@pytest.mark.parametrize(
+    ("query", "late"),
+    [
+        # The start also has the word of the label, so it tied with the later window.
+        ("TTSService pending", {"pending"}),
+        ("worker falling", {"falling"}),
+        # Both words are in the path, but the start has neither.
+        ("transcription translation", {"transcription", "translation"}),
+    ],
+)
+def test_frozen_live_queries_smoke_item_68(query: str, late: set[str]) -> None:
+    """Each target left the results when the label's words were counted wrongly."""
+    path = Path(__file__).parent.parent / "fixtures" / "rerank_window" / "smoke_item_68.json"
+    real = json.loads(path.read_text(encoding="utf-8"))[query]
+    chunk = _chunk(
+        real["content"], real["content_type"], path=real["path"], metadata=real["metadata"]
+    )
+    assert not late & _whole_words(chunk.content[:1000])
+    label, _, body = best_window(chunk, query).partition("\n")
+    assert set(query.lower().split()) - late <= _whole_words(label)
+    assert late <= _whole_words(body)

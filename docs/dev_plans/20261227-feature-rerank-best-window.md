@@ -299,7 +299,7 @@ Found by `/code-review` after the eighth round and fixed in 57da4d0:
 
 Found by a second `/code-review` and fixed in e58aa05:
 
-- **Words in the label (differs from the plan above).** The plan counts only the content of later windows. The class name in a query then counted for the start of a method but not for a later window whose label has it, so "TTSService reconnect" tied and the start was scored. A later window now counts its label too, and must also have a query word that the start lacks, so a label alone still never wins. For 60 queries of a class name and one word past the cut, the target was in the top 5 for 24 before and 52 after. The benchmark passed every limit. Its table changed for one query, which fell out of the top 10 in the Python `source` set before the cut.
+- **Words in the label (differs from the plan above).** The plan counts only the content of later windows. The class name in a query then counted for the start of a method but not for a later window whose label has it, so "TTSService reconnect" tied and the start was scored. A later window now counts its label too, and must also have a query word that the start lacks, so a label alone still never wins. For 60 queries of a class name and one word past the cut, the target was in the top 5 for 24 before and 52 after. The benchmark passed every limit. Its table changed for one query, which fell out of the top 10 in the Python `source` set before the cut. Smoke item 68 holds three live queries for this rule, frozen in `tests/fixtures/rerank_window/smoke_item_68.json`; the 30 checks above do not include them.
 
 Also changed, but missing from Files to Modify: `tests/unit/test_repo_catalog.py`, whose list of `.lower()` calls counts the two in `rerank_window.py`.
 
