@@ -157,9 +157,13 @@ Four rules, each enforced in one place:
   so that it fails once the build is dropped.
 - Searches use at most `_SEARCH_CONNECTIONS` of the pool: `_Snapshot._search`. Add no search read
   that goes around it.
-- No session uses an object that another database user made: `_configure` sets the search path to
-  `pg_catalog, pg_temp` before any other statement. So write pgvector's schema before each of its
-  names: `{pgvector}.vector`, `OPERATOR({pgvector}.<=>)`.
+- A name in a query never finds an object that another database user put in a schema that both can
+  use: `_configure` sets the search path to `pg_catalog, pg_temp` before any other statement. So
+  write pgvector's schema before each of its names: `{pgvector}.vector`,
+  `OPERATOR({pgvector}.<=>)`. The objects of the schema `pipecat_hub` are named with it. The writer
+  uses them only if its own user or a superuser owns the schema and the shared tables
+  (`_refuse_unsafe_objects`, before its first write; a new shared table goes into that check).
+  Readers do not check: they may be another user, and trust the owner of the index.
 
 In `postgres.py`, `_location()` alone decides whether an address is accepted and what is shown of
 it. A message that reaches an MCP client never quotes the driver: use `_unavailable()`, which logs

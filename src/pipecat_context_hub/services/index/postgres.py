@@ -666,6 +666,20 @@ _PGVECTOR_SCHEMA = sql.SQL(
     " WHERE e.extname = 'vector'"
 )
 
+# What `refresh` must not use: the owner of a table, or of the schema, can put code on it
+# that runs with the rights of whoever writes to it (a trigger, or a view in its place).
+# Superusers have those rights anyway. An owner cannot give such a table away.
+_UNSAFE_OBJECTS = (
+    "SELECT o.name, o.usable, r.rolname FROM ("
+    " SELECT 'the schema pipecat_hub' AS name, nspowner AS owner, true AS usable"
+    " FROM pg_namespace WHERE nspname = 'pipecat_hub'"
+    " UNION ALL SELECT 'pipecat_hub.' || c.relname, c.relowner, c.relkind = 'r'"
+    " FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+    " WHERE n.nspname = 'pipecat_hub' AND c.relname IN ('build', 'metadata', 'live')"
+    ") o LEFT JOIN pg_roles r ON r.oid = o.owner"
+    " WHERE NOT o.usable OR (r.rolsuper OR r.rolname = current_user) IS NOT TRUE"
+)
+
 
 def _live_build(conn: _Conn) -> tuple[int, datetime, str] | None:
     """The live build, when it was published, and the schema that holds pgvector. None when
@@ -762,8 +776,12 @@ class PostgresIndexStore:
         # Also looked up first: even with IF NOT EXISTS it needs CREATE on the database.
         if not conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'pipecat_hub'").fetchone():
             conn.execute("CREATE SCHEMA pipecat_hub")
+        self._refuse_unsafe_objects()
         for statement in _SETUP:
             conn.execute(statement)
+        # Again, because IF NOT EXISTS also accepts what someone else made until then. From
+        # here on only the owners just checked can replace a table.
+        self._refuse_unsafe_objects()
 
         for (unfinished,) in conn.execute(
             "SELECT id FROM pipecat_hub.build WHERE address = %s AND published_at IS NULL",
@@ -783,6 +801,21 @@ class PostgresIndexStore:
         self._reader = _BuildReader(build, pgvector, self._run, self._tokenizer)
         self._find_next_id()
         logger.info("Writing index build %d in %s", build, self.location)
+
+    def _refuse_unsafe_objects(self) -> None:
+        unsafe = self._conn.execute(_UNSAFE_OBJECTS).fetchone()
+        if unsafe is None:
+            return
+        name, usable, owner = unsafe
+        problem = f"belongs to the database user {owner!r}" if usable else "is not a table"
+        raise IndexUnavailableError(
+            f"`refresh` does not write to the database at {self.location}: {name} {problem}. "
+            "It uses only what its own user or a superuser made there, because the owner could "
+            "make it run code with its user's rights. If the index is that user's, run "
+            "`refresh` as that user. If not, have an administrator check who made it and run "
+            "`DROP SCHEMA pipecat_hub CASCADE`; the next `refresh` builds the index anew "
+            "(docs/configuration.md)."
+        )
 
     def _find_pgvector(self) -> str:
         """The schema that holds pgvector, which is installed if it is missing."""

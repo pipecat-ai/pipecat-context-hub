@@ -80,6 +80,10 @@ shared hub is hosted are not.
 - **pgvector can be in any schema**, and other users may be able to write to that one. So the first
   statement of each session sets the search path to `pg_catalog` (and `pg_temp`, last), and the
   hub looks up the schema and writes it before each name of pgvector's.
+- **`refresh` writes only to its own schema.** Before its first write it checks that the schema and
+  the shared tables belong to its user or to a superuser, and that they are tables. The owner could
+  otherwise put a trigger there that runs with the rights of the hub's user. It checks again after
+  it created what was missing. Readers may be another user than the writer, so they trust the owner.
 - **Searches do not use parallel query.** Parallel hash joins of a few long queries used up the
   shared memory of a container, and searches of other clients failed.
 - **Locks in the data directory.** Every refresh takes `clones.lock`, because refreshes share the

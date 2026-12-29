@@ -175,6 +175,10 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   log (stderr), on the line `The index database at … reported`. It is not in the answer to an MCP
   client, because it can name the user and the server. A running `serve` recovers by itself once
   the database is back.
+- **`does not write to the database at …`** — the schema `pipecat_hub`, or a table in
+  it, belongs to another database user. If that user is yours, run `refresh` as that user. If not,
+  have an administrator look at who made it, and drop the schema; the next `refresh` builds the
+  index anew. The reason is in [the configuration guide](configuration.md#keeping-the-index-in-postgres).
 - **`The index database at … stopped working during the refresh`** — the index in use is
   unchanged. Run `refresh` again; it starts from the beginning.
 - **`stopped working at the end of the refresh`** — the connection was lost while the new index

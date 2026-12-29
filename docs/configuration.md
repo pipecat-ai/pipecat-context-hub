@@ -82,8 +82,20 @@ are left as they were. The two are separate: a `refresh` updates only the one in
 - **The first `refresh` creates what it needs**: the `vector` extension, if it is
   missing (an administrator may have to run `CREATE EXTENSION vector`), and a schema
   named `pipecat_hub`. A user that may not create schemas needs that one made for it:
-  `CREATE SCHEMA pipecat_hub AUTHORIZATION <user>`. Reading needs no rights to write, but each `refresh` creates new
-  tables, so a separate read-only user needs default privileges too. Run this once, after the
+  `CREATE SCHEMA pipecat_hub AUTHORIZATION <user>`.
+- **`refresh` writes only to a schema of its own user.** The owner of the schema `pipecat_hub`, or
+  of the tables `build`, `metadata` and `live` in it, could make a write run their code with the
+  rights of the hub's user. So `refresh` stops with exit code 2, before it writes to them, unless
+  each of them belongs to its user or to a superuser. This happens when you change the user that
+  runs `refresh`, or when another user of a shared database made the schema first. Run `refresh`
+  as the owner, or drop the schema (`DROP SCHEMA pipecat_hub CASCADE`) and build the index anew.
+- **Readers trust the owner of the index.** `serve` and the query commands may run as another user
+  than `refresh`, so they do not check who made the schema. Whoever owns it decides what they
+  answer, and can make a read run code with the rights of the reading user. If others can create
+  schemas in the database, let readers use it only after your own first `refresh`, and give them a
+  user that can do nothing but read.
+- **A separate user for reading** needs no rights to write, but each `refresh` creates new
+  tables, so it needs default privileges too. Run this once, after the
   first `refresh` and as the user that runs it:
 
   ```sql

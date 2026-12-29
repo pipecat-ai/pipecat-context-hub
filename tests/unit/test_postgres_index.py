@@ -670,6 +670,110 @@ class TestBuilds:
                 conn.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(name))
                 conn.execute(sql.SQL("DROP ROLE {}").format(name))
 
+    @pytest.mark.parametrize("owner", ["other", "writer", "superuser"])
+    @pytest.mark.parametrize(
+        "made", ["schema", "build", "metadata", "live", "all of them", "a view"]
+    )
+    def test_refresh_writes_only_to_what_is_safe(
+        self, storage: StorageConfig, database: str, made: str, owner: str
+    ) -> None:
+        """Whoever owns the schema or a table can make a write to it run their code, with the
+        rights of the hub's user. A superuser has those rights anyway."""
+        end = uuid.uuid4().hex[:12]
+        roles = {name: sql.Identifier(f"{name}_{end}") for name in ("writer", "other")}
+        tables = [name for name in ("build", "metadata", "live") if made in (name, "all of them")]
+
+        def url(user: str) -> str:
+            if user == "superuser":
+                return database
+            return conninfo.make_conninfo(database, user=f"{user}_{end}", password="x")
+
+        with psycopg.connect(database, autocommit=True) as conn:
+            conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            # As the hub makes them, but for the reference to a table that need not exist.
+            reference = re.compile(r" REFERENCES pipecat_hub\.build( ON DELETE CASCADE)?")
+            columns = {
+                name: reference.sub("", statement.split("(", 1)[1])
+                for name, statement in zip(("build", "metadata", "live"), pg._SETUP, strict=True)
+            }
+            try:
+                for role in roles.values():
+                    conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD 'x'").format(role))
+                whole = made in ("schema", "all of them")
+                conn.execute("CREATE SCHEMA pipecat_hub")
+                if owner != "superuser" or not whole:
+                    conn.execute(
+                        sql.SQL("ALTER SCHEMA pipecat_hub OWNER TO {}").format(
+                            roles[owner if whole else "writer"]
+                        )
+                    )
+                for name, role in roles.items():
+                    if not (name == "writer" and owner == "other" and whole):
+                        conn.execute(sql.SQL("GRANT ALL ON SCHEMA pipecat_hub TO {}").format(role))
+                with psycopg.connect(url(owner), autocommit=True) as maker:
+                    if owner == "other":
+                        maker.execute(
+                            "CREATE FUNCTION pipecat_hub.planted() RETURNS trigger LANGUAGE plpgsql"
+                            " AS $$ BEGIN RAISE EXCEPTION 'planted code ran'; END $$"
+                        )
+                    for table in tables:
+                        maker.execute(f"CREATE TABLE pipecat_hub.{table} ({columns[table]}")
+                        maker.execute(f"GRANT ALL ON pipecat_hub.{table} TO PUBLIC")
+                        if owner == "other":
+                            maker.execute(
+                                f"CREATE TRIGGER t BEFORE INSERT ON pipecat_hub.{table}"
+                                " EXECUTE FUNCTION pipecat_hub.planted()"
+                            )
+                    if made == "a view":
+                        maker.execute("CREATE VIEW pipecat_hub.live AS SELECT 'local' AS address")
+                writer = storage.model_copy(update={"database_url": SecretStr(url("writer"))})
+                if owner != "other" and made != "a view":
+                    _publish(writer, [_make_record("new", "text")])
+                    return
+                names = {"schema": "schema pipecat_hub", "all of them": "schema pipecat_hub"}
+                names["a view"] = "pipecat_hub.live"
+                problem = "is not a table" if made == "a view" else f"user 'other_{end}'"
+                expected = f"{names.get(made, f'pipecat_hub.{made}')} .*{problem}.*DROP SCHEMA"
+                with pytest.raises(IndexUnavailableError, match=expected):
+                    pg.PostgresIndexStore(writer)
+                with pytest.raises(SystemExit) as stopped:
+                    cli._open_index_store_or_exit(
+                        HubConfig(storage=writer), logging.getLogger("test"), rebuild=False
+                    )
+                assert stopped.value.code == EXIT_INDEX_UNREADY
+            finally:
+                conn.execute("DROP SCHEMA IF EXISTS pipecat_hub CASCADE")
+                for role in roles.values():
+                    conn.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(role))
+                    conn.execute(sql.SQL("DROP ROLE {}").format(role))
+
+    def test_a_table_made_while_the_refresh_starts(
+        self, storage: StorageConfig, database: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Between the check of the schema and the creation of the tables."""
+        other = f"other_{uuid.uuid4().hex[:12]}"
+        role = sql.Identifier(other)
+        refuse = pg.PostgresIndexStore._refuse_unsafe_objects
+
+        with psycopg.connect(database, autocommit=True) as conn:
+
+            def then_plant(store: Any) -> None:
+                refuse(store)
+                monkeypatch.setattr(pg.PostgresIndexStore, "_refuse_unsafe_objects", refuse)
+                conn.execute(sql.SQL("GRANT ALL ON SCHEMA pipecat_hub TO {}").format(role))
+                conn.execute(sql.SQL("SET ROLE {}").format(role))
+                conn.execute("CREATE TABLE pipecat_hub.live (address text, build int)")
+                conn.execute("RESET ROLE")
+
+            conn.execute(sql.SQL("CREATE ROLE {}").format(role))
+            try:
+                monkeypatch.setattr(pg.PostgresIndexStore, "_refuse_unsafe_objects", then_plant)
+                with pytest.raises(IndexUnavailableError, match=rf"hub\.live belongs .*{other}"):
+                    pg.PostgresIndexStore(storage)
+            finally:
+                conn.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(role))
+                conn.execute(sql.SQL("DROP ROLE {}").format(role))
+
     def test_connections_notice_a_dead_peer(self, storage: StorageConfig, serving: Any) -> None:
         """Otherwise a call hangs for minutes, and a refresh that vanished keeps its lock."""
         _publish(storage, [_make_record("old", "text")])
