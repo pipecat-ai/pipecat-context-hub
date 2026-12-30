@@ -7,13 +7,12 @@ from collections.abc import Callable
 from datetime import UTC
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
 
 import pytest
+from git import Repo as GitRepo
 
 from pipecat_context_hub.services.ingest.pipecat_versions import (
     _extract_pipecat_version,
-    _get_framework_version,
     _parse_pipecat_version_from_package_json,
     _parse_pipecat_version_from_pyproject,
     _parse_pipecat_version_from_requirements,
@@ -282,113 +281,73 @@ class TestExtractPipecatVersion:
         assert _extract_pipecat_version(example, repo_root) is None
 
 
-class TestGetFrameworkVersion:
-    """Test _get_framework_version."""
-
-    def test_returns_version_from_tag(self, tmp_path: Path) -> None:
-        mock_repo = MagicMock()
-        mock_repo.git.describe.return_value = "v0.0.108-0-gabc1234"
-        with patch(
-            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
-            return_value=mock_repo,
-        ):
-            assert _get_framework_version(tmp_path) == "0.0.108"
-
-    def test_strips_v_prefix(self, tmp_path: Path) -> None:
-        mock_repo = MagicMock()
-        mock_repo.git.describe.return_value = "v1.2.3-7-gdeadbee"
-        with patch(
-            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
-            return_value=mock_repo,
-        ):
-            assert _get_framework_version(tmp_path) == "1.2.3"
-
-    def test_returns_the_tag_regardless_of_distance(self, tmp_path: Path) -> None:
-        """It answers "which release", so commits past the tag do not change it."""
-        mock_repo = MagicMock()
-        mock_repo.git.describe.return_value = "v1.5.0-80-ge629f83c5"
-        with patch(
-            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
-            return_value=mock_repo,
-        ):
-            assert _get_framework_version(tmp_path) == "1.5.0"
-
-    def test_no_tags_returns_none(self, tmp_path: Path) -> None:
-        from git.exc import GitCommandError
-
-        mock_repo = MagicMock()
-        mock_repo.git.describe.side_effect = GitCommandError("describe", 128)
-        with patch(
-            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
-            return_value=mock_repo,
-        ):
-            assert _get_framework_version(tmp_path) is None
-
-
 class TestDescribeFrameworkCheckout:
-    """Test describe_framework_checkout."""
+    """Test describe_framework_checkout, on a repo that git made."""
 
-    def _patched(self, describe_result: str | Exception):
-        mock_repo = MagicMock()
-        if isinstance(describe_result, Exception):
-            mock_repo.git.describe.side_effect = describe_result
-        else:
-            mock_repo.git.describe.return_value = describe_result
-        return patch(
-            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
-            return_value=mock_repo,
-        )
-
-    def test_exact_tag_reports_zero_commits_ahead(self, tmp_path: Path) -> None:
-        with self._patched("v1.5.0-0-gf97595f9c"):
-            assert describe_framework_checkout(tmp_path) == ("1.5.0", 0)
-
-    def test_commits_past_tag(self, tmp_path: Path) -> None:
-        # An unpinned refresh tracks the default branch, so the tag is a floor.
-        with self._patched("v1.5.0-80-ge629f83c5"):
-            assert describe_framework_checkout(tmp_path) == ("1.5.0", 80)
-
-    def test_hyphenated_tag_survives_split(self, tmp_path: Path) -> None:
-        # The tag itself contains a hyphen (prerelease suffix); rsplit from the
-        # right must still isolate it correctly rather than mis-splitting on
-        # the tag's own hyphen. The returned version is PEP 440 canonical
-        # (exact_release_version's output), which drops the hyphen before a
-        # prerelease segment — that's the same normalization the pinned-tag
-        # provenance path already applies, so both producers agree.
-        with self._patched("v1.0.0-rc1-12-gdeadbee"):
-            assert describe_framework_checkout(tmp_path) == ("1.0.0rc1", 12)
-
-    def test_no_tags_returns_none_silently(self, tmp_path: Path, caplog) -> None:
-        from git.exc import GitCommandError
-
-        with self._patched(GitCommandError("describe", 128)), caplog.at_level("WARNING"):
-            assert describe_framework_checkout(tmp_path) == (None, None)
+    # From the oldest commit to the described one: the tags of each, "a:" for an annotated one.
+    @pytest.mark.parametrize(
+        "commits, expected",
+        [
+            ([[]], (None, None)),
+            ([["v1.5.0"]], ("1.5.0", 0)),
+            ([["a:v1.5.0"]], ("1.5.0", 0)),
+            ([["1.5.0"], []], ("1.5.0", 1)),
+            ([["a:v1.5.0"], [], []], ("1.5.0", 2)),
+            ([["v1.4.0"], ["v1.5.0"], []], ("1.5.0", 1)),
+            ([["a:v1.4.0"], ["v1.5.0"], []], ("1.5.0", 1)),
+            # The nearest one, not the highest.
+            ([["v2.0.0"], ["v1.5.1"], []], ("1.5.1", 1)),
+            # A tag that names no release.
+            ([["nightly"], []], (None, None)),
+            ([["a:nightly"]], (None, None)),
+            ([["v1"], ["release-1.5.0"]], ("1", 1)),
+            ([["v1.5.0", "nightly"]], ("1.5.0", 0)),
+            ([["v1.5.0", "a:nightly"]], ("1.5.0", 0)),
+            ([["a:v1.5.0", "a:zzz"]], ("1.5.0", 0)),
+            ([["v1.5.0"], ["nightly"], []], ("1.5.0", 2)),
+            ([["v1.5.0"], ["a:nightly"], ["a:backup/v1.6.0-1"]], ("1.5.0", 2)),
+            ([["v1.5.0"], *([f"a:v1.6.0-try-{n}"] for n in range(12))], ("1.5.0", 12)),
+            # A release candidate is a release. It is older than the final one.
+            ([["v1.0.0-rc1"], []], ("1.0.0rc1", 1)),
+            ([["v1.5.0"], ["a:v1.6.0rc1"], []], ("1.6.0rc1", 1)),
+            ([["v1.5.0", "a:v1.5.0rc1"]], ("1.5.0", 0)),
+            ([["a:v1.5.0", "v1.5.0rc1", "a:nightly"], []], ("1.5.0", 1)),
+            ([["v1.9.0", "a:v1.10.0"]], ("1.10.0", 0)),
+            ([["a:v1.9.0", "v1.10.0"]], ("1.10.0", 0)),
+        ],
+    )
+    def test_the_nearest_release_counts(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        commits: list[list[str]],
+        expected: tuple[str | None, int | None],
+    ) -> None:
+        with GitRepo.init(tmp_path) as repo:
+            for number, tags in enumerate(commits):
+                repo.index.commit(str(number))
+                for tag in tags:
+                    kind, _, name = tag.rpartition(":")
+                    annotated = ("-a", "-m", "x") if kind else ()
+                    repo.git.tag("--no-sign", *annotated, name)
+            described = repo.head.commit.hexsha
+            # Not in the described commit, so it does not count.
+            repo.index.commit("later")
+            repo.git.tag("--no-sign", "v3.0.0")
+        with caplog.at_level("WARNING"):
+            assert describe_framework_checkout(tmp_path, described) == expected
         assert caplog.records == []
+        assert describe_framework_checkout(tmp_path) == ("3.0.0", 0)
 
-    def test_unexpected_error_returns_none_and_logs_warning(self, tmp_path: Path, caplog) -> None:
-        # A broken git install or an unreadable checkout is not the routine
-        # no-tags case (GitCommandError) — it must be visible at warning level,
-        # not silently swallowed like the expected no-tags path above.
-        with self._patched(OSError("git executable not found")), caplog.at_level("WARNING"):
-            assert describe_framework_checkout(tmp_path) == (None, None)
-        assert any("Unexpected error describing checkout" in r.message for r in caplog.records)
-
-    def test_unparseable_describe_returns_none(self, tmp_path: Path) -> None:
-        # Guards against a git that renders --long differently than expected.
-        with self._patched("v1.5.0"):
-            assert describe_framework_checkout(tmp_path) == (None, None)
-
-    def test_non_release_nearest_tag_returns_none(self, tmp_path: Path) -> None:
-        """Regression (Round 3 Finding #4/#5): a nearest tag that `git describe`
-        happily nominates but that does not parse as a PEP 440 release (a
-        branch-shaped or feature tag, e.g. ``some-feature-tag``) must not be
-        trusted as provenance. Before the fix this returned
-        ``("some-feature-tag", 12)`` verbatim; after the fix it must return
-        ``(None, None)``, matching the git-describe floor semantics used
-        elsewhere in this module for an undescribable checkout.
-        """
-        with self._patched("some-feature-tag-12-gdeadbee"):
-            assert describe_framework_checkout(tmp_path) == (None, None)
+    def test_a_failure_of_git_is_logged(self, tmp_path: Path, caplog) -> None:
+        """No release is known then either, but that must not look like a repo without tags."""
+        with GitRepo.init(tmp_path) as repo:
+            repo.index.commit("x")
+        for path, commit in ((tmp_path / "none", "HEAD"), (tmp_path, "no-such-commit")):
+            caplog.clear()
+            with caplog.at_level("WARNING"):
+                assert describe_framework_checkout(path, commit) == (None, None)
+            assert "Unexpected error describing checkout" in caplog.text
 
 
 class TestBuildChunkMetadataVersion:

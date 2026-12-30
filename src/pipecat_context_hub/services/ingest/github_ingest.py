@@ -33,7 +33,10 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     unlisted_errors,
     walk,
 )
-from pipecat_context_hub.services.ingest.pipecat_versions import PipecatVersions
+from pipecat_context_hub.services.ingest.pipecat_versions import (
+    FrameworkVersion,
+    PipecatVersions,
+)
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.interfaces import FatalIndexError
 from pipecat_context_hub.shared.repo_access import clone_failure_message
@@ -917,7 +920,7 @@ class GitHubRepoIngester:
         self,
         repos: list[str] | None = None,
         prefetched: dict[str, tuple[Path, str]] | None = None,
-        framework_checkout_version: str | None = None,
+        framework_version: FrameworkVersion | None = None,
     ) -> IngestResult:
         """Clone (or fetch) repos and ingest their examples.
 
@@ -926,11 +929,9 @@ class GitHubRepoIngester:
                 configured repos from ``effective_repos``.
             prefetched: Optional mapping of ``{repo_slug: (repo_path, commit_sha)}``
                 from prior ``clone_or_fetch`` calls, avoiding redundant fetches.
-            framework_checkout_version: The concrete, already-normalized version
-                for a pinned framework checkout (e.g. from
-                ``exact_release_version``). When omitted, the framework version
-                is derived with git-describe floor semantics for an unpinned
-                default-branch refresh.
+            framework_version: The release that the framework checkout is or is
+                past, as ``refresh`` decided. When omitted, git describes the
+                checkout.
         """
         start = time.monotonic()
         all_errors: list[str] = []
@@ -942,7 +943,7 @@ class GitHubRepoIngester:
             result = await self._ingest_repo(
                 repo_slug,
                 prefetched=prefetched.get(repo_slug),
-                framework_checkout_version=framework_checkout_version,
+                framework_version=framework_version,
             )
             total_upserted += result.records_upserted
             all_errors.extend(result.errors)
@@ -960,7 +961,7 @@ class GitHubRepoIngester:
         self,
         repo_slug: str,
         prefetched: tuple[Path, str] | None = None,
-        framework_checkout_version: str | None = None,
+        framework_version: FrameworkVersion | None = None,
     ) -> IngestResult:
         """Clone/fetch a single repo and ingest its example directories.
 
@@ -968,10 +969,7 @@ class GitHubRepoIngester:
             repo_slug: GitHub repo slug (e.g. ``pipecat-ai/pipecat``).
             prefetched: Optional ``(repo_path, commit_sha)`` from a prior
                 ``clone_or_fetch`` call, avoiding a redundant fetch.
-            framework_checkout_version: Concrete, already-normalized version
-                supplied for a pinned framework checkout (e.g. from
-                ``exact_release_version``). ``None`` preserves git-describe
-                floor semantics for unpinned default-branch refreshes.
+            framework_version: See ``ingest``.
         """
         errors: list[str] = []
         records: list[ChunkedRecord] = []
@@ -1025,7 +1023,7 @@ class GitHubRepoIngester:
             repo_slug,
             repo_path,
             errors,
-            framework_checkout_version=framework_checkout_version,
+            framework_version=framework_version,
             api_source=False,
         )
 

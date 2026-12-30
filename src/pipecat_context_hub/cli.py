@@ -70,6 +70,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
     from pipecat_context_hub.services.index.store import IndexStore
     from pipecat_context_hub.services.ingest.github_ingest import TagNotFoundError
+    from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
     from pipecat_context_hub.shared.types import ChunkedRecord
 
 # Shared sentinel used by refresh bookkeeping for missing/unknown cells
@@ -209,8 +210,10 @@ def _repo_version_key(slug: str) -> str:
     return f"repo:{slug}:pipecat_version"
 
 
-def _version_label(version: str | None, commits_ahead: int | None) -> str | None:
-    return None if version is None else f"{version}+{commits_ahead}"
+def _version_label(decided: FrameworkVersion | None) -> str | None:
+    if decided is None or decided.version is None:
+        return None
+    return f"{decided.version}+{decided.commits_ahead}"
 
 
 def _repo_reingest_flag_keys(slug: str) -> tuple[str, str]:
@@ -1554,6 +1557,7 @@ def refresh(
     )
     from pipecat_context_hub.services.ingest.pipecat_versions import (
         _FRAMEWORK_REPO,
+        FrameworkVersion,
         describe_framework_checkout,
     )
     from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
@@ -1750,11 +1754,10 @@ def refresh(
         its ref was not tainted, and its records were either re-ingested
         error-free or left untouched because the repo was unchanged.
 
-        `version` and `commits_ahead`: the release that this run's framework
-        commit is, or is that many commits past. Decided once, after the
-        fetch, for everything that needs it: the skip shortcut, both
-        ingesters and the stamp. Both None if no release is known or the
-        clone failed.
+        `release`: the one that this run's framework commit is, or is some
+        commits past. Decided once, after the fetch, for everything
+        that needs it: the skip shortcut, both ingesters and the stamp.
+        None if the clone failed, so that there was nothing to decide.
 
         `records_purged_this_run`: True when the framework repo's records
         were deleted this run but its re-ingest did not complete cleanly, so
@@ -1781,8 +1784,7 @@ def refresh(
         """
 
         ready: bool = False
-        version: str | None = None
-        commits_ahead: int | None = None
+        release: FrameworkVersion | None = None
         records_purged_this_run: bool = False
         records_replaced_this_run: bool = False
         deprecation_map_published: bool = False
@@ -1969,12 +1971,12 @@ def refresh(
                 repo_path, commit_sha = clone.path, clone.commit_sha
                 if repo_slug == framework_slug:
                     # The tag that `clone_or_fetch` resolved and verified counts, if it
-                    # names a release: `git describe` can choose another one at the same
-                    # commit. A `head` refresh has no tag, and git accepts tags that name
-                    # no release; the nearest release tag is then only a floor.
+                    # names a release: the commit can have the tag of another one too. A
+                    # `head` refresh has no tag, and git accepts tags that name no
+                    # release; the nearest release tag is then only a floor.
                     exact = exact_release_version(clone.resolved_tag)
-                    fw_state.version, fw_state.commits_ahead = (
-                        (exact, 0)
+                    fw_state.release = (
+                        FrameworkVersion(exact, 0)
                         if exact is not None
                         else describe_framework_checkout(repo_path, commit_sha)
                     )
@@ -2070,7 +2072,7 @@ def refresh(
             # says it all.
             mislabelled = repo_slug == framework_slug and index_store.get_metadata(
                 _repo_version_key(repo_slug)
-            ) != _version_label(fw_state.version, fw_state.commits_ahead)
+            ) != _version_label(fw_state.release)
             if (
                 not force
                 and stored_sha == commit_sha
@@ -2176,19 +2178,11 @@ def refresh(
             repo_has_errors = False
             repo_upserted = 0
 
-            # A checkout past a release is not that release: the ingesters decide what its
-            # records say.
-            checkout_version = (
-                fw_state.version
-                if repo_slug == framework_slug and fw_state.commits_ahead == 0
-                else None
-            )
-
             # Code ingest (per-repo for error tracking)
             code_result = await github.ingest(
                 repos=[repo_slug],
                 prefetched=prefetched,
-                framework_checkout_version=checkout_version,
+                framework_version=fw_state.release,
             )
             total_upserted += code_result.records_upserted
             repo_upserted += code_result.records_upserted
@@ -2204,9 +2198,7 @@ def refresh(
 
             # Source ingest
             source_ingester = SourceIngester(config, writer, repo_slug)
-            source_result = await source_ingester.ingest(
-                framework_checkout_version=checkout_version
-            )
+            source_result = await source_ingester.ingest(framework_version=fw_state.release)
             total_upserted += source_result.records_upserted
             repo_upserted += source_result.records_upserted
             # Both ingesters read the dependency files and list the same directories.
@@ -2315,7 +2307,7 @@ def refresh(
                 index_store.set_metadata(sha_key, sha)
                 if repo_slug == framework_slug:
                     version_key = _repo_version_key(repo_slug)
-                    label = _version_label(fw_state.version, fw_state.commits_ahead)
+                    label = _version_label(fw_state.release)
                     if label is not None:
                         index_store.set_metadata(version_key, label)
                     elif index_store.get_metadata(version_key) is not None:
@@ -2499,9 +2491,11 @@ def refresh(
             assert fw_state.dep_map_commit_sha is not None  # nosec B101
             metadata_to_set["deprecation_map_commit_sha"] = fw_state.dep_map_commit_sha
 
-            if fw_state.version is not None:
-                metadata_to_set["indexed_framework_version"] = fw_state.version
-                metadata_to_set["indexed_framework_commits_ahead"] = str(fw_state.commits_ahead)
+            if fw_state.release is not None and fw_state.release.version is not None:
+                metadata_to_set["indexed_framework_version"] = fw_state.release.version
+                metadata_to_set["indexed_framework_commits_ahead"] = str(
+                    fw_state.release.commits_ahead
+                )
             else:
                 metadata_to_delete.append("indexed_framework_version")
                 metadata_to_delete.append("indexed_framework_commits_ahead")

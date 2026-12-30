@@ -8,11 +8,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from pathlib import Path
+from typing import NamedTuple
 
 from git import Repo as GitRepo
-from git.exc import GitCommandError
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 from pipecat_context_hub.services.ingest.ingest_filters import is_plain_file
 from pipecat_context_hub.shared.versioning import exact_release_version
@@ -116,58 +117,56 @@ def _extract_pipecat_version(
     return None
 
 
-def describe_framework_checkout(
-    repo_path: Path, commit: str = "HEAD"
-) -> tuple[str | None, int | None]:
-    """Describe *commit* as (nearest release tag, commits ahead of that tag).
+class FrameworkVersion(NamedTuple):
+    """The release that a commit of the framework is, or is *commits_ahead* commits past.
 
-    A ``head`` refresh tracks the default branch, where the nearest tag is a
-    floor rather than an identity — a checkout eighty commits past ``v1.5.0``
-    still describes as ``v1.5.0``. Anything comparing the index against a
-    project's installed pipecat needs the distance to tell "this index *is*
-    1.5.0" from "this index is somewhere after 1.5.0".
+    Both are None if no release is known. That is an answer too: where a
+    ``FrameworkVersion`` is optional, None means that nobody has asked yet.
+    """
 
-    Returns ``(None, None)`` when the version cannot be determined — no reachable
-    tags, an unreadable repository, or output this cannot parse. Callers stamp
-    provenance from this, so a wrong answer is worse than no answer; the reason
-    is logged rather than raised.
+    version: str | None = None
+    commits_ahead: int | None = None
+
+
+def describe_framework_checkout(repo_path: Path, commit: str = "HEAD") -> FrameworkVersion:
+    """Find the release tag that is nearest to *commit*, among those that it contains.
+
+    A ``head`` refresh tracks the default branch, where that tag is a floor rather than an
+    identity — a checkout eighty commits past ``v1.5.0`` still describes as ``v1.5.0``.
+    Anything comparing the index against a project's installed pipecat needs the distance to
+    tell "this index *is* 1.5.0" from "this index is somewhere after 1.5.0".
+
+    A tag that names no release does not count. Of several releases on one commit, the
+    highest does, so a final release and not its release candidate.
+
+    If git fails, no release is known: callers stamp provenance from this, so a wrong answer
+    is worse than none. The reason is logged rather than raised.
     """
     try:
-        repo = GitRepo(str(repo_path))
-        described = str(repo.git.describe("--tags", "--long", commit)).strip()
-    except GitCommandError:
-        # The ordinary case: a tag-less clone. `git describe` exits non-zero
-        # with "no names found", which is expected often enough not to log.
-        return None, None
+        git = GitRepo(str(repo_path)).git
+        tags = git.for_each_ref(
+            "refs/tags", merged=commit, format="%(refname:strip=2) %(objectname) %(*objectname)"
+        )
+        # `git describe` stops at the nearest tag of any name, and prefers an annotated one
+        # on the same commit. So it gets to see one tag for each released commit.
+        releases: dict[str, tuple[Version, str]] = {}
+        for line in tags.splitlines():
+            name, *objects = line.split()  # of an annotated tag, the last one is its commit
+            if (version := exact_release_version(name)) is not None:
+                release = (Version(version), name)
+                releases[objects[-1]] = max(release, releases.get(objects[-1], release))
+        if not releases:
+            return FrameworkVersion()
+        described = git.describe(
+            "--tags", "--long", *(f"--match={name}" for _, name in releases.values()), commit
+        )
+        # --long always renders as <tag>-<commits>-g<sha>. Splitting from the right
+        # keeps tags that themselves contain hyphens (e.g. v1.0.0-rc1) intact.
+        tag, commits_ahead, _sha = described.strip().rsplit("-", 2)
+        return FrameworkVersion(exact_release_version(tag), int(commits_ahead))
     except Exception as exc:
-        # A broken git install or an unreadable checkout is not the routine
-        # no-tags case — surface it at warning so it doesn't look identical
-        # to "no tags" and go unnoticed at default log verbosity.
         logger.warning("Unexpected error describing checkout at %s: %s", repo_path, exc)
-        return None, None
-    # --long always renders as <tag>-<commits>-g<sha>. Splitting from the right
-    # keeps tags that themselves contain hyphens (e.g. v1.0.0-rc1) intact.
-    try:
-        tag, commits_ahead_str, _sha = described.rsplit("-", 2)
-        commits_ahead = int(commits_ahead_str)
-    except ValueError:
-        logger.debug("Unexpected `git describe --long` output: %r", described)
-        return None, None
-    exact_version = exact_release_version(tag)
-    if exact_version is None:
-        logger.debug("Nearest tag %r does not parse as a release; not stamping provenance", tag)
-        return None, None
-    return exact_version, commits_ahead
-
-
-def _get_framework_version(repo_path: Path) -> str | None:
-    """Get pipecat version from git tag (setuptools_scm repos).
-
-    The nearest tag only — see :func:`describe_framework_checkout` when the
-    distance from that tag matters too.
-    """
-    tag, _commits_ahead = describe_framework_checkout(repo_path)
-    return tag  # "v0.0.108" → "0.0.108"
+        return FrameworkVersion()
 
 
 # Framework repo slug — examples in this repo derive version from git tag.
@@ -177,10 +176,10 @@ _FRAMEWORK_REPO = "pipecat-ai/pipecat"
 class PipecatVersions:
     """Which Pipecat version the chunks of a repo are for: the one rule of both ingesters.
 
-    All of the framework repo is for the release that ``refresh`` checked out,
-    *framework_checkout_version*. If that is None, git describes the checkout. Its nearest
-    tag is then only a floor, which will do for an example. *api_source* has none past
-    that tag, because it holds APIs that no release has.
+    All of the framework repo is for the version that ``refresh`` decided on,
+    *framework_version*. If that is None, nobody did, and git describes the checkout. Past a
+    release, an example is for that release. *api_source* is for none then, because it holds
+    APIs that no release has.
 
     Any other repo is for the version that its nearest dependency file asks for. An
     example without a Python one can take that of ``@pipecat-ai/client-js``.
@@ -194,7 +193,7 @@ class PipecatVersions:
         repo_path: Path,
         errors: list[str],
         *,
-        framework_checkout_version: str | None,
+        framework_version: FrameworkVersion | None,
         api_source: bool,
     ) -> None:
         self._repo_slug = repo_slug
@@ -206,13 +205,10 @@ class PipecatVersions:
         self._framework_version: str | None = None
         if not self._is_framework:
             return
-        if framework_checkout_version is not None:
-            self._framework_version = framework_checkout_version.strip()
-        elif api_source:
-            tag, commits_ahead = describe_framework_checkout(repo_path)
-            self._framework_version = tag if commits_ahead == 0 else None
-        else:
-            self._framework_version = _get_framework_version(repo_path)
+        if framework_version is None:
+            framework_version = describe_framework_checkout(repo_path)
+        if framework_version.commits_ahead == 0 or not api_source:
+            self._framework_version = framework_version.version
 
     def of(self, directory: Path) -> str | None:
         """The version that the files directly in *directory* are for."""

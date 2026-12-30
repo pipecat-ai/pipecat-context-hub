@@ -36,6 +36,7 @@ from pipecat_context_hub.cli import (
 )
 from pipecat_context_hub.services.index.fts import METADATA_CONTRACT_VERSION
 from pipecat_context_hub.services.ingest.github_ingest import CloneResult, TagNotFoundError
+from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
 from pipecat_context_hub.shared import env_loading
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.env_loading import load_global_config
@@ -1872,7 +1873,7 @@ class TestRefreshCommand:
                 )
             if fail_framework_ingest:
 
-                async def _ingest(repos=None, prefetched=None, framework_checkout_version=None):
+                async def _ingest(repos=None, prefetched=None, framework_version=None):
                     if repos == [_FRAMEWORK_REPO]:
                         return MagicMock(records_upserted=0, errors=["framework ingest exploded"])
                     return MagicMock(records_upserted=20, errors=[])
@@ -3145,7 +3146,7 @@ class TestRefreshProvenanceMetadata:
         monkeypatch.chdir(tmp_path)
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=describe_result,
+            return_value=FrameworkVersion(*describe_result),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -3279,7 +3280,7 @@ class TestRefreshProvenanceMetadata:
         monkeypatch.setenv("PIPECAT_HUB_TAINTED_REFS", "pipecat-ai/pipecat@badcafe")
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -3426,7 +3427,7 @@ class TestRefreshProvenanceMetadata:
         # so a regression back to `git describe` would be caught.
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=("9.9.9", 42),
+            return_value=FrameworkVersion("9.9.9", 42),
         ):
             result = CliRunner().invoke(main, ["refresh", "--framework-version", "  LATEST  "])
 
@@ -3445,7 +3446,7 @@ class TestRefreshProvenanceMetadata:
         ]
         # Already normalised to a release version by `exact_release_version`, so
         # the chunk pin and the metadata stamp are literally the same value.
-        assert framework_calls[0].kwargs["framework_checkout_version"] == "1.10.0"
+        assert framework_calls[0].kwargs["framework_version"] == ("1.10.0", 0)
 
     @patch("pipecat_context_hub.services.index.store.IndexStore")
     @patch("pipecat_context_hub.services.embedding.EmbeddingService")
@@ -3492,7 +3493,7 @@ class TestRefreshProvenanceMetadata:
         monkeypatch.chdir(tmp_path)
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=("1.6.0", 42),
+            return_value=FrameworkVersion("1.6.0", 42),
         ) as mock_describe:
             result = CliRunner().invoke(
                 main, ["refresh", "--framework-version", "some-feature-tag"]
@@ -3516,8 +3517,8 @@ class TestRefreshProvenanceMetadata:
             for call in mock_github.ingest.call_args_list
             if call.kwargs.get("repos") == ["pipecat-ai/pipecat"]
         ]
-        # None routes _ingest_repo to its existing unpinned version extraction.
-        assert framework_calls[0].kwargs["framework_checkout_version"] is None
+        # …and the ingesters are told the same, so that they need not decide it again.
+        assert framework_calls[0].kwargs["framework_version"] == ("1.6.0", 42)
 
     @patch("pipecat_context_hub.services.index.store.IndexStore")
     @patch("pipecat_context_hub.services.embedding.EmbeddingService")
@@ -3577,7 +3578,7 @@ class TestRefreshProvenanceMetadata:
         monkeypatch.chdir(tmp_path)
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=(None, None),
+            return_value=FrameworkVersion(None, None),
         ) as mock_describe:
             result = CliRunner().invoke(
                 main, ["refresh", "--framework-version", "some-feature-tag"]
@@ -3655,7 +3656,7 @@ class TestRefreshProvenanceMetadata:
         monkeypatch.chdir(tmp_path)
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=("1.6.0", 55),
+            return_value=FrameworkVersion("1.6.0", 55),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -3941,7 +3942,7 @@ class TestRefreshRecordReplacementGate:
 
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -4002,7 +4003,7 @@ class TestRefreshRecordReplacementGate:
         with (
             patch(
                 "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                return_value=FrameworkVersion("1.6.0", 0),
             ),
             patch.object(DeprecationMap, "save", side_effect=OSError("disk full")),
         ):
@@ -4059,7 +4060,7 @@ class TestRefreshRecordReplacementGate:
 
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -4114,7 +4115,7 @@ class TestRefreshRecordReplacementGate:
 
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -4168,7 +4169,7 @@ class TestRefreshRecordReplacementGate:
 
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -4224,7 +4225,7 @@ class TestRefreshRecordReplacementGate:
 
         with patch(
             "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -4291,7 +4292,7 @@ class TestRefreshRecordReplacementGate:
 
             with patch(
                 "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                return_value=FrameworkVersion("1.6.0", 0),
             ):
                 result = CliRunner().invoke(main, ["refresh"])
 
@@ -4354,7 +4355,7 @@ class TestRefreshRecordReplacementGate:
         with (
             patch(
                 "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                return_value=FrameworkVersion("1.6.0", 0),
             ),
             caplog.at_level(logging.WARNING),
         ):
@@ -4421,7 +4422,7 @@ class TestRefreshRecordReplacementGate:
         with (
             patch(
                 "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                return_value=FrameworkVersion("1.6.0", 0),
             ),
             caplog.at_level(logging.WARNING),
         ):
@@ -4490,7 +4491,7 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
         with (
             patch(
                 "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                return_value=FrameworkVersion("1.6.0", 0),
             ),
             patch.object(DeprecationMap, "save", side_effect=OSError("disk full")),
         ):
@@ -4605,7 +4606,7 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
         with (
             patch(
                 "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
-                return_value=("1.5.0", 0),
+                return_value=FrameworkVersion("1.5.0", 0),
             ),
             patch.object(DeprecationMap, "save", side_effect=OSError("disk full")),
         ):

@@ -1887,7 +1887,7 @@ class _World:
         patch.setattr(
             pipecat_versions,
             "describe_framework_checkout",
-            lambda path, commit: (_VERSIONS[commit], 0),
+            lambda path, commit: pipecat_versions.FrameworkVersion(_VERSIONS[commit], 0),
         )
         patch.setattr(EmbeddingService, "ensure_model", lambda self: None)
         patch.setattr(EmbeddingService, "embed_records", lambda self, records: records)
@@ -2921,23 +2921,33 @@ class TestIndexesThatShareADataDir:
             raise OSError("no space left")
 
         save = DeprecationMap.save
+
+        def withdraw() -> None:
+            """In the clone too, where only `latest` removes the tags that the origin has not."""
+            for place in ("origin", "data/repos/pipecat-ai_pipecat"):
+                with GitRepo(tmp_path / place) as repo:
+                    repo.git.tag("-d", "v1.1.0")
+
         # `git describe` prefers an annotated tag to v1.1.0, and this one is no release.
         nightly = tag("-a", "nightly-build", "-m", "x")
         released = ("1.1.0", "1.1.0", ("1.1.0", "0"))
+        past = ("1.0.0", None, ("1.0.0", "2"))
+        nothing = ("1.1.0", "1.1.0", (None, None))  # without its map, status says no release
         for what, change, pin, status, expected in (
-            ("past a release", None, "head", "updated", ("1.0.0", None, ("1.0.0", "2"))),
-            ("again", None, "head", "skipped", ("1.0.0", None, ("1.0.0", "2"))),
+            ("past a release", None, "head", "updated", past),
+            ("again", None, "head", "skipped", past),
             ("released", tag("v1.1.0"), "latest", "updated", released),
             ("again", None, "latest", "skipped", released),
             ("by its tag", None, "v1.1.0", "skipped", released),
             ("another tag", nightly, "latest", "skipped", released),
-            ("by what git says", None, "head", "updated", (None, None, (None, None))),
-            ("again", None, "head", "skipped", (None, None, (None, None))),
-            ("with both tags", None, "latest", "updated", released),
+            ("by what git says", None, "head", "skipped", released),
+            ("a tag that names no release", None, "nightly-build", "skipped", released),
             ("an older hub", forget, "latest", "updated", released),
             ("no map", unsaved, "latest", "skipped", released),
-            ("a tag that names no release", None, "nightly-build", "updated", None),
-            ("the map again", saved, "nightly-build", "skipped", (None, None, (None, None))),
+            ("no map of an older hub", forget, "head", "updated", nothing),
+            ("the map again", saved, "nightly-build", "skipped", released),
+            ("no release any more", withdraw, "nightly-build", "updated", past),
+            ("again", None, "head", "skipped", past),
         ):
             if change is not None:
                 change()
@@ -2974,8 +2984,6 @@ class TestIndexesThatShareADataDir:
             stamp = tuple(
                 metadata.get(f"indexed_framework_{name}") for name in ("version", "commits_ahead")
             )
-            if expected is None:  # without its map, nothing is said of the framework
-                expected = (None, None, (None, None))
             assert pins == {"code": {expected[0]}, "source": {expected[1]}}, what
             assert stamp == expected[2], what
 

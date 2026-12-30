@@ -44,7 +44,7 @@ released wheels. A default-branch framework checkout would be the only source
 contributing unreleased APIs. `search_api` and `get_code_snippet` return those as
 `"unknown"`, so nothing says that your release lacks them. The examples of that
 checkout are labelled with the last release before it, and read as `"compatible"`
-to a caller running that release.
+to a caller running that release. Only a tag that is a version counts as a release.
 
 Pin a different version, or ask for the default branch, with
 `--framework-version`:

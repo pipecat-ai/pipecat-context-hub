@@ -15,6 +15,8 @@ from git import Repo as GitRepo
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
 from pipecat_context_hub.services.ingest import pipecat_versions
 from pipecat_context_hub.services.ingest.ast_extractor import extract_module_info
+from pipecat_context_hub.services.ingest.github_ingest import GitHubRepoIngester
+from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
 from pipecat_context_hub.services.ingest.source_ingest import (
     _SKIP_DIRS,
     _TS_SKIP_DIRS,
@@ -27,6 +29,7 @@ from pipecat_context_hub.services.ingest.source_ingest import (
     _make_source_url,
     _sanitize_slug,
 )
+from pipecat_context_hub.shared.config import ChunkingConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
 
 # Synthetic-repo scaffolding is shared with the offline smoke-layout tests
@@ -623,25 +626,47 @@ class TestSourceIngester:
         assert {"src/pkg/sub/a.py", "stub.pyi", "web/app.ts"} <= {r.path for r in records}
         assert {r.metadata.get("pipecat_version_pin") for r in records} == {expected}
 
-    @pytest.mark.parametrize("extra_commit", [False, True])
-    async def test_the_release_that_was_checked_out_counts(
-        self, tmp_path: Path, extra_commit: bool
+    @pytest.mark.parametrize(
+        "given, of_an_example, of_source",
+        [
+            (FrameworkVersion("1.4.0", 0), "1.4.0", "1.4.0"),
+            (FrameworkVersion("1.4.0", 3), "1.4.0", None),
+            # `refresh` found none, so the tag that is there now does not count.
+            (FrameworkVersion(), None, None),
+            (None, "1.5.0", "1.5.0"),
+        ],
+    )
+    async def test_what_refresh_decided_counts(
+        self,
+        tmp_path: Path,
+        given: FrameworkVersion | None,
+        of_an_example: str | None,
+        of_source: str | None,
     ):
-        """Not the tag that `git describe` prefers: here the annotated one, no release."""
+        """In both ingesters, and not what git says of the checkout."""
         clone_dir = tmp_path / "repos" / "pipecat-ai_pipecat"
-        _create_git_repo(clone_dir, {"src/pipecat/__init__.py": "x = 1\n"})
+        files = {"src/pipecat/__init__.py": "x = 1\n", "examples/bot/bot.py": "y = 1\n"}
+        _create_git_repo(clone_dir, files)
         repo = GitRepo(str(clone_dir))
         repo.git.tag("--no-sign", "v1.5.0")
-        repo.git.tag("--no-sign", "-a", "nightly-build", "-m", "x")
-        if extra_commit:
-            repo.index.commit("later")
-        for given, expected in (("1.5.0", "1.5.0"), (None, None)):
-            writer = _make_mock_writer()
-            ingester = SourceIngester(self._make_config(tmp_path), writer, "pipecat-ai/pipecat")
-            result = await ingester.ingest(framework_checkout_version=given)
-            assert result.errors == []
+        config = self._make_config(tmp_path)
+        config.chunking = ChunkingConfig()
+        slug = "pipecat-ai/pipecat"
+
+        def pins() -> set[str | None]:
             records: list[ChunkedRecord] = writer.upsert.call_args[0][0]
-            assert {r.metadata.get("pipecat_version_pin") for r in records} == {expected}
+            return {r.metadata.get("pipecat_version_pin") for r in records}
+
+        writer = _make_mock_writer()
+        result = await SourceIngester(config, writer, slug).ingest(framework_version=given)
+        assert (result.errors, pins()) == ([], {of_source})
+        writer = _make_mock_writer()
+        result = await GitHubRepoIngester(config, writer).ingest(
+            repos=[slug],
+            prefetched={slug: (clone_dir, repo.head.commit.hexsha)},
+            framework_version=given,
+        )
+        assert (result.errors, pins()) == ([], {of_an_example})
 
     async def test_an_unreadable_version_is_one_error_of_the_repo(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

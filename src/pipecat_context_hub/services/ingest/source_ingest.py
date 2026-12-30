@@ -36,7 +36,10 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     unlisted_errors,
     walk,
 )
-from pipecat_context_hub.services.ingest.pipecat_versions import PipecatVersions
+from pipecat_context_hub.services.ingest.pipecat_versions import (
+    FrameworkVersion,
+    PipecatVersions,
+)
 from pipecat_context_hub.services.ingest.rst_type_parser import parse_rst_types
 from pipecat_context_hub.services.ingest.ts_tree_sitter_parser import (
     TsDeclaration,
@@ -132,12 +135,11 @@ class SourceIngester:
         self._writer = writer
         self._repo_slug = repo_slug
 
-    async def ingest(self, framework_checkout_version: str | None = None) -> IngestResult:
+    async def ingest(self, framework_version: FrameworkVersion | None = None) -> IngestResult:
         """Extract API metadata from repo source and index it.
 
         Args:
-            framework_checkout_version: The release that the framework checkout is, as in
-                ``GitHubRepoIngester.ingest``. If omitted, git describes the checkout.
+            framework_version: See ``GitHubRepoIngester.ingest``.
         """
         start = time.monotonic()
         errors: list[str] = []
@@ -219,7 +221,7 @@ class SourceIngester:
             self._repo_slug,
             clone_dir,
             errors,
-            framework_checkout_version=framework_checkout_version,
+            framework_version=framework_version,
             api_source=True,
         )
 
