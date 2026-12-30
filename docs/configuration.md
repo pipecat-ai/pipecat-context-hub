@@ -152,8 +152,8 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   data directory do not share that lock, with either kind of storage. Do not run their refreshes at
   the same time, or give each container its own data directory.
 - **A read stops after 8 seconds**, and a search that makes several of them starts no more after
-  15 seconds. `serve` runs at most six reads of searches at once, so that they never block status
-  and lookup calls. To choose another limit for one read, set `statement_timeout` for the user or
+  15 seconds. `serve` runs at most six reads of searches and `get_example` at once, so that they
+  never block status and lookup calls. To choose another limit for one read, set `statement_timeout` for the user or
   the database in Postgres. A `refresh` ignores the time limits that are set there.
 - **Results** are the same as with the files for keyword search. For meaning-based search,
   Postgres compares every record and Chroma uses an approximation, so Postgres can find a

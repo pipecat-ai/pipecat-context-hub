@@ -160,8 +160,8 @@ Four rules, each enforced in one place:
   caller swallowed the refusal of one of them (`indexed_repos` does). The deprecation map is loaded for the build that the call reads, never cached
   for the server. A read of a table that all builds share goes through `_BuildReader.shared_rows`,
   so that it fails once the build is dropped.
-- Searches use at most `_SEARCH_CONNECTIONS` of the pool: `_Snapshot._search`. Add no search read
-  that goes around it.
+- Searches, and the read of a whole file for `get_example`, use at most `_SEARCH_CONNECTIONS` of
+  the pool: `_Snapshot._search`. Add no slow read that goes around it.
 - A name in a query never finds an object that another database user put in a schema that both can
   use: `_configure` sets the search path to `pg_catalog, pg_temp` before any other statement. So
   write pgvector's schema before each of its names: `{pgvector}.vector`,

@@ -1244,27 +1244,36 @@ class TestBuilds:
         finally:
             index.close()
 
+    @pytest.mark.parametrize("read", ["vector_search", "keyword_search", "a file"])
     def test_searches_leave_connections_for_everything_else(
-        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch
+        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch, read: str
     ) -> None:
-        """More slow searches than the pool has connections. A lookup and the check before
-        each call do not wait for them."""
-        _publish(storage, [_make_record("a", "text")])
+        """More slow searches than the pool has connections, or slow reads of a whole file.
+        Lookups and the check before each call do not wait for them."""
+        _publish(storage, [_make_record("a", "text", path="/a.md")])
         index = serving()
         index.open_now()
+        query = IndexQuery(query_text="text", query_embedding=_random_embedding(0), limit=1)
+        if read == "a file":
+            query = IndexQuery(query_text="", filters={"source_url": "u"}, filter_only=True)
+        name = "vector_search" if read == "vector_search" else "keyword_search"
+        search = getattr(pg._BuildReader, name)
         monkeypatch.setattr(
-            pg._BuildReader, "vector_search", lambda self, query: self.rows("SELECT pg_sleep(1)")
+            pg._BuildReader,
+            name,
+            lambda self, q: self.rows("SELECT pg_sleep(1)") if q is query else search(self, q),
         )
         by_id = IndexQuery(query_text="", filters={"chunk_id": "a"}, limit=1)
+        by_path = IndexQuery(query_text="", filters={"path": "/a.md"}, filter_only=True)
 
         async def crowd() -> None:
-            query = IndexQuery(query_text="", query_embedding=_random_embedding(0), limit=1)
-            slow = [asyncio.create_task(index.vector_search(query)) for _ in range(12)]
+            slow = [asyncio.create_task(getattr(index, name)(query)) for _ in range(12)]
             await asyncio.sleep(0.4)
             stats = index._pool.get_stats()
             assert stats["pool_size"] - stats["pool_available"] == pg._SEARCH_CONNECTIONS
             assert await asyncio.to_thread(index.unavailable_reason) is None
             assert _ids(await index.keyword_search(by_id)) == ["a"]
+            assert _ids(await index.keyword_search(by_path)) == ["a"]
             assert not any(task.done() for task in slow)
             await asyncio.gather(*slow)
 
