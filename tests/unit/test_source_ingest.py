@@ -676,7 +676,7 @@ class TestSourceIngester:
             clone_dir, {"src/a/__init__.py": "x = 1\n", "src/b/__init__.py": "y = 1\n"}
         )
 
-        def refuse(directory: Path, root: Path, **_: object) -> str | None:
+        def refuse(*_: object) -> str | None:
             raise OSError("no access")
 
         monkeypatch.setattr(pipecat_versions, "_extract_pipecat_version", refuse)

@@ -138,9 +138,11 @@ no longer isolates a `refresh`.
   no release is known. The skip check compares it with the label stored under `_repo_version_key`,
   because a tag can be added to a commit that is indexed already.
 - `PipecatVersions` in `pipecat_versions.py` labels the chunks, for both ingesters. Of a checkout past a
-  release, examples get that release and API source gets none. In other repos, only a `pipecat-ai`
-  requirement without an environment marker counts (`_pipecat_pin`), and for an example without one
-  that of `@pipecat-ai/client-js`.
+  release, examples get that release and API source gets none. In other repos, a file gets the
+  `pipecat-ai` requirement of the nearest dependency file, from its own directory up, and only one
+  without an environment marker counts (`_pipecat_pin`). An example file without one gets the
+  `@pipecat-ai/client-js` version that its example asks for. Anyone who can commit to an indexed repo
+  writes these files, so every version goes through `_usable`, and whatever cannot be parsed is none.
 - `compute_version_compatibility` in `rerank.py` compares it with the user's version.
 
 ## Storage Backends

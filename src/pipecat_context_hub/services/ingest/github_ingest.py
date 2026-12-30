@@ -1042,8 +1042,6 @@ class GitHubRepoIngester:
                     repo_slug,
                 )
 
-            ex_version = versions.of(ex_dir)
-
             # When the repo root IS the example, skip top-level non-source
             # dirs (tests/, docs/, .github/, …) to avoid polluting example
             # search.  Only the first path component is checked so nested
@@ -1128,7 +1126,7 @@ class GitHubRepoIngester:
                         line_end=line_end,
                         rel_path=rel_path,
                         taxonomy_entry=taxonomy_entry,
-                        pipecat_version=ex_version,
+                        pipecat_version=versions.of(code_file.parent, ex_dir),
                     )
 
                     records.append(
@@ -1174,8 +1172,6 @@ class GitHubRepoIngester:
                 )
             root_taxonomy = taxonomy_lookup.get(".")
 
-            root_version = versions.of(repo_path)
-
             root_files = _iter_root_level_code_files(repo_path, unlisted)
             for code_file in root_files:
                 if code_file.is_symlink():
@@ -1212,7 +1208,7 @@ class GitHubRepoIngester:
                         line_end=line_end,
                         rel_path=rel_path,
                         taxonomy_entry=taxonomy_entry,
-                        pipecat_version=root_version,
+                        pipecat_version=versions.of(repo_path, repo_path),
                     )
                     records.append(
                         ChunkedRecord(

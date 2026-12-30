@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -84,6 +84,15 @@ def _parse_pipecat_version_from_package_json(path: Path) -> str | None:
     return None
 
 
+# The files that say which version of a package a directory needs, the first one first.
+_DependencyFiles = tuple[tuple[str, Callable[[Path], str | None]], ...]
+_PIPECAT_AI: _DependencyFiles = (
+    ("pyproject.toml", _parse_pipecat_version_from_pyproject),
+    ("requirements.txt", _parse_pipecat_version_from_requirements),
+)
+_CLIENT_JS: _DependencyFiles = (("package.json", _parse_pipecat_version_from_package_json),)
+
+
 def _is_safe_file(path: Path, repo_root_resolved: Path) -> bool:
     """Check that a file is not a symlink and resolves within the repo root."""
     if path.is_symlink():
@@ -96,34 +105,21 @@ def _is_safe_file(path: Path, repo_root_resolved: Path) -> bool:
 
 
 def _extract_pipecat_version(
-    example_dir: Path, repo_root: Path, *, client_js: bool = True
+    directory: Path, repo_root: Path, files: _DependencyFiles = _PIPECAT_AI
 ) -> str | None:
-    """Walk upward from example_dir looking for pipecat-ai dependency.
+    """The version constraint in the nearest of *files*, from *directory* up to *repo_root*.
 
-    Checks pyproject.toml, requirements.txt, and package.json at each level.
-    package.json names ``@pipecat-ai/client-js``, whose versions are not those of
-    ``pipecat-ai``: ``client_js=False`` leaves it out.
-    Returns the version constraint string or None. Raises ``OSError`` if one of
-    them cannot be read.
+    Returns None if there is none. Raises ``OSError`` if one of them cannot be read.
     """
     resolved_root = repo_root.resolve()
-    current = example_dir
+    current = directory
     while current != repo_root.parent:
-        pyproject = current / "pyproject.toml"
-        if is_plain_file(pyproject) and _is_safe_file(pyproject, resolved_root):
-            version = _parse_pipecat_version_from_pyproject(pyproject)
-            if version is not None:
-                return version
-        reqs = current / "requirements.txt"
-        if is_plain_file(reqs) and _is_safe_file(reqs, resolved_root):
-            version = _parse_pipecat_version_from_requirements(reqs)
-            if version is not None:
-                return version
-        pkg_json = current / "package.json"
-        if client_js and is_plain_file(pkg_json) and _is_safe_file(pkg_json, resolved_root):
-            version = _parse_pipecat_version_from_package_json(pkg_json)
-            if version is not None:
-                return version
+        for name, parse in files:
+            path = current / name
+            if is_plain_file(path) and _is_safe_file(path, resolved_root):
+                version = parse(path)
+                if version is not None:
+                    return version
         current = current.parent
     return None
 
@@ -192,8 +188,9 @@ class PipecatVersions:
     release, an example is for that release. *api_source* is for none then, because it holds
     APIs that no release has.
 
-    Any other repo is for the version that its nearest dependency file asks for. An
-    example without a Python one can take that of ``@pipecat-ai/client-js``.
+    A file of any other repo is for the version that the nearest dependency file asks for,
+    from its directory up. If there is none, one of an example is for the version of
+    ``@pipecat-ai/client-js`` that the example asks for.
 
     A file that cannot be read is added to *errors*, once.
     """
@@ -210,8 +207,7 @@ class PipecatVersions:
         self._repo_slug = repo_slug
         self._repo_path = repo_path
         self._errors = errors
-        self._api_source = api_source
-        self._by_directory: dict[Path, str | None] = {}
+        self._declared: dict[tuple[Path, _DependencyFiles], str | None] = {}
         self._is_framework = repo_slug == _FRAMEWORK_REPO
         self._framework_version: str | None = None
         if not self._is_framework:
@@ -221,21 +217,23 @@ class PipecatVersions:
         if framework_version.commits_ahead == 0 or not api_source:
             self._framework_version = framework_version.version
 
-    def of(self, directory: Path) -> str | None:
-        """The version that the files directly in *directory* are for."""
+    def of(self, directory: Path, example: Path | None = None) -> str | None:
+        """The version that the files directly in *directory* are for, in *example* if given."""
         if self._is_framework:
             return self._framework_version
-        if directory not in self._by_directory:
-            self._by_directory[directory] = self._declared(directory)
-        return self._by_directory[directory]
+        version = self._nearest(directory, _PIPECAT_AI)
+        if version is None and example is not None:
+            version = self._nearest(example, _CLIENT_JS)
+        return version
 
-    def _declared(self, directory: Path) -> str | None:
-        try:
-            return _extract_pipecat_version(
-                directory, self._repo_path, client_js=not self._api_source
-            )
-        except OSError as exc:
-            error = f"Error reading the Pipecat version of {self._repo_slug}: {exc}"
-            if error not in self._errors:  # a file further up is read for each directory
-                self._errors.append(error)
-            return None
+    def _nearest(self, directory: Path, files: _DependencyFiles) -> str | None:
+        key = (directory, files)
+        if key not in self._declared:
+            self._declared[key] = None
+            try:
+                self._declared[key] = _extract_pipecat_version(directory, self._repo_path, files)
+            except OSError as exc:
+                error = f"Error reading the Pipecat version of {self._repo_slug}: {exc}"
+                if error not in self._errors:  # a file further up is read for each directory
+                    self._errors.append(error)
+        return self._declared[key]

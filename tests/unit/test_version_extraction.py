@@ -13,6 +13,7 @@ from git import Repo as GitRepo
 
 from pipecat_context_hub.services.ingest.github_ingest import GitHubRepoIngester
 from pipecat_context_hub.services.ingest.pipecat_versions import (
+    _CLIENT_JS,
     _extract_pipecat_version,
     _parse_pipecat_version_from_package_json,
     _parse_pipecat_version_from_pyproject,
@@ -197,7 +198,7 @@ class TestUnusableFile:
         for content in malformed:
             path.write_bytes(content)
             assert parse(path) is None, content
-            assert _extract_pipecat_version(tmp_path, tmp_path) is None, content
+            assert _extract_pipecat_version(tmp_path, tmp_path, ((name, parse),)) is None, content
 
         def fail(*_: Any, **__: Any) -> Any:
             raise OSError("disk error")
@@ -207,7 +208,7 @@ class TestUnusableFile:
         with pytest.raises(OSError, match="disk error"):
             parse(path)
         with pytest.raises(OSError, match="disk error"):
-            _extract_pipecat_version(tmp_path, tmp_path)
+            _extract_pipecat_version(tmp_path, tmp_path, ((name, parse),))
 
 
 class TestExtractPipecatVersion:
@@ -265,7 +266,8 @@ class TestExtractPipecatVersion:
         (example / "package.json").write_text(
             json.dumps({"dependencies": {"@pipecat-ai/client-js": "^1.7.0"}})
         )
-        assert _extract_pipecat_version(example, repo_root) == "^1.7.0"
+        assert _extract_pipecat_version(example, repo_root) is None
+        assert _extract_pipecat_version(example, repo_root, _CLIENT_JS) == "^1.7.0"
 
     def test_no_version_anywhere(self, tmp_path: Path) -> None:
         """Returns None when no dependency file has pipecat-ai."""
@@ -385,6 +387,52 @@ class TestAnyDependencyFile:
                 "older_targeted",
                 "unknown",
             )
+
+    @pytest.mark.parametrize(
+        "declared, expected",
+        [
+            ({}, (None, None, None)),
+            # As in the repo pipecat-examples: the example itself asks for nothing.
+            ({"server/pyproject.toml": "1"}, ("==1", None, None)),
+            ({"server/requirements.txt": "1"}, ("==1", None, None)),
+            ({"pyproject.toml": "1"}, ("==1", "==1", "==1")),
+            ({"pyproject.toml": "1", "server/pyproject.toml": "2"}, ("==2", "==1", "==1")),
+            ({"../../pyproject.toml": "1", "server/pyproject.toml": "2"}, ("==2", "==1", "==1")),
+            ({"package.json": "^3"}, ("^3", "^3", "^3")),
+            ({"package.json": "^3", "server/pyproject.toml": "2"}, ("==2", "^3", "^3")),
+            # That of a Python package says more, however far up it is.
+            ({"package.json": "^3", "../../pyproject.toml": "1"}, ("==1", "==1", "==1")),
+            ({"client/package.json": "^3", "pyproject.toml": "1"}, ("==1", "==1", "==1")),
+            # One of only a part of the example is not the example's.
+            ({"client/package.json": "^3"}, (None, None, None)),
+        ],
+    )
+    async def test_the_nearest_file_counts(
+        self, tmp_path: Path, declared: dict[str, str], expected: tuple[str | None, ...]
+    ) -> None:
+        repo_path = tmp_path / "repos/org_repo"
+        example = repo_path / "examples/bot"
+        code = ("server/bot.py", "client/app.ts", "main.py")
+        create_git_repo(repo_path, {f"examples/bot/{file}": f"// {file}" for file in code})
+        for name, version in declared.items():
+            if name.endswith("json"):
+                text = json.dumps({"dependencies": {"@pipecat-ai/client-js": version}})
+            elif name.endswith("toml"):
+                text = f'project.dependencies = ["pipecat-ai=={version}"]'
+            else:
+                text = f"pipecat-ai=={version}"
+            (example / name).write_text(text)
+        writer = make_mock_writer()
+        config = HubConfig(storage=StorageConfig(data_dir=tmp_path))
+        result = await GitHubRepoIngester(config, writer).ingest(
+            repos=["org/repo"], prefetched={"org/repo": (repo_path, "HEAD")}
+        )
+        assert result.errors == []
+        pins = {
+            record.path: record.metadata.get("pipecat_version_pin")
+            for record in writer.upsert.call_args[0][0]
+        }
+        assert tuple(pins[f"examples/bot/{file}"] for file in code) == expected
 
 
 class TestDescribeFrameworkCheckout:

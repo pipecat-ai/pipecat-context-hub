@@ -719,6 +719,13 @@ the indexed pipecat version; re-verify against the current registry if they drif
     `test_records_name_the_pipecat_version`, and for a tag that is added to an indexed commit
     `test_every_record_names_the_release_that_status_shows`.
 
+73. **Version of a file in a part of an example.** After a `refresh --force`, run
+    `uv run pipecat-context-hub search-examples "PhoneLLM bot" --repo pipecat-ai/pipecat-examples
+    --pipecat-version 1.18.0` and expect `"newer_required"` for `phonellm/server/bot.py`, while
+    `phonellm/server/pyproject.toml` asks for `pipecat-ai>=1.19.0`. It was `"unknown"`, because only
+    the files of `phonellm/` and above were read. Unit-side counterpart:
+    `test_the_nearest_file_counts`.
+
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.
 

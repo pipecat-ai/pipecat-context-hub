@@ -20,8 +20,8 @@ release and does not know when an API was added; `pipecat_version_pin` names tha
 of the default branch (`head`) past the last release has no version for framework source.
 
 Code of any other repo has the version that the repo asks for: the `pipecat-ai` requirement in the
-nearest `pyproject.toml` or `requirements.txt`. An example without one can have that of
-`@pipecat-ai/client-js`. A requirement with an environment marker, such as
+nearest `pyproject.toml` or `requirements.txt`, from the directory of the file up. An example file
+without one has the `@pipecat-ai/client-js` version that the example asks for, if any. A requirement with an environment marker, such as
 `; python_version < '3.10'`, does not count, because the index does not know your environment. A
 result is `"newer_required"` if your version is below what the requirement allows, and
 `"older_targeted"` if it is above.

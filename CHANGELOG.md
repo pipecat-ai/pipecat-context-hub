@@ -68,7 +68,9 @@ This changelog retains repository and Context Hub package history.
   `==1.19.*`, a user on 1.20 got `"newer_required"`, and `compatible_only` left the result out. It is
   now `"older_targeted"`. A user on a development version gets `"compatible"` if the pin allows it.
   `Pipecat_AI` is read as `pipecat-ai`. A requirement with an environment marker no longer counts,
-  because it does not hold for everyone. Run `refresh --force` once for the last two.
+  because it does not hold for everyone. A file in a subdirectory of an example, such as
+  `phonellm/server/`, now has the version that this subdirectory asks for. Run `refresh --force` once
+  for the last three.
 - **A malformed dependency file in an indexed repo no longer stops `refresh`**, for example with
   thousands of nested brackets, and a version with thousands of digits no longer makes a search
   fail. Both are read as no version.
