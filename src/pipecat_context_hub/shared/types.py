@@ -500,7 +500,8 @@ class GetExampleOutput(BaseModel):
     citation: Citation = Field(
         description=(
             "Its line_range gives the lines of the indexed chunk, without its overlap with the "
-            "chunk before it. The search can have matched in that overlap."
+            "chunk before it. The search can have matched in that overlap. A section of more "
+            "than 500 characters is cut and ends with '…'."
         )
     )
     capability_tags: list[str] = Field(

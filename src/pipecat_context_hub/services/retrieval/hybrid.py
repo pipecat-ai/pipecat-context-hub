@@ -32,6 +32,7 @@ from pipecat_context_hub.services.retrieval.example_file import (
     ExampleText,
     fit_example,
     fit_names,
+    fit_text,
     text_space,
 )
 from pipecat_context_hub.services.retrieval.rerank import rerank
@@ -826,17 +827,26 @@ def _example_answer(
     if pieces is None:
         if input.line_start is not None:
             problem += " So line_start was ignored."
-        gap = UnknownItem(question=f"The whole file {chunk.path}", reason=problem)
+        gap = UnknownItem(question=f"The whole file {fit_text(chunk.path)}", reason=problem)
 
+    def short(key: str) -> str | None:
+        value = chunk.metadata.get(key)
+        return fit_text(value) if value else value
+
+    # The size limit holds only if every field but the file and the README is short: cut here,
+    # an ID of at most 256 characters, or a repo and commit of GitHub. The path and the URL are
+    # never cut, because then they would name another file.
     def answer(text: ExampleText) -> GetExampleOutput:
-        citation = build_citation(result).model_copy(update={"line_range": text.matched_lines})
+        citation = build_citation(result).model_copy(
+            update={"line_range": text.matched_lines, "section": short("section")}
+        )
         return GetExampleOutput(
             example_id=chunk.chunk_id,
             metadata=TaxonomyEntry(
                 example_id=chunk.chunk_id,
                 repo=chunk.repo or "",
                 path=chunk.path,
-                foundational_class=chunk.metadata.get("foundational_class"),
+                foundational_class=short("foundational_class"),
                 key_files=fit_names(chunk.metadata.get("key_files", [])),
                 summary=chunk.content[:200],
                 readme_content=text.readme,
@@ -848,7 +858,7 @@ def _example_answer(
                 ExampleFile(
                     path=chunk.path,
                     content=text.file.content,
-                    language=chunk.metadata.get("language"),
+                    language=short("language"),
                     scope=text.file.scope,
                     line_start=text.file.line_start,
                     line_end=text.file.line_end,

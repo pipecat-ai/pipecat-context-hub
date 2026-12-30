@@ -68,6 +68,13 @@ def fit_names(names: list[str], *, count: int = 100, chars: int = 8_000) -> list
     return kept
 
 
+def fit_text(text: str, chars: int = 500) -> str:
+    """*text*, or as much of its start as fits in *chars* characters with a "…" after it."""
+    if escaped_size(text) <= chars:
+        return text
+    return _cut_line(text, chars - escaped_size("…")) + "…"
+
+
 def fit_example(
     pieces: list[str] | None,
     matched: int,

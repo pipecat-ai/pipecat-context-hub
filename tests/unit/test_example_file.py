@@ -28,6 +28,7 @@ from pipecat_context_hub.services.retrieval.example_file import (
     escaped_size,
     fit_example,
     fit_names,
+    fit_text,
 )
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.shared.config import ChunkingConfig, StorageConfig
@@ -417,6 +418,57 @@ async def test_no_answer_is_longer_than_the_limit(reader: _Reader, line: str, kn
         if not known:
             assert "The chunk was cut to fit" in output.evidence.unknown[0].reason
         assert len(output.metadata.key_files) < 100
+
+
+def _texts(value: Any, name: str = "") -> Iterator[tuple[str, str]]:
+    """Every string in *value*, with the name of the field that holds it."""
+    if isinstance(value, str):
+        yield name, value
+    elif isinstance(value, dict):
+        for key, part in value.items():
+            yield from _texts(part, key)
+    elif isinstance(value, list):
+        for part in value:
+            yield from _texts(part, name)
+
+
+@pytest.mark.parametrize("kind", ["file", "fallback", "doc", "not found"])
+async def test_no_field_is_too_long(reader: _Reader, kind: str) -> None:
+    """Everything that can be long is, in one record; only its path and URL are ordinary."""
+    huge, names = "😀" * 2100, ["😀" * 60] * 400
+    metadata: dict[str, Any] = {
+        **dict.fromkeys(("section", "foundational_class", "language"), huge),
+        **dict.fromkeys(("key_files", "capability_tags", "detected_symbols"), names),
+    }
+    (first, *rest) = file_records("😀😀\n" * 40_000, readme_content="# 😀\n" * 9000, **metadata)
+    change: dict[str, Any] = {"chunk_id": "😀" * 256}
+    if kind == "doc":
+        change["content_type"] = "doc"
+    first = first.model_copy(update=change)
+    if kind != "not found":
+        reader.index.upsert([first, *rest] if kind == "file" else [first])
+    for options in ({}, {"line_start": 2}, {"include_readme": False}):
+        output = await _get(reader, "😀" * 256, **options)
+        assert len(output.files) == (kind != "not found")
+        finished = finish_response(output.model_dump_json(), _NOTES)
+        assert len(finished) <= MAX_RESPONSE_CHARS
+        # The ID may have 256 characters, in evidence with a few words beside it.
+        longest = 256 * 12 + 100
+        for name, text in _texts(output.model_dump(mode="json")):
+            assert escaped_size(text) <= longest or name in {"content", "readme_content"}, name
+        if output.files:
+            assert output.files[0].content and output.files[0].path == first.path
+            for cut in (output.citation.section, output.metadata.foundational_class):
+                assert cut and cut.endswith("😀…") and huge.startswith(cut[:-1])
+                assert 480 < escaped_size(cut) <= 500
+            assert output.evidence.known[0].citations == [output.citation]
+
+
+def test_a_short_text_is_not_cut() -> None:
+    assert fit_text("a" * 500) == "a" * 500
+    assert fit_text("a" * 501) == "a" * 494 + "…"
+    description = GetExampleOutput.model_fields["citation"].description
+    assert description and "more than 500 characters is cut" in description
 
 
 # ---------------------------------------------------------------------------
