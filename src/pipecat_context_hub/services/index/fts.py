@@ -230,44 +230,49 @@ class FTSIndex:
         logger.info("FTSIndex reset")
 
     def upsert(self, records: list[ChunkedRecord]) -> int:
-        """Upsert records into the FTS index. Returns count written."""
+        """Upsert records into the FTS index, all or none. Returns count written."""
         if not records:
             return 0
 
         with self._lock:
             count = 0
-            for record in records:
-                meta_json = json.dumps(record.metadata)
-                self._conn.execute(
-                    """
-                    INSERT INTO chunks (chunk_id, content, content_type, source_url,
-                                        repo, path, commit_sha, indexed_at, metadata_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(chunk_id) DO UPDATE SET
-                        content = excluded.content,
-                        content_type = excluded.content_type,
-                        source_url = excluded.source_url,
-                        repo = excluded.repo,
-                        path = excluded.path,
-                        commit_sha = excluded.commit_sha,
-                        indexed_at = excluded.indexed_at,
-                        metadata_json = excluded.metadata_json
-                    """,
-                    (
-                        record.chunk_id,
-                        record.content,
-                        record.content_type,
-                        record.source_url,
-                        record.repo,
-                        record.path,
-                        record.commit_sha,
-                        record.indexed_at.isoformat(),
-                        meta_json,
-                    ),
-                )
-                count += 1
+            try:
+                for record in records:
+                    meta_json = json.dumps(record.metadata)
+                    self._conn.execute(
+                        """
+                        INSERT INTO chunks (chunk_id, content, content_type, source_url,
+                                            repo, path, commit_sha, indexed_at, metadata_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(chunk_id) DO UPDATE SET
+                            content = excluded.content,
+                            content_type = excluded.content_type,
+                            source_url = excluded.source_url,
+                            repo = excluded.repo,
+                            path = excluded.path,
+                            commit_sha = excluded.commit_sha,
+                            indexed_at = excluded.indexed_at,
+                            metadata_json = excluded.metadata_json
+                        """,
+                        (
+                            record.chunk_id,
+                            record.content,
+                            record.content_type,
+                            record.source_url,
+                            record.repo,
+                            record.path,
+                            record.commit_sha,
+                            record.indexed_at.isoformat(),
+                            meta_json,
+                        ),
+                    )
+                    count += 1
 
-            self._conn.commit()
+                self._conn.commit()
+            except BaseException:
+                # Else the next commit of this connection would store a part of *records*.
+                self._conn.rollback()
+                raise
             logger.debug("Upserted %d records into FTS index", count)
             return count
 
@@ -564,20 +569,24 @@ class FTSIndex:
         """
         with self._lock:
             now = datetime.now().astimezone().isoformat()
-            for key, value in pairs.items():
-                self._conn.execute(
-                    """
-                    INSERT INTO index_metadata (key, value, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET
-                        value = excluded.value,
-                        updated_at = excluded.updated_at
-                    """,
-                    (key, value, now),
-                )
-            for key in delete_keys:
-                self._conn.execute("DELETE FROM index_metadata WHERE key = ?", (key,))
-            self._conn.commit()
+            try:
+                for key, value in pairs.items():
+                    self._conn.execute(
+                        """
+                        INSERT INTO index_metadata (key, value, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET
+                            value = excluded.value,
+                            updated_at = excluded.updated_at
+                        """,
+                        (key, value, now),
+                    )
+                for key in delete_keys:
+                    self._conn.execute("DELETE FROM index_metadata WHERE key = ?", (key,))
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()  # as in `upsert`
+                raise
 
     def get_all_metadata(self) -> dict[str, str]:
         """Return all index_metadata as a dict."""

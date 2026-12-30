@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sqlite3
 from collections.abc import Generator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -626,6 +627,23 @@ class TestFTSIndex:
         results = fts_index.search(query)
         assert len(results) == 1
         assert results[0].chunk.content == "updated pipecat content"
+
+    def test_a_failed_upsert_leaves_nothing(self, fts_index: FTSIndex):
+        """The next write that succeeds must not store the first part of the failed one."""
+        good, bad = _make_records(2)
+        bad = bad.model_copy(update={"metadata": {"not": object()}})
+        with pytest.raises(TypeError):
+            fts_index.upsert([good, bad])
+        fts_index.upsert([_make_record(chunk_id="later", content="pipecat later")])
+
+        results = fts_index.search(IndexQuery(query_text="pipecat", limit=10))
+        assert [r.chunk.chunk_id for r in results] == ["later"]
+
+    def test_a_failed_metadata_batch_leaves_nothing(self, fts_index: FTSIndex):
+        with pytest.raises(sqlite3.Error):
+            fts_index.set_metadata_batch({"a": "1", "b": object()})  # type: ignore[dict-item]
+        fts_index.set_metadata("later", "1")
+        assert fts_index.get_all_metadata() == {"later": "1"}
 
     def test_delete_by_source(self, fts_index: FTSIndex):
         records = [
