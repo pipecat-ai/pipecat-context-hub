@@ -538,6 +538,62 @@ class TestBuilds:
             reader.close()
         assert [hit.chunk.content for hit in found] == ["naïve 日本"]
 
+    @pytest.mark.parametrize("style", ["German", "SQL, DMY", "Postgres", "ISO"])
+    def test_times_are_read_whatever_the_database_sets(
+        self, storage: StorageConfig, database: str, style: str
+    ) -> None:
+        """The driver refuses times in any style but ISO, which failed every search."""
+        url = conninfo.make_conninfo(
+            database, options=f"-c datestyle={style.replace(' ', '')} -c timezone=Asia/Kolkata"
+        )
+        storage = storage.model_copy(update={"database_url": SecretStr(url)})
+        record = _make_record("a", "text", embedding=_random_embedding(0))
+        _publish(storage, [record])
+        reader = pg.PostgresServingIndex(storage)
+        try:
+            found = [*_keyword(reader, "text"), *_vector(reader, 0)]
+        finally:
+            reader.close()
+        assert [hit.chunk.indexed_at for hit in found] == [record.indexed_at] * 2
+        assert {hit.chunk.indexed_at.isoformat()[-6:] for hit in found} == {"+00:00"}
+
+    @pytest.mark.parametrize("encoding", ["SQL_ASCII", "LATIN1"])
+    def test_a_database_in_another_encoding(self, tmp_path: Path, encoding: str) -> None:
+        """One that lacks characters is refused at once. Before, each source with such a
+        character failed, and so did each search for one."""
+        assert _SERVER
+        name = sql.Identifier(f"pipecat_hub_test_{uuid.uuid4().hex[:12]}")
+        url = conninfo.make_conninfo(_SERVER, dbname=name.as_string().strip('"'))
+        storage = StorageConfig(data_dir=tmp_path, database_url=SecretStr(url))
+        path = "src/École/日本.py"
+        record = _make_record("a", "naïve 日本", path=path, embedding=_random_embedding(0))
+        with psycopg.connect(_SERVER, autocommit=True) as admin:
+            admin.execute(
+                sql.SQL("CREATE DATABASE {} ENCODING {} LOCALE 'C' TEMPLATE template0").format(
+                    name, sql.Literal(encoding)
+                )
+            )
+            try:
+                if encoding == "LATIN1":
+                    with pytest.raises(IndexUnavailableError, match="has the encoding LATIN1"):
+                        pg.PostgresIndexStore(storage)
+                    return
+                _publish(storage, [record])
+                reader = pg.PostgresServingIndex(storage)
+                try:
+                    filters = {"path": path[:-4]}
+                    for hits in (
+                        _keyword(reader, "日本", filters=filters),
+                        _vector(reader, 0, filters=filters),
+                    ):
+                        assert [(hit.chunk.content, hit.chunk.path) for hit in hits] == [
+                            (record.content, path)
+                        ]
+                finally:
+                    reader.close()
+            finally:
+                admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(name))
+
     def test_a_vector_can_be_larger_than_a_page(self, storage: StorageConfig, serving: Any) -> None:
         large = [_make_record(name, name) for name in ("near", "far")]
         for record, last in zip(large, (0.0, 9.0), strict=True):

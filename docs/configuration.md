@@ -79,6 +79,9 @@ are left as they were. The two are separate: a `refresh` updates only the one in
 - **Connect directly, not through a pooler in transaction mode** (PgBouncer, or the "pooled"
   address that some hosts offer). A `refresh` holds a session lock so that no other one
   writes at the same time, and such a pooler does not keep it with the session.
+- **The database has to hold any character**, so its encoding must be `UTF8` (or `SQL_ASCII`).
+  `refresh` stops with exit code 2 if it is another one, such as `LATIN1`. To make one that fits:
+  `CREATE DATABASE <name> ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0`.
 - **The first `refresh` creates what it needs**: the `vector` extension, if it is
   missing (an administrator may have to run `CREATE EXTENSION vector`), and a schema
   named `pipecat_hub`. A user that may not create schemas needs that one made for it:

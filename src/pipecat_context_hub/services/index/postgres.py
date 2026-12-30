@@ -95,6 +95,8 @@ _DROP_WAIT_MS = 5000
 # A longer term cannot be a btree key (2,704 bytes at most), so it is hashed.
 _MAX_TERM_BYTES = 1000
 _BATCH = 1000
+# The encodings of a database that can hold any text. The second stores the bytes it is given.
+_ENCODINGS = ("UTF8", "SQL_ASCII")
 # Every time limit that Postgres can put on a session. Before 17 there is no
 # transaction_timeout.
 _LIMITS = (
@@ -435,6 +437,11 @@ def _filter_values(record: ChunkedRecord) -> dict[str, Any]:
     return {key: _json_text(value) for key, value in values.items() if value is not None}
 
 
+def _jsonb(values: dict[str, Any]) -> str:
+    """*values* for a ``jsonb``, which takes ``\\u`` escapes only if the database is in UTF-8."""
+    return json.dumps(values, ensure_ascii=False)
+
+
 def _json_text(value: Any) -> Any:
     if isinstance(value, list):
         return [_json_text(item) for item in value]
@@ -458,7 +465,7 @@ def _vector_filter_sql(filters: dict[str, Any]) -> tuple[sql.Composed, list[Any]
         elif members := value if isinstance(value, list) else [str(value)]:
             equal[key] = _json_text(members)
     # The clauses are fixed templates; every value stays in *params*.
-    return sql.SQL(" AND ").join(map(sql.SQL, clauses)), [json.dumps(equal), *params]
+    return sql.SQL(" AND ").join(map(sql.SQL, clauses)), [_jsonb(equal), *params]
 
 
 class _BuildReader:
@@ -796,6 +803,10 @@ def _configure(conn: _Conn) -> None:
     # never one that another user made in a schema that both can use. So pgvector's names
     # are always written with its schema. Unless it is listed, pg_temp comes first.
     conn.execute("SET search_path TO pg_catalog, pg_temp")
+    # The driver reads times in this style only, and the role or the database can set another.
+    # In UTC, as the embedded index gives them.
+    conn.execute("SET datestyle TO ISO")
+    conn.execute("SET timezone TO 'UTC'")
     # Compiling these short queries costs more than running them.
     conn.execute("SET jit = off")
     # Join in the order written: a keyword search joins one table for each word, and
@@ -849,6 +860,14 @@ class PostgresIndexStore:
     def _prepare(self, reset: bool) -> None:
         conn = self._conn
         _configure(conn)
+        encoding = conn.info.parameter_status("server_encoding")
+        if encoding not in _ENCODINGS:
+            raise IndexUnavailableError(
+                f"The database at {self.location} has the encoding {encoding}, which lacks "
+                "characters that the docs and the code use. Have an administrator run `CREATE "
+                "DATABASE <name> ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0`, and name that "
+                "one in PIPECAT_HUB_DATABASE_URL (docs/configuration.md)."
+            )
         # Limits that the role or the database sets are for readers. A refresh copies whole
         # tables, and its session is idle while it fetches and embeds a source.
         conn.execute(
@@ -1124,7 +1143,7 @@ class PostgresIndexStore:
                 out.write_row(
                     (
                         ids[record.chunk_id],
-                        json.dumps(_filter_values(record)),
+                        _jsonb(_filter_values(record)),
                         _vector_literal(record.embedding),
                     )
                 )
