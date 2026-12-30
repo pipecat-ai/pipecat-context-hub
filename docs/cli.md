@@ -97,8 +97,8 @@ one keeps its slot until its current work ends. For an older client a disconnect
 cancels nothing.
 
 The four search tools (`search_docs`, `search_examples`, `search_api`,
-`get_code_snippet`) share a limited number of slots. A search that finds none
-free waits, then returns a tool error asking the agent to retry. While a
+`get_code_snippet`) and `get_example`, which reads a whole file, share a limited
+number of slots. A call that finds none free waits, then returns a tool error asking the agent to retry. While a
 `refresh` runs, every new tool call returns the refresh retry message, unless the index is
 in Postgres: then calls are answered from the index in use. With the default storage, a call that is
 still reading the index when a `refresh` starts also asks to retry, so that no

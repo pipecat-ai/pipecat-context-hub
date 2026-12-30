@@ -463,10 +463,8 @@ SEARCH_CALLS: list[tuple[str, dict[str, Any]]] = [
     ("search_api", {"query": "x"}),
     ("get_code_snippet", {"symbol": "X"}),
 ]
-UNLIMITED_CALLS: list[tuple[str, dict[str, Any]]] = [
-    ("get_doc", {"doc_id": "d1"}),
-    ("get_example", {"example_id": "e1"}),
-]
+LIMITED_CALLS = [*SEARCH_CALLS, ("get_example", {"example_id": "e1"})]
+UNLIMITED_CALLS: list[tuple[str, dict[str, Any]]] = [("get_doc", {"doc_id": "d1"})]
 
 
 class _ServingStub:
@@ -520,7 +518,7 @@ def _block_searches(retriever: Any, gate: Gate) -> None:
         await asyncio.to_thread(gate.block)
         return DEFAULT
 
-    for name, _ in SEARCH_CALLS:
+    for name, _ in LIMITED_CALLS:
         getattr(retriever, name).side_effect = search
 
 
@@ -572,7 +570,7 @@ class TestEventLoopStaysPrompt:
 
 
 class TestSearchLimitDispatch:
-    @pytest.mark.parametrize(("name", "args"), SEARCH_CALLS)
+    @pytest.mark.parametrize(("name", "args"), LIMITED_CALLS)
     async def test_full_limit_is_a_tool_error(self, mock_retriever, name, args):
         gate = Gate()
         _block_searches(mock_retriever, gate)
@@ -1585,12 +1583,15 @@ class TestServerInstructions:
         assert "private" in flat
 
     def test_the_registry_says_which_tools_are_searches(self):
-        """The search limit reads it, and the session audit's own list must agree."""
+        """The search limit reads it. The session audit's own list must agree, but for
+        ``get_example``, which takes a slot because it reads a whole file."""
         from pipecat_context_hub.audit.shell import SEARCH_TOOLS
         from pipecat_context_hub.server.dispatch import iter_tool_definitions
 
         tools = {t.name: t.is_search for t in iter_tool_definitions(include_hub_status=True)}
-        assert {name for name, is_search in tools.items() if is_search} == SEARCH_TOOLS
+        assert {name for name, is_search in tools.items() if is_search} == SEARCH_TOOLS | {
+            "get_example"
+        }
 
     def test_docs_tool_examples_come_from_one_source(self):
         """``area`` and ``path`` examples match on every caller-facing surface.

@@ -298,8 +298,8 @@ def create_server(
     no default, as in ``cli_query._QueryRuntime``: an empty set would silently
     misclassify every configured repo and let the hint suggest tainted ones.
 
-    *search_limit*, when given, caps how many search tool calls run at once;
-    a call it turns away is answered as a tool error.
+    *search_limit*, when given, caps how many calls of the tools with ``is_search``
+    run at once; a call it turns away is answered as a tool error.
 
     *one_call* surrounds each tool call, *unavailable_reason* included (see
     ``ManagedIndex.one_call``).

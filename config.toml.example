@@ -67,7 +67,8 @@
 # PIPECAT_HUB_PARENT_WATCH_INTERVAL = 2.0
 
 # `serve --transport http` only. The transport, address and port are command
-# options, not settings. Searches (and reranks) running at once, at least 1:
+# options, not settings. Searches and get_example
+# calls (and reranks) running at once, at least 1:
 # PIPECAT_HUB_MAX_CONCURRENT_SEARCHES = 8
 
 # Seconds a search waits for a free slot before the client is asked to retry.

@@ -36,7 +36,8 @@ class ToolDefinition:
     description: str
     input_model: type[BaseModel]
     handler: ToolHandler
-    # Takes a SearchLimit slot over HTTP; the rest are cheap lookups.
+    # Takes a SearchLimit slot over HTTP: the searches, and get_example, which scans the index
+    # for every chunk of a file.
     is_search: bool
 
     @cached_property
@@ -144,7 +145,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "part). citation.line_range is the part that the search matched.",
         GetExampleInput,
         _handle_get_example,
-        is_search=False,
+        is_search=True,
     ),
     ToolDefinition(
         "get_code_snippet",

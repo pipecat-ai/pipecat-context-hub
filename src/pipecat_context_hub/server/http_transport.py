@@ -426,7 +426,7 @@ def default_pool_size(max_searches: int) -> int:
     """Threads for the loop's default executor.
 
     A search reads the index twice for each of its concepts, all at once; the
-    other 8 threads are for ``get_doc`` and ``get_example``.
+    other 8 threads are for ``get_doc``.
     """
     return 2 * MAX_CONCEPTS * max_searches + 8
 
