@@ -34,7 +34,7 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     walk,
 )
 from pipecat_context_hub.shared.code_chunks import chunk_code
-from pipecat_context_hub.shared.config import HubConfig
+from pipecat_context_hub.shared.config import ChunkingConfig, HubConfig
 from pipecat_context_hub.shared.interfaces import FatalIndexError
 from pipecat_context_hub.shared.repo_access import clone_failure_message
 from pipecat_context_hub.shared.repo_slug import is_valid_repo_slug
@@ -879,6 +879,20 @@ def _build_chunk_metadata(
     return meta
 
 
+def _cut_code(source: str, chunking: ChunkingConfig) -> list[str]:
+    """The chunks of *source* as they are stored.
+
+    Postgres cannot hold NUL and stores a space for it. That can change where the text is
+    cut, so it is done first, and ``join_chunks`` finds the same text in both storages.
+    """
+    return chunk_code(
+        source.replace("\0", " "),
+        max_tokens=chunking.code_max_tokens,
+        overlap_tokens=chunking.code_overlap_tokens,
+        prefer_boundaries=chunking.code_prefer_function_boundaries,
+    )
+
+
 def _compute_chunk_line_ranges(
     source: str,
     chunks: list[str],
@@ -1152,12 +1166,7 @@ class GitHubRepoIngester:
                 source_url = f"https://github.com/{repo_slug}/blob/{commit_sha}/{rel_path}"
                 language = _EXTENSION_TO_LANGUAGE.get(code_file.suffix)
 
-                chunks = chunk_code(
-                    content,
-                    max_tokens=chunking.code_max_tokens,
-                    overlap_tokens=chunking.code_overlap_tokens,
-                    prefer_boundaries=chunking.code_prefer_function_boundaries,
-                )
+                chunks = _cut_code(content, chunking)
                 line_ranges = _compute_chunk_line_ranges(content, chunks)
 
                 for idx, chunk_text in enumerate(chunks):
@@ -1243,12 +1252,7 @@ class GitHubRepoIngester:
                 taxonomy_entry = taxonomy_lookup.get(rel_path) or root_taxonomy
                 source_url = f"https://github.com/{repo_slug}/blob/{commit_sha}/{rel_path}"
                 language = _EXTENSION_TO_LANGUAGE.get(code_file.suffix)
-                chunks = chunk_code(
-                    content,
-                    max_tokens=chunking.code_max_tokens,
-                    overlap_tokens=chunking.code_overlap_tokens,
-                    prefer_boundaries=chunking.code_prefer_function_boundaries,
-                )
+                chunks = _cut_code(content, chunking)
                 line_ranges = _compute_chunk_line_ranges(content, chunks)
 
                 for idx, chunk_text in enumerate(chunks):

@@ -190,6 +190,13 @@ def _vector(index: Any, seed: int, **options: Any) -> list[IndexResult]:
     return result
 
 
+# Its second and fourth line start a function only once a space replaces the NUL. The third
+# repeats the end of the second, so it was taken for the overlap of two chunks and lost.
+_NUL_AT_A_BOUNDARY = (
+    "x" * 919 + "\n" + "def\0" + "a" * 99 + "\n" + "a" * 99 + "\n" + "def\0" + "b" * 900 + "\n"
+)
+
+
 def _corpus() -> list[ChunkedRecord]:
     """Records that exercise each filter, word splitting, ties and odd text."""
     texts = [
@@ -346,7 +353,7 @@ class TestSameAnswersAsEmbedded:
         records = [
             *file_records(text, "a.py", capability_tags=["tts"], readme_content="# A\n" * 9000),
             *file_records(long, "a.pyi"),
-            *file_records("nul \0 here\n" + text, "nul.py"),
+            *file_records(_NUL_AT_A_BOUNDARY, "nul.js"),
             *file_records(text, "damaged.py")[1:],
         ]
         embedded = IndexStore(StorageConfig(data_dir=tmp_path / "embedded"), create=True)
@@ -355,7 +362,8 @@ class TestSameAnswersAsEmbedded:
         index = pg.PostgresServingIndex(storage)
         try:
             scopes: Counter[str] = Counter()
-            for record in records[:: len(records) // 40]:
+            nul = [record for record in records if record.path == "nul.js"]
+            for record in [*nul, *records[:: len(records) // 40]]:
                 for line_start in (None, 1, 300):
                     request = GetExampleInput(example_id=record.chunk_id, line_start=line_start)
                     expected, got = (
@@ -363,12 +371,9 @@ class TestSameAnswersAsEmbedded:
                         for reader in (embedded, index)
                     )
                     scopes[got.files[0].scope] += 1
-                    if record.path == "nul.py":  # Postgres cannot hold the character
-                        content = expected.files[0].content
-                        assert ("\0" in content) == (line_start != 300)
-                        expected.files[0].content = content.replace("\0", " ")
-                        expected.metadata.summary = expected.metadata.summary.replace("\0", " ")
                     assert got == expected
+                    if record.path == "nul.js" and line_start != 300:
+                        assert got.files[0].content == _NUL_AT_A_BOUNDARY.replace("\0", " ")
             assert set(scopes) == {"full_file", "excerpt", "chunk"}
         finally:
             index.close()

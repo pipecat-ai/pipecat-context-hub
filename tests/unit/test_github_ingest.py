@@ -19,6 +19,7 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     CloneResult,
     GitHubRepoIngester,
     TagNotFoundError,
+    _cut_code,
     _discover_root_level_examples,
     _find_example_dirs,
     _force_rmtree,
@@ -34,8 +35,9 @@ from pipecat_context_hub.shared.code_chunks import (
     _chunk_by_boundaries,
     _chunk_by_lines,
     chunk_code,
+    join_chunks,
 )
-from pipecat_context_hub.shared.config import HubConfig, StorageConfig
+from pipecat_context_hub.shared.config import ChunkingConfig, HubConfig, StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
 
 # ---------------------------------------------------------------------------
@@ -176,6 +178,16 @@ class TestChunkCode:
         """Empty string returns single empty chunk."""
         chunks = chunk_code("", max_tokens=256)
         assert chunks == [""]
+
+    @pytest.mark.parametrize("before", ["", "def", "class", "async def", "async", "@", "\n", "x"])
+    @pytest.mark.parametrize("after", ["", "def f():", "f():", "\n", "\r\n"])
+    def test_what_is_stored_is_what_postgres_can_hold(self, before: str, after: str):
+        """Wherever a NUL is, its space leads to one cut, from which the file is rebuilt."""
+        source = "".join(f"{before}\0{after}{'y' * (i % 90)}\n" for i in range(150))
+        chunks = _cut_code(source, ChunkingConfig())
+        assert len(chunks) > 2 and not any("\0" in chunk for chunk in chunks)
+        pieces = join_chunks(chunks, max_tokens=256, overlap_tokens=25, prefer_boundaries=True)
+        assert pieces is not None and "".join(pieces) == source.replace("\0", " ")
 
 
 # ---------------------------------------------------------------------------
@@ -1517,6 +1529,28 @@ class TestGitHubRepoIngester:
         paths = {r.path for r in records}
         assert any("chatbot" in p for p in paths)
         assert any("storytelling" in p for p in paths)
+
+    async def test_a_nul_is_a_space_before_the_code_is_cut(self, tmp_path: Path):
+        """Postgres stores a space for it. "def" and a space start a function, "def" and NUL
+        do not, so cutting first would give the two storages texts that are cut differently."""
+        source = "".join(f"def\0function_{i}():\n    return '\0{i}'\n\n\n" for i in range(100))
+        repo_dir = _create_fake_repo(
+            tmp_path / "data" / "repos",
+            "test-org_test-examples",
+            {"chatbot/main.py": source, "sidekick.py": source + "# root\n"},
+        )
+        writer = _make_mock_writer()
+        config = self._make_config(tmp_path, repos=["test-org/test-examples"])
+        ingester = GitHubRepoIngester(config, writer)
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, "sha", None)
+        ):
+            await ingester.ingest()
+
+        records: list[ChunkedRecord] = writer.upsert.call_args[0][0]
+        for path, text in (("chatbot/main.py", source), ("sidekick.py", source + "# root\n")):
+            chunks = [r.content for r in records if r.path == path]
+            assert chunks == chunk_code(text.replace("\0", " ")) and len(chunks) > 2
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from pipecat_context_hub.services.index.fts import FTSIndex
+from pipecat_context_hub.services.ingest.github_ingest import _cut_code
 from pipecat_context_hub.services.retrieval import hybrid
 from pipecat_context_hub.services.retrieval.example_file import (
     MAX_RESPONSE_CHARS,
@@ -19,7 +20,7 @@ from pipecat_context_hub.services.retrieval.example_file import (
     fit_names,
 )
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
-from pipecat_context_hub.shared.code_chunks import chunk_code
+from pipecat_context_hub.shared.config import ChunkingConfig
 from pipecat_context_hub.shared.response_finish import IndexNotes, finish_response
 from pipecat_context_hub.shared.types import (
     ChunkedRecord,
@@ -52,7 +53,7 @@ def file_records(text: str, path: str = "examples/bot.py", **metadata: Any) -> l
             path=path,
             metadata={"chunk_index": i, "language": "python", **metadata},
         )
-        for i, chunk in enumerate(chunk_code(text))
+        for i, chunk in enumerate(_cut_code(text, ChunkingConfig()))
     ]
 
 
