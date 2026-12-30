@@ -347,18 +347,35 @@ sequenceDiagram
 
 ## Progress
 
-- [ ] Phase 1: Rebuild a file from its chunks
-- [ ] Phase 2: Use it in `get_example`
-- [ ] Phase 3: Descriptions, docs and live check
+- [x] Phase 1: Rebuild a file from its chunks
+- [x] Phase 2: Use it in `get_example`
+- [x] Phase 3: Descriptions, docs and live check
 
 ## Findings
 
-- (append during the work)
+- Exit check of phase 1, on the scratch copy of the real index: 3,996 of 3,996 files rebuilt; the
+  3,942 with a known blob equal it. Slowest join 4 ms.
+- Exit check of phase 2, two answers for each file: 7,884 with a known blob, all exact with the
+  right line numbers. 110 are excerpts, 89 without a README. All 89 read in steps give the file
+  again. The longest answer after `finish_response` had 47,900 characters.
+- SQLite and Postgres: 1,230 of 1,230 answers equal (410 files, three values of `line_start`).
+- Whole call for the largest file, 20 runs: SQLite median 42 ms, at most 45 ms; Postgres (70,000
+  rows) median 43 ms, at most 55 ms.
+- The live check with the CLI on scratch data gave the file that failed, equal to git, and a long
+  file in two steps, in both storages.
+- Full suite with the Postgres tests: 6,918 collected, none failed, 13 skipped (opt-in
+  benchmarks and cases that this platform does not have). `ruff` and `mypy` clean.
+- Mutation checks: without the comparison in `join_chunks`, the limit check, the check of the
+  numbers or `snapshot()`, a test fails.
 
 ## Issues & Solutions
 
-- (none yet)
+- `FTSIndex.set_metadata_batch` had the same missing rollback as `upsert`, so it is fixed too.
+- A chunk missing at the start of a file cut by lines cannot be seen in the text either. The check
+  of the numbers (0 to n-1) covers it, and has a test.
+- `scope` is `chunk` for every record that is not example code, and `evidence.unknown` always says
+  why, not only when `line_start` was ignored.
 
 ## Final Results
 
-- (fill in when done)
+- `get_example` returns the whole file, or says what it returns instead. No re-index, `_FORMAT` 3.

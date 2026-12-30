@@ -7,11 +7,27 @@ Part of the [Pipecat Context Hub documentation](README.md). For terminal usage, 
 | `search_docs` | "How do I ...?" — conceptual questions, guides, configuration |
 | `get_doc` | Retrieve a specific doc page by ID or path (e.g. `/api-reference/server/frames/system-frames.md`) |
 | `search_examples` | "Show me an example of ..." — find working code by task or component |
-| `get_example` | Retrieve full source files for a specific example |
+| `get_example` | Retrieve the source file that a `search_examples` hit comes from (see below for long files) |
 | `search_api` | Class definitions, method signatures, frame types, inheritance |
 | `get_code_snippet` | Get targeted code by symbol name, intent, or file path + line range |
 | `check_deprecation` | Verify whether a pipecat import path is deprecated or removed (supports `version` (CLI `--at-version`) for lifecycle at a specific version; a bare member name returns a hint with `candidates`, see below) |
 | `get_hub_status` | Index health, reranker runtime state, record counts, framework version, commit SHAs, repo coverage (`indexed_repos`, `configured_no_records`, `catalog_groups_not_indexed`) |
+
+`get_example` returns one file, the one of the hit; `metadata.key_files` names others of the
+example. `files[0].scope` says what `content` holds:
+
+- `full_file`: the whole file.
+- `excerpt`: lines `line_start` to `line_end` of `total_lines`. An answer has at most 50,000
+  characters, so a long file comes as the lines around the match. To read on, call again with
+  `line_start` (CLI `--line-start`) set to `line_end + 1`; start with 1 to read all of it. If
+  `line_truncated` is true, one line alone was too long and is cut.
+- `chunk`: only the indexed chunk. The file could not be rebuilt from the index, or the ID is not
+  one of example code. `evidence.unknown` says why.
+
+`citation.line_range` is the part that the search matched. `readme_truncated` says that the README
+was cut to leave room for the file; `include_readme=false` (CLI `--no-readme`) leaves it out. For
+more lines of an example use `line_start` here, not `get_code_snippet` with a `path`: the line
+numbers that it has for example code can be wrong in files with more than one chunk.
 
 All search results include an **EvidenceReport** with confidence scores,
 source-grounded facts, unresolved questions, and suggested follow-up queries.

@@ -50,6 +50,15 @@ This changelog retains repository and Context Hub package history.
   calls it only from its HTTP server and HTTP clients, which the hub never uses.
 
 ### Fixed
+- **`get_example` returns the whole file.** It promised full source files and returned one chunk of
+  one, often about ten lines. It now returns the file that the hit comes from, and
+  `files[0].scope` says so: `full_file`, `excerpt` or `chunk`. An answer has at most 50,000
+  characters. A longer file comes as the lines around the match, and the new input `line_start`
+  (CLI `--line-start`) reads the rest in steps. `citation.line_range` is the part that the search
+  matched, and the new field `capability_tags` has the tags that `search_examples` shows. No
+  re-index is needed.
+- **A failed write to the keyword index leaves nothing behind.** If one record of a repo could not
+  be stored, the next successful write also stored the records before it.
 - **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
   The file, or the Pipecat version that it names, was left out of the index without a word, and the
   repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes

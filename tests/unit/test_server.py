@@ -1634,6 +1634,25 @@ class TestServerInstructions:
         for surface in (get_help, section_schema, get_tool):
             assert norm(GET_DOC_SECTION_NOTE) in norm(surface)
 
+    def test_get_example_says_what_it_returns(self):
+        """It promised "full source files", and returned a fragment of one."""
+        import click.testing
+
+        from pipecat_context_hub.cli_query import get_example_command, search_examples_command
+        from pipecat_context_hub.server.dispatch import iter_tool_definitions
+
+        runner = click.testing.CliRunner()
+        tool = next(t for t in iter_tool_definitions() if t.name == "get_example")
+        get_help = runner.invoke(get_example_command, ["--help"]).output
+        docs = (Path(__file__).parents[2] / "docs" / "tools.md").read_text(encoding="utf-8")
+        for surface in (tool.description, get_help, docs):
+            for name in ("scope", "full_file", "excerpt", "chunk", "line_end"):
+                assert name in surface
+            assert "line_start" in surface or "--line-start" in surface
+        search_help = runner.invoke(search_examples_command, ["--help"]).output
+        for surface in (tool.description, get_help, docs, search_help):
+            assert "full source file" not in " ".join(surface.split()).lower()
+
 
 class TestSupportLinks:
     """Pin ``shared/support_links.py`` as the single source of truth for the

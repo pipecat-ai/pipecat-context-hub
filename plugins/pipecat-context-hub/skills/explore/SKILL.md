@@ -75,7 +75,7 @@ executable permissions.
 | `search_docs` | None | `area` docs-path prefix; no `repo` filter |
 | `get_doc` | None | `doc_id` from a hit or `path`, optionally `section`; no repo filter |
 | `search_examples` | `pipecat_version`; optional `version_filter="compatible_only"` requires it | `repo`, `language`, `domain`, `tags`, `execution_mode`; `foundational_class` is legacy and not populated for topic-layout entries |
-| `get_example` | None | `example_id` from a hit; `include_readme`; inherit and verify the selected hit's provenance |
+| `get_example` | None | `example_id` from a hit; `include_readme`; `line_start` only if an answer has `files[0].scope`; inherit and verify the selected hit's provenance |
 | `search_api` | `pipecat_version`; optional `version_filter="compatible_only"` requires it | `module`/`class_name` prefixes, `chunk_type`, `is_dataclass`, `yields`, `calls`; no repo/language filter |
 | `get_code_snippet` | `pipecat_version` annotation; no `version_filter` | Exactly one lookup mode: `symbol`, `intent`, or `path` + `line_start`; intent may also have path/range scope. `module`/`class_name` prefixes apply to symbol mode only. `content_type` selects `source` or `code`; no repo filter |
 | `check_deprecation` | `version` for lifecycle evaluation; omitted means indexed framework version | `symbol`; no source filter |
@@ -156,7 +156,11 @@ workspace, and do not block useful retrieval on optional build/deploy choices.
 Use `search_docs` for concepts and `search_examples` for relevant patterns,
 separating multiple concepts with ` + ` or ` & ` (for example `TTS + STT`).
 Check that hits cover each requested concept. Read the relevant page/section
-with `get_doc` and the relevant example with `get_example`. Use `search_api`
+with `get_doc` and the relevant example with `get_example`. If its answer has
+`files[0].scope`, only `full_file` means the whole file: for an `excerpt` read on with
+`line_start` set to `line_end + 1` when more is needed, and treat a `chunk` as a
+fragment. An answer without `scope` comes from an older Context Hub and is a
+fragment too. Use `search_api`
 and `get_code_snippet` where a concrete API assertion needs definition evidence.
 Check deprecations for Pipecat imports before recommending them. A name that matches no registry symbol exactly but names deprecated members returns no verdict and lists them; query one of the listed symbols. A null `status` with `candidates` is that hint, not a clean `current`.
 

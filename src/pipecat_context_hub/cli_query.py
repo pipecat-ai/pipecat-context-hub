@@ -606,7 +606,7 @@ def search_examples_command(
 
     For multiple concepts, join them with ' + '
     (e.g. "idle timeout + function calling"). Each hit carries an
-    example_id — fetch the full source files with get-example.
+    example_id — fetch the source file it comes from with get-example.
     """
     _invoke(
         ctx,
@@ -640,7 +640,12 @@ def search_examples_command(
 def get_example_command(
     ctx: click.Context, example_id: str, no_readme: bool, line_start: int | None
 ) -> None:
-    """Fetch the full source files of an example (use after search-examples)."""
+    """Fetch the source file of an example (use after search-examples).
+
+    files[0].scope says what its content holds: full_file, excerpt (a long file:
+    read on with --line-start, one more than line_end) or chunk (only the
+    indexed part). citation.line_range is the part that the search matched.
+    """
     _invoke(
         ctx,
         "get_example",

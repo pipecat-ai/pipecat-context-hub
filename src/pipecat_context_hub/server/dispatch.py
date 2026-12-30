@@ -137,8 +137,11 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         "get_example",
-        "Retrieve full source files for a specific Pipecat example. "
-        "Use after search_examples to get complete runnable code.",
+        "Retrieve the source file that a search_examples hit comes from, by its example_id. "
+        "Other files of the example are named in metadata.key_files. files[0].scope says what "
+        "content holds: 'full_file', 'excerpt' (a long file: call again with line_start set to "
+        "line_end + 1 to read on, or to 1 to start at the top) or 'chunk' (only the indexed "
+        "part). citation.line_range is the part that the search matched.",
         GetExampleInput,
         _handle_get_example,
         is_search=False,
