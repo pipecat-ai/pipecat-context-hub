@@ -39,11 +39,16 @@ def _pipecat_pin(dependencies: Iterable[object]) -> str | None:
     the index does not know which one the reader has.
     """
     for dependency in dependencies:
+        requirement: Requirement | None
         try:
             requirement = Requirement(dependency)  # type: ignore[arg-type]
         except Exception:  # not only `InvalidRequirement`: brackets can nest too deep
-            continue
-        if canonicalize_name(requirement.name) == "pipecat-ai" and requirement.marker is None:
+            requirement = None
+        if (
+            requirement is not None
+            and canonicalize_name(requirement.name) == "pipecat-ai"
+            and requirement.marker is None
+        ):
             return _usable(str(requirement.specifier))
     return None
 
