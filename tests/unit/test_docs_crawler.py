@@ -257,6 +257,7 @@ class TestCleanMintlifyTags:
                 """**o** (default: ``{a: "}", b: '{', c: `>`, d: "\\"}"}``)""",
             ),
             ('<ParamField {...{path: "x"}} path="id" data-x:y="1">', "**id**"),
+            ('<ParamField path="a" type="b \n\n  c" default="\n">', "**a** `b c` (default: ` `)"),
             ('<ParamField query="page" type="int">', "**page** `int`"),
             ('<ParamField body="user.name">', "**user.name**"),
             ('<ParamField header="X-Key">', "**X-Key**"),
@@ -391,6 +392,9 @@ class TestCleanMintlifyTags:
                 for line in ("\n", "> \n> ", "# ", "- ", "2. ", "| ")
             ),
             ("a ` b\n<Card>\nx ` c\n</Card>", "a ` b\n\nx ` c"),
+            ("a ` b\n<Card\n> </Card>\nx ` c", "a ` b\n \nx ` c"),
+            # A line with text after the tags is part of one.
+            ("a ` b\n<Card\n> <Note>x ` c", "a ` b\n<Card\n> <Note>x ` c"),
             ("a ` b\n```\nx ` <Card>\n```", "a ` b\n```\nx ` <Card>\n```"),
             # A backslash makes the character after it text.
             (r"a \` <Card>x</Card> \` b", r"a \` x \` b"),
@@ -468,7 +472,11 @@ class TestCleanMintlifyTags:
     def test_tags_in_tags(self, text: str, cleaned: str):
         assert _clean_mintlify_tags(text) == cleaned
 
-    @pytest.mark.parametrize("before", ["", "<Note>", '<ParamField path="a"', "<Icon a={'"])
+    @pytest.mark.parametrize(
+        "before", ["", "\n", "<Note>", '<ParamField path="a"', '<ParamField path="*', "<Icon a={'"]
+    )
+    # A pattern that needs something at the end tries again from each place when it is not there.
+    @pytest.mark.parametrize("after", ["", 'b">'])
     @pytest.mark.parametrize(
         "repeated",
         [
@@ -494,7 +502,12 @@ class TestCleanMintlifyTags:
             "{",
             "{}",
             "\\",
+            "\t",
             "\n<Card>",
+            "<Card\n>",
+            '<Card\na="1"\n>\t',
+            "</Card\n>",
+            "<Card>\n>",
             "- ",
             "> ",
             "1. ```\n",
@@ -503,12 +516,13 @@ class TestCleanMintlifyTags:
             "<Note>`</Note>``",
         ],
     )
-    def test_the_time_is_linear(self, before: str, repeated: str):
+    def test_the_time_is_linear(self, before: str, repeated: str, after: str):
         """The text comes from the network. A step that scans it again for each tag, brace
         or space takes minutes here, and this one a few hundredths of a second."""
         text = before + repeated * (400_000 // len(repeated))
         if repeated == "- ":
             text += "\n" * 400_000
+        text += after
         started = time.process_time()
         _clean_mintlify_tags(text)
         assert time.process_time() - started < 5

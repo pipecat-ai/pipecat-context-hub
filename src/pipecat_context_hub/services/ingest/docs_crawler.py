@@ -88,11 +88,13 @@ _TAG = (
 _BACKTICKS_RE = re.compile(r"`++")
 # What text can hold: a character that a backslash makes literal, backticks, or a tag.
 _MARK_RE = re.compile(rf"\\[\\`<]|(?P<ticks>`++)|{_TAG}")
-# Where a paragraph ends, and with it the text in which a code span can close: at a line that
-# is blank, or that starts a heading, list item or table row, or that has only tags.
+# Where a paragraph can end, and with it the text in which a code span can close: at a line
+# that is blank, or that starts a heading, list item or table row, or that has only tags. A
+# row of tags with ``text`` after it does not end one. It is matched all the same, because a
+# tag can have line breaks, and each would be a start to read the rest of the row from again.
 _PARAGRAPH_END_RE = re.compile(
-    r"\n[ \t>]*+(?=$|#{1,6}\s|(?:[-*+]|\d{1,9}[.)])\s|\||"
-    rf"(?:(?:{_TAG})[ \t]*+)++$)",
+    r"\n[ \t>]*+(?:(?=$|#{1,6}\s|(?:[-*+]|\d{1,9}[.)])\s|\|)"
+    rf"|(?:(?:{_TAG})[ \t]*+)++(?:$|(?P<text>)))",
     re.MULTILINE,
 )
 _LINE_ENDING_RE = re.compile(r"\r\n?")
@@ -159,7 +161,8 @@ def _make_admonition(tag_name: str, text: str) -> str:
 
 def _code_span(value: str) -> str:
     """Write *value* as code, whatever backticks it has."""
-    value = re.sub(r"\s*\n\s*", " ", value)
+    if "\n" in value:
+        value = " ".join(filter(None, map(str.strip, value.split("\n")))) or " "
     ticks = "`" * (1 + max(map(len, _BACKTICKS_RE.findall(value)), default=0))
     space = " " if value[:1] == "`" or value[-1:] == "`" else ""
     return f"{ticks}{space}{value}{space}{ticks}"
@@ -258,7 +261,9 @@ def _clean_mintlify_tags(text: str) -> str:
     ticks_at: dict[int, list[int]] = {}
     for run in _BACKTICKS_RE.finditer(text):
         ticks_at.setdefault(len(run[0]), []).append(run.start())
-    paragraph_ends = [match.start() for match in _PARAGRAPH_END_RE.finditer(text)]
+    paragraph_ends = [
+        match.start() for match in _PARAGRAPH_END_RE.finditer(text) if match["text"] is None
+    ]
 
     def span_end(opening: re.Match[str], limit: int) -> int | None:
         """Where the code span ends that *opening* starts, if it does before *limit*."""
