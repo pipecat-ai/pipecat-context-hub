@@ -92,9 +92,10 @@ def is_plain_dir(path: Path) -> bool:
         return False
 
 
-#: Directories that could not be listed and entries that could not be looked at, with the
-#: reason.
-Unlisted = dict[Path, OSError]
+#: What the ingest of a clone misses, with the reason: directories that could not be listed,
+#: entries that could not be looked at, and files that could not be read. By path, so that
+#: each is one error, however many readers it has.
+Unlisted = dict[Path, Exception]
 
 
 def list_dir(directory: Path, unlisted: Unlisted | None = None) -> list[Path]:
@@ -157,12 +158,23 @@ def walk(
     return sorted(found)
 
 
-def unlisted_errors(unlisted: Unlisted, root: Path) -> list[str]:
-    """One ingest error for each path of the clone *root* that is in *unlisted*."""
-    return [
-        f"Error listing {path.relative_to(root).as_posix()}: {exc}"
-        for path, exc in sorted(unlisted.items())
-    ]
+def read_file(path: Path, unlisted: Unlisted | None = None) -> str | None:
+    """The text of *path*, or None if it cannot be read. See ``list_dir`` for *unlisted*."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        if unlisted is None:
+            raise
+        unlisted[path] = exc
+        return None
+
+
+def unlisted_errors(unlisted: Unlisted, root: Path) -> dict[Path, str]:
+    """The ingest error for each path of the clone *root* that is in *unlisted*."""
+    return {
+        path: f"Error reading {path.relative_to(root).as_posix()}: {unlisted[path]}"
+        for path in sorted(unlisted)
+    }
 
 
 def is_storybook_file(path: Path) -> bool:

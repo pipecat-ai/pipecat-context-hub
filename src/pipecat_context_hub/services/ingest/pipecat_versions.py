@@ -16,7 +16,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
-from pipecat_context_hub.services.ingest.ingest_filters import is_plain_file
+from pipecat_context_hub.services.ingest.ingest_filters import Unlisted, is_plain_file
 from pipecat_context_hub.shared.versioning import exact_release_version
 
 logger = logging.getLogger(__name__)
@@ -105,11 +105,14 @@ def _is_safe_file(path: Path, repo_root_resolved: Path) -> bool:
 
 
 def _extract_pipecat_version(
-    directory: Path, repo_root: Path, files: _DependencyFiles = _PIPECAT_AI
+    directory: Path,
+    repo_root: Path,
+    files: _DependencyFiles = _PIPECAT_AI,
+    unlisted: Unlisted | None = None,
 ) -> str | None:
     """The version constraint in the nearest of *files*, from *directory* up to *repo_root*.
 
-    Returns None if there is none. Raises ``OSError`` if one of them cannot be read.
+    Returns None if there is none. See ``list_dir`` for *unlisted*.
     """
     resolved_root = repo_root.resolve()
     current = directory
@@ -117,7 +120,13 @@ def _extract_pipecat_version(
         for name, parse in files:
             path = current / name
             if is_plain_file(path) and _is_safe_file(path, resolved_root):
-                version = parse(path)
+                try:
+                    version = parse(path)
+                except OSError as exc:
+                    if unlisted is None:
+                        raise
+                    unlisted[path] = exc
+                    continue
                 if version is not None:
                     return version
         current = current.parent
@@ -192,21 +201,20 @@ class PipecatVersions:
     from its directory up. If there is none, one of an example is for the version of
     ``@pipecat-ai/client-js`` that the example asks for.
 
-    A file that cannot be read is added to *errors*, once.
+    A file that cannot be read is added to *unlisted*.
     """
 
     def __init__(
         self,
         repo_slug: str,
         repo_path: Path,
-        errors: list[str],
+        unlisted: Unlisted,
         *,
         framework_version: FrameworkVersion | None,
         api_source: bool,
     ) -> None:
-        self._repo_slug = repo_slug
         self._repo_path = repo_path
-        self._errors = errors
+        self._unlisted = unlisted
         self._declared: dict[tuple[Path, _DependencyFiles], str | None] = {}
         self._is_framework = repo_slug == _FRAMEWORK_REPO
         self._framework_version: str | None = None
@@ -229,11 +237,7 @@ class PipecatVersions:
     def _nearest(self, directory: Path, files: _DependencyFiles) -> str | None:
         key = (directory, files)
         if key not in self._declared:
-            self._declared[key] = None
-            try:
-                self._declared[key] = _extract_pipecat_version(directory, self._repo_path, files)
-            except OSError as exc:
-                error = f"Error reading the Pipecat version of {self._repo_slug}: {exc}"
-                if error not in self._errors:  # a file further up is read for each directory
-                    self._errors.append(error)
+            self._declared[key] = _extract_pipecat_version(
+                directory, self._repo_path, files, self._unlisted
+            )
         return self._declared[key]

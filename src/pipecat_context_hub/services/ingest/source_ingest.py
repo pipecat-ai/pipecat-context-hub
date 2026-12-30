@@ -154,8 +154,8 @@ class SourceIngester:
         # 1. Locate the repo clone
         clone_dir = self._repos_dir / _sanitize_slug(self._repo_slug)
 
-        # Every directory below is listed through this, so that one that cannot be is an
-        # error of this repo, never a repo with less in it.
+        # Every directory and file below is read through this, so that one that cannot be is
+        # an error of this repo, never a repo with less in it.
         unlisted: Unlisted = {}
         root_entries = list_dir(clone_dir, unlisted) if clone_dir.is_dir() else []
 
@@ -194,9 +194,11 @@ class SourceIngester:
 
         # Nothing to index
         if not pkg_dirs and not pyi_files and not rst_files and not ts_files:
+            unread = unlisted_errors(unlisted, clone_dir)
             return IngestResult(
                 source=f"source:{self._repo_slug}",
-                errors=unlisted_errors(unlisted, clone_dir),
+                errors=list(unread.values()),
+                unread=unread,
             )
 
         if pyi_files and not pkg_dirs:
@@ -220,7 +222,7 @@ class SourceIngester:
         versions = PipecatVersions(
             self._repo_slug,
             clone_dir,
-            errors,
+            unlisted,
             framework_version=framework_version,
             api_source=True,
         )
@@ -253,8 +255,7 @@ class SourceIngester:
                     py_file.resolve().relative_to(clone_dir.resolve())
                     source = py_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    rel = py_file.relative_to(clone_dir).as_posix()
-                    errors.append(f"Error reading {rel}: {exc}")
+                    unlisted[py_file] = exc
                     continue
 
                 # Skip files byte-identical to one already processed this run
@@ -302,7 +303,7 @@ class SourceIngester:
                 pyi_file.resolve().relative_to(clone_dir.resolve())
                 source = pyi_file.read_text(encoding="utf-8", errors="replace")
             except Exception as exc:
-                errors.append(f"Error reading {pyi_file.name}: {exc}")
+                unlisted[pyi_file] = exc
                 continue
 
             rel_path = pyi_file.name  # e.g., "daily.pyi"
@@ -339,7 +340,7 @@ class SourceIngester:
             try:
                 type_defs = parse_rst_types(rst_file)
             except OSError as exc:
-                errors.append(f"Error reading {rst_file.relative_to(clone_dir).as_posix()}: {exc}")
+                unlisted[rst_file] = exc
                 continue
             if not type_defs:
                 continue
@@ -438,8 +439,7 @@ class SourceIngester:
                         continue
                     ts_source = ts_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    rel = ts_file.relative_to(clone_dir).as_posix()
-                    errors.append(f"Error reading TS file {rel}: {exc}")
+                    unlisted[ts_file] = exc
                     continue
 
                 # Skip files byte-identical to one already processed this run
@@ -487,7 +487,8 @@ class SourceIngester:
                 self._repo_slug,
             )
 
-        errors.extend(unlisted_errors(unlisted, clone_dir))
+        unread = unlisted_errors(unlisted, clone_dir)
+        errors.extend(unread.values())
 
         # 5. Batch upsert
         upserted = 0
@@ -515,6 +516,7 @@ class SourceIngester:
             source=f"source:{self._repo_slug}",
             records_upserted=upserted,
             errors=errors,
+            unread=unread,
             duration_seconds=duration,
         )
 

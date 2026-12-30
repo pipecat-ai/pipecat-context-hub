@@ -17,6 +17,7 @@ import builtins
 import contextlib
 import contextvars
 import hashlib
+import io
 import itertools
 import json
 import logging
@@ -2592,9 +2593,11 @@ class TestRefreshOnEachStorage:
         _World._make_clone(repo)
         (repo / ".git/HEAD").write_text(_NEW + "\n")
 
-        def run() -> tuple[str, dict[str, int], dict[str, str]]:
+        def run(*options: str) -> tuple[str, dict[str, int], dict[str, str]]:
             result = CliRunner().invoke(
-                cli.main, ["refresh", "--framework-version", "head"], catch_exceptions=False
+                cli.main,
+                ["refresh", "--framework-version", "head", *options],
+                catch_exceptions=False,
             )
             assert result.exit_code == 0, result.output
             store: Any
@@ -2632,32 +2635,73 @@ class TestRefreshOnEachStorage:
         assert counts[_REPO] > 0
         assert re.search(rf"^{_REPO} +skipped ", refresh()[0], re.M)
 
-    def test_a_dependency_file_that_cannot_be_read_is_reported_once(
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            ["examples/bot/bot.py", "examples/bot/web/app.ts"],
+            ["bot/bot.py", "bot/web/app.ts"],
+            ["bot.py", "web/app.ts"],
+        ],
+        ids=["examples", "directories", "root"],
+    )
+    @pytest.mark.parametrize("reason", ["the same", "another"])
+    def test_what_cannot_be_read_is_reported_once(
         self,
-        refresh: Callable[[], tuple[str, dict[str, int], dict[str, str]]],
+        refresh: Callable[..., tuple[str, dict[str, int], dict[str, str]]],
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
+        layout: list[str],
+        reason: str,
     ) -> None:
-        """Both ingesters read it."""
-        if os.name == "nt" or os.geteuid() == 0:
-            pytest.skip("chmod does not lock this user out")
+        """However many readers it has: up to three in one ingester, and the other one."""
         repo = tmp_path / "repos/org_repo"
-        for name in ("examples/bot/bot.py", "src/bot/__init__.py"):
-            (repo / name).parent.mkdir(parents=True)
-            (repo / name).write_text("def run():\n    return 1\n")
-        dependencies = repo / "requirements.txt"
-        dependencies.write_text("pipecat-ai>=1.0\n")
-        dependencies.chmod(0)
-        try:
-            output, counts, metadata = refresh()
-        finally:
-            dependencies.chmod(0o644)
-        assert re.search(rf"^{_REPO} +error ", output, re.M), output
-        assert _REPO not in counts
-        about = [m for m in caplog.messages if "Error reading the Pipecat version of" in m]
-        assert len(about) == 1, about
+        example = Path(layout[0]).parent
+        files = [
+            *layout,
+            *(
+                str(directory / name)
+                for directory in {Path(), example, Path("src/pkg")}
+                for name in ("README.md", "package.json", "pyproject.toml", "requirements.txt")
+            ),
+            "src/pkg/__init__.py",
+            "stub.pyi",
+            "docs/types.rst",
+        ]
+        for name in files:
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text("{}" if name.endswith("json") else f"# {name}\n")
         offline = len(HubConfig().sources.effective_repos)  # the docs, and every repo but this
-        assert metadata["last_refresh_error_count"] == str(offline + 1)
+        assert refresh()[2]["last_refresh_error_count"] == str(offline)
+
+        asked: list[str] = []
+        opened = io.open
+
+        def fail(path: Any, *args: Any, **options: Any) -> Any:
+            if path != repo / lost:
+                return opened(path, *args, **options)
+            asked.append(str(path))
+            raise OSError("disk error" if reason == "the same" else f"disk error {len(asked)}")
+
+        monkeypatch.setattr("io.open", fail)  # what `Path.open` calls
+        several = set()
+        for lost in files:
+            asked.clear()
+            caplog.clear()
+            output, _, metadata = refresh("--force")
+            if not asked:
+                assert lost == "README.md" or lost.startswith("src/pkg/")
+                continue
+            if len(asked) > 1:
+                several.add(lost)
+            assert re.search(rf"^{_REPO} +error ", output, re.M), (lost, output)
+            about = [m for m in caplog.messages if f"Error reading {lost}: disk error" in m]
+            assert len(about) == 1, (lost, about)
+            assert metadata["last_refresh_error_count"] == str(offline + 1), lost
+        shared = {layout[0], str(example / "package.json"), "requirements.txt"}
+        if layout[0] != "examples/bot/bot.py":  # no source is read below `examples/`
+            shared.add(layout[1])
+        assert shared <= several
 
     @pytest.mark.parametrize("options", [(), ("--reset-index",)])
     @pytest.mark.parametrize("ends", ["well", "no such tag", "bug", "index lost", "stopped"])

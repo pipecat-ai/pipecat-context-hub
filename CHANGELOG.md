@@ -79,12 +79,14 @@ This changelog retains repository and Context Hub package history.
 - **A tag that names no release no longer hides the release before it.** With a tag such as
   `nightly-build` on the framework commit, or between it and the last release, neither `status` nor
   the examples named a release. Of a release and its candidate on one commit, the release counts.
-- **`refresh` reports an error once** if both the examples and the source of a repo meet it.
+- **`refresh` reports a file or directory that it cannot read once**, however often a repo's examples
+  and source need it.
 - **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
   The file, or the Pipecat version that it names, was left out of the index without a word, and the
   repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes
   again. The same goes for a directory that cannot be listed, which could also stop the `refresh`, and for
-  a file or directory that is listed but cannot be looked at. A dependency file with valid TOML or JSON of an unexpected shape no longer stops the
+  a file or directory that is listed but cannot be looked at. A README or Python file in an example
+  that cannot be read no longer stops the `refresh`. A dependency file with valid TOML or JSON of an unexpected shape no longer stops the
   `refresh`.
 - **`refresh` reports docs without a page as an error.** An error page that the docs site sends as a
   success counted as an update of the docs. The next `refresh` now tries again.

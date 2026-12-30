@@ -1122,8 +1122,8 @@ class TestGitHubRepoIngester:
         ):
             result = await ingester.ingest()
 
-        about = [error for error in result.errors if "Pipecat version" in error]
-        assert about == ["Error reading the Pipecat version of test-org/test-repo: disk error"]
+        assert result.errors == [f"Error reading {name}: disk error"]
+        assert result.unread == {repo_dir / name: result.errors[0]}
 
     async def test_ingest_upsert_failure_is_reported_as_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

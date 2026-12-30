@@ -30,6 +30,7 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     is_plain_file,
     is_storybook_file,
     list_dir,
+    read_file,
     unlisted_errors,
     walk,
 )
@@ -769,11 +770,12 @@ def _build_readme_chunk(
     repo_slug: str,
     commit_sha: str,
     now: datetime,
+    unlisted: Unlisted | None = None,
 ) -> ChunkedRecord | None:
     """Build a doc chunk from the repo README for zero-code-chunk repos.
 
-    Returns ``None`` if no README is found or if it is empty. Raises ``OSError``
-    if it cannot be read.
+    Returns ``None`` if no README is found or if it is empty. See ``list_dir`` for
+    *unlisted*.
     """
     for name in ("README.md", "readme.md", "README.rst", "README.txt", "README"):
         readme_path = repo_path / name
@@ -782,7 +784,7 @@ def _build_readme_chunk(
     else:
         return None
 
-    content = readme_path.read_text(encoding="utf-8", errors="replace").strip()
+    content = (read_file(readme_path, unlisted) or "").strip()
     if not content:
         return None
 
@@ -935,6 +937,7 @@ class GitHubRepoIngester:
         """
         start = time.monotonic()
         all_errors: list[str] = []
+        unread: dict[Path, str] = {}
         total_upserted = 0
         prefetched = prefetched or {}
 
@@ -947,11 +950,13 @@ class GitHubRepoIngester:
             )
             total_upserted += result.records_upserted
             all_errors.extend(result.errors)
+            unread |= result.unread
 
         return IngestResult(
             source="github",
             records_upserted=total_upserted,
             errors=all_errors,
+            unread=unread,
             duration_seconds=round(time.monotonic() - start, 3),
         )
 
@@ -991,8 +996,8 @@ class GitHubRepoIngester:
                 logger.error(msg)
                 return IngestResult(source=repo_slug, errors=[msg])
 
-        # Every directory below is listed through this, so that one that cannot be is an
-        # error of this repo, never a repo with less in it.
+        # Every directory and file below is read through this, so that one that cannot be is
+        # an error of this repo, never a repo with less in it.
         unlisted: Unlisted = {}
 
         # Build taxonomy for this repo to enrich chunk metadata.
@@ -1022,7 +1027,7 @@ class GitHubRepoIngester:
         versions = PipecatVersions(
             repo_slug,
             repo_path,
-            errors,
+            unlisted,
             framework_version=framework_version,
             api_source=False,
         )
@@ -1082,7 +1087,7 @@ class GitHubRepoIngester:
                     code_file.resolve().relative_to(repo_path.resolve())
                     content = code_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    errors.append(f"Error reading {code_file.relative_to(repo_path)}: {exc}")
+                    unlisted[code_file] = exc
                     continue
 
                 # Skip files byte-identical to one already processed for this
@@ -1181,7 +1186,7 @@ class GitHubRepoIngester:
                     code_file.resolve().relative_to(repo_path.resolve())
                     content = code_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    errors.append(f"Error reading {code_file.relative_to(repo_path)}: {exc}")
+                    unlisted[code_file] = exc
                     continue
 
                 rel_path = code_file.relative_to(repo_path).as_posix()
@@ -1228,11 +1233,7 @@ class GitHubRepoIngester:
         # This ensures repos like iOS/Android SDKs (no code files matching
         # _CODE_EXTENSIONS) are still discoverable via search_docs.
         if not records:
-            try:
-                readme_record = _build_readme_chunk(repo_path, repo_slug, commit_sha, now)
-            except OSError as exc:
-                errors.append(f"Error reading the README of {repo_slug}: {exc}")
-                readme_record = None
+            readme_record = _build_readme_chunk(repo_path, repo_slug, commit_sha, now, unlisted)
             if readme_record:
                 records.append(readme_record)
                 logger.info(
@@ -1240,7 +1241,8 @@ class GitHubRepoIngester:
                     repo_slug,
                 )
 
-        errors.extend(unlisted_errors(unlisted, repo_path))
+        unread = unlisted_errors(unlisted, repo_path)
+        errors.extend(unread.values())
 
         upserted = 0
         if records:
@@ -1257,6 +1259,7 @@ class GitHubRepoIngester:
             source=repo_slug,
             records_upserted=upserted,
             errors=errors,
+            unread=unread,
         )
 
     def clone_or_fetch(

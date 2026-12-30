@@ -13,7 +13,6 @@ import pytest
 from git import Repo as GitRepo
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
-from pipecat_context_hub.services.ingest import pipecat_versions
 from pipecat_context_hub.services.ingest.ast_extractor import extract_module_info
 from pipecat_context_hub.services.ingest.github_ingest import GitHubRepoIngester
 from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
@@ -675,16 +674,21 @@ class TestSourceIngester:
         _create_git_repo(
             clone_dir, {"src/a/__init__.py": "x = 1\n", "src/b/__init__.py": "y = 1\n"}
         )
+        (clone_dir / "pyproject.toml").write_text("")
 
-        def refuse(*_: object) -> str | None:
-            raise OSError("no access")
+        read_bytes = Path.read_bytes
 
-        monkeypatch.setattr(pipecat_versions, "_extract_pipecat_version", refuse)
+        def refuse(path: Path) -> bytes:
+            if path.name == "pyproject.toml":
+                raise OSError("no access")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", refuse)
         writer = _make_mock_writer()
 
         result = await SourceIngester(self._make_config(tmp_path), writer, "acme/bot").ingest()
 
-        assert result.errors == ["Error reading the Pipecat version of acme/bot: no access"]
+        assert result.errors == ["Error reading pyproject.toml: no access"]
         assert len(writer.upsert.call_args[0][0]) == 2
 
     async def test_ingest_dedupes_byte_identical_vendored_python_file(self, tmp_path: Path):

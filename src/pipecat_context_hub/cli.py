@@ -2201,8 +2201,10 @@ def refresh(
             source_result = await source_ingester.ingest(framework_version=fw_state.release)
             total_upserted += source_result.records_upserted
             repo_upserted += source_result.records_upserted
-            # Both ingesters read the dependency files and list the same directories.
-            all_errors.extend(e for e in source_result.errors if e not in code_result.errors)
+            # Both ingesters read some of the same files and directories. What one of them
+            # could not read is one error, also if the other one met another reason.
+            reported = {e for path, e in source_result.unread.items() if path in code_result.unread}
+            all_errors.extend(e for e in source_result.errors if e not in reported)
             if source_result.errors:
                 repo_has_errors = True
             if source_result.records_upserted > 0:
