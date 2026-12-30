@@ -56,6 +56,7 @@ from pipecat_context_hub.audit.flags import (
     ERROR_WINDOW_EVENTS,
     FLAGS,
     FOLLOWUP_EVENTS,
+    LARGE_EXAMPLE_BYTES,
     LARGE_RESULT_BYTES,
     MULTI_CONCEPT_DELIMITERS,
     MULTI_CONCEPT_WORDS,
@@ -1155,7 +1156,8 @@ def process_session(
             call_flags.append("low_confidence")
         if res.get("corpus_hint"):
             call_flags.append("corpus_hint")
-        if res.get("bytes", 0) > LARGE_RESULT_BYTES:
+        limit = LARGE_EXAMPLE_BYTES if tool == "get_example" else LARGE_RESULT_BYTES
+        if res.get("bytes", 0) > limit:
             call_flags.append("large_result")
         if (e.get("latency_s") or 0) > SLOW_SECONDS:
             call_flags.append("slow")
