@@ -56,8 +56,8 @@ This changelog retains repository and Context Hub package history.
 
 ### Fixed
 - **Docs pages keep the names of parameters and fields.** Only the description of each was indexed,
-  without its name, type, default or whether it is required, for more than 4,600 of them. Run
-  `refresh --force` once to correct an existing index.
+  without its name, type, default or whether it is required, for more than 4,600 of them. Tags in a
+  code block are now kept as they are. Run `refresh --force` once to correct an existing index.
 - **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
   The file, or the Pipecat version that it names, was left out of the index without a word, and the
   repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -238,6 +239,25 @@ class TestCleanMintlifyTags:
                 "**video** `boolean` (default: `false`)",
             ),
             ('<ResponseField name="Returns">', "**Returns**"),
+            ('<ParamField path="key" type="str" default="">', '**key** `str` (default: `""`)'),
+            # Other valid JSX.
+            ('<ParamField path="key" default={""}>', '**key** (default: `""`)'),
+            ("<ParamField path='key' default=''>", '**key** (default: `""`)'),
+            ('<ParamField path="prefix" default="DTMF: ">', "**prefix** (default: `DTMF: `)"),
+            ('<ParamField path = "id"\ttype= "str" required = {true}>', "**id** `str` *required*"),
+            ('<ParamField path="id"type="str"required>', "**id** `str` *required*"),
+            (
+                '<ParamField path="o" default={JSON.stringify({enabled: true})} required>',
+                "**o** *required* (default: `JSON.stringify({enabled: true})`)",
+            ),
+            (
+                """<ParamField path="o" default={{a: "}", b: '{', c: `>`, d: "\\"}"}}>""",
+                """**o** (default: `{a: "}", b: '{', c: `>`, d: "\\"}"}`)""",
+            ),
+            ('<ParamField {...{path: "x"}} path="id" data-x:y="1">', "**id**"),
+            ('<ParamField query="page" type="int">', "**page** `int`"),
+            ('<ParamField body="user.name">', "**user.name**"),
+            ('<ParamField header="X-Key">', "**X-Key**"),
         ],
     )
     def test_a_field_keeps_its_name_type_and_default(self, tag: str, line: str):
@@ -247,6 +267,105 @@ class TestCleanMintlifyTags:
 
     def test_a_self_closing_field_keeps_its_name(self):
         assert _clean_mintlify_tags('<ParamField path="a" type="str" />') == "**a** `str`"
+
+    _FIELD = '<ParamField\n  path="id"\n  type="str"\n  required\n>\n  The id.\n</ParamField>'
+
+    @pytest.mark.parametrize("fence", ["```", "~~~~"])
+    @pytest.mark.parametrize("indent", ["", "    ", "> "])
+    @pytest.mark.parametrize("info", ["", "mdx theme={null}"])
+    @pytest.mark.parametrize("closed", [True, False])
+    @pytest.mark.parametrize("tag", ["Note", "ParamField", "Card"])
+    def test_code_is_kept(self, fence: str, indent: str, info: str, closed: bool, tag: str):
+        """An example that shows a tag is about that tag."""
+        example = f'<{tag} path="a" required>\n{fence[:-1]}\nText\n</{tag}>\n<Note>\n<Tip>x</Tip>'
+        lines = [fence + info, *example.split("\n"), *([fence] if closed else [])]
+        block = "\n".join(indent + line for line in lines)
+        assert _clean_mintlify_tags(block) == block.strip()
+        after = "\n\n<Card>Text</Card>" if closed else ""
+        cleaned = _clean_mintlify_tags(f"{self._FIELD}\n\n{block}{after}")
+        assert cleaned == f"**id** `str` *required*\n  The id.\n\n{block}" + after.replace(
+            "<Card>Text</Card>", "Text"
+        )
+
+    def test_code_in_an_admonition_is_kept(self):
+        code = '```mdx\n<Note>\n<ParamField path="a">\n</Note>\n```'
+        quoted = code.replace("\n", "\n> ")
+        assert _clean_mintlify_tags(f"<Tip>\nSee:\n{code}\n</Tip>") == (
+            f"> **Tip:** See:\n> {quoted}"
+        )
+
+    def test_a_code_span_is_kept(self):
+        text = "Use `<Note>` or ``<ParamField path=`x`>`` and `</Note>`."
+        assert _clean_mintlify_tags(text) == text
+        assert _clean_mintlify_tags("A ` and <Card>x</Card>") == "A ` and x"
+        assert _clean_mintlify_tags("```a``` <Card>x</Card>\n<Card>y</Card>") == "```a``` x\ny"
+
+    @pytest.mark.parametrize("outer", ["Note", "Warning", "Tip", "Info"])
+    def test_a_field_in_an_admonition(self, outer: str):
+        assert _clean_mintlify_tags(f"<{outer}>\n{self._FIELD}\n</{outer}>") == (
+            f"> **{outer}:** **id** `str` *required*\n>   The id."
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "cleaned"),
+        [
+            (
+                "<Warning>\na\n<Tip>b</Tip>\nc\n</Warning>",
+                "> **Warning:** a\n> > **Tip:** b\n> c",
+            ),
+            (
+                "<Tip>\na\n<Warning>b</Warning>\nc\n</Tip>",
+                "> **Tip:** a\n> > **Warning:** b\n> c",
+            ),
+            ("<Card><Note>a</Note></Card>", "> **Note:** a"),
+            # What is not closed, or not a whole tag, stays.
+            ("<Note>a", "<Note>a"),
+            ("a</Note>", "a"),
+            ("<Note>a<Note>b</Note>", "> **Note:** a<Note>b"),
+            ("<Note>a<Tip>b</Note>c</Tip>", "> **Note:** a<Tip>bc"),
+            ('<ParamField path="a" type="b\ntext', '<ParamField path="a" type="b\ntext'),
+            ("<Cards>a</Cards>", "<Cards>a</Cards>"),
+            ("<Note />a", "a"),
+        ],
+    )
+    def test_tags_in_tags(self, text: str, cleaned: str):
+        assert _clean_mintlify_tags(text) == cleaned
+
+    @pytest.mark.parametrize("before", ["", "<Note>", '<ParamField path="a"', "<Icon a={'"])
+    @pytest.mark.parametrize(
+        "repeated",
+        [
+            " ",
+            "\n",
+            "`",
+            "```\n",
+            "~~~~\n",
+            "a ",
+            "<Note>",
+            "<Note></Note>",
+            "<Note><Tip><Info><Warning>",
+            "<ParamField ",
+            "<ParamField a=",
+            '<ParamField a="',
+            '<ParamField a="" ',
+            "<ParamField a={",
+            "<ParamField a={}",
+            "<ParamField a={'\"`",
+            '<ParamField a={"\\"',
+            '<ParamField a={\\"',
+            "<ParamField a={`` ",
+            "{",
+            "{}",
+            "\\",
+        ],
+    )
+    def test_the_time_is_linear(self, before: str, repeated: str):
+        """The text comes from the network. A step that scans it again for each tag, brace
+        or space takes minutes here, and this one a few hundredths of a second."""
+        text = before + repeated * (400_000 // len(repeated))
+        started = time.process_time()
+        _clean_mintlify_tags(text)
+        assert time.process_time() - started < 5
 
     def test_converts_note_to_blockquote(self):
         text = "<Note>Important info here.</Note>"

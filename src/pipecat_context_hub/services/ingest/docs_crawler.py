@@ -53,25 +53,45 @@ _STRIP_TAGS: frozenset[str] = frozenset(
     }
 )
 
-# Pre-compiled patterns for tag cleaning
-# Admonition opening tags may have attributes: <Note type="warning">
-_ADMONITION_RE: dict[str, re.Pattern[str]] = {
-    tag: re.compile(rf"<{tag}(?:\s[^>]*)?>(.+?)</{tag}>", re.DOTALL) for tag in _ADMONITION_TAGS
-}
+_FIELD_TAGS: frozenset[str] = frozenset({"ParamField", "ResponseField"})
+_FIELD_NAME_ATTRIBUTES = ("path", "name", "query", "body", "header")
 
-_STRIP_TAG_ALT = "|".join(_STRIP_TAGS)
-_ALL_TAG_NAMES = "|".join(_STRIP_TAGS | _ADMONITION_TAGS)
-_OPEN_TAG_RE = re.compile(
-    rf"<(?:{_STRIP_TAG_ALT})(?:\s[^>]*)?\s*/?>",
-)
-_CLOSE_TAG_RE = re.compile(rf"</(?:{_ALL_TAG_NAMES})>")
+# The patterns below read text from the network, so they must take linear time on any of
+# it. Every quantifier is therefore possessive, and braces nest only so deep: each tag
+# that is cut off inside a brace adds a level for the ones before it, which bounds how many
+# of them can scan the same text.
+_MAX_BRACE_DEPTH = 8
 
-# A documented parameter or response field. Its name, type and default are only in the
-# attributes, and their values can hold ">" (``type="Record<string, unknown>"``), so
-# ``_OPEN_TAG_RE`` is not enough for it.
-_ATTRIBUTE = r"""([\w-]+)(?:=(?:"([^"]*)"|'([^']*)'|\{([^{}]*)\}))?"""
-_FIELD_TAG_RE = re.compile(rf"<(?:ParamField|ResponseField)((?:\s+{_ATTRIBUTE})*)\s*/?>")
+
+def _braced_pattern() -> str:
+    """The pattern of a JSX ``{expression}``, with the strings and braces inside it."""
+    quotes = "\"'`"
+    text = [rf"[^{{}}\\{quotes}]++", r"\\[\s\S]"]
+    text += [rf"{quote}(?:[^{quote}\\]++|\\[\s\S])*+{quote}" for quote in quotes]
+    braced = rf"\{{(?:{'|'.join(text)})*+\}}"
+    for _ in range(_MAX_BRACE_DEPTH - 1):
+        braced = rf"\{{(?:{'|'.join([*text, braced])})*+\}}"
+    return braced
+
+
+_BRACED = _braced_pattern()
+_ATTRIBUTE = rf"""([\w:-]++)(?:\s*+=\s*+("[^"]*+"|'[^']*+'|{_BRACED}))?+|{_BRACED}"""
 _ATTRIBUTE_RE = re.compile(_ATTRIBUTE)
+
+# Code, in which nothing is a tag: a fenced block, to the end of the text if it is not
+# closed, or a code span within a line.
+_CODE = (
+    r"^[ \t>]*+(?P<fence>`{3,}+(?=[^`\n]*+$)|~{3,}+)[^\n]*+"
+    r"(?:\n(?![ \t>]*+(?P=fence)[`~]*+[ \t]*+$)[^\n]*+)*+(?:\n[^\n]*+)?+"
+    r"|(?<!`)(?P<ticks>`++)[^`\n]++(?P=ticks)(?!`)"
+)
+_TAG_NAMES = "|".join(sorted(_STRIP_TAGS | _ADMONITION_TAGS))
+_CODE_OR_TAG_RE = re.compile(
+    rf"{_CODE}"
+    rf"|<(?P<open>{_TAG_NAMES})(?![\w:.-])(?P<attributes>(?:\s*+(?:{_ATTRIBUTE}))*+)\s*+(?P<empty>/)?+>"
+    rf"|</(?P<close>{_TAG_NAMES})\s*+>",
+    re.MULTILINE,
+)
 _COLLAPSE_BLANKS_RE = re.compile(r"\n{3,}")
 
 
@@ -116,38 +136,40 @@ def _split_into_pages(full_text: str) -> list[tuple[str, str, str]]:
     return pages
 
 
-def _make_admonition(match: re.Match[str], tag_name: str) -> str:
-    """Convert an admonition tag match to a blockquote."""
-    inner = match.group(1).strip()
-    bq_lines = [f"> {line}" if line.strip() else ">" for line in inner.split("\n")]
+def _make_admonition(tag_name: str, text: str) -> str:
+    """Write the text of an admonition as a blockquote."""
+    bq_lines = [f"> {line}" if line.strip() else ">" for line in text.strip().split("\n")]
     # Replace the first line prefix with the bold label
-    if bq_lines:
-        bq_lines[0] = f"> **{tag_name}:** {bq_lines[0][2:]}"
+    bq_lines[0] = f"> **{tag_name}:** {bq_lines[0][2:]}"
     return "\n".join(bq_lines)
 
 
-def _render_field_tag(match: re.Match[str]) -> str:
+def _render_field_tag(tag_attributes: str) -> str:
     """Write the opening tag of a field as text, much as the docs site's own .md pages do.
 
     ``<ParamField path="timeout" type="float" required>`` becomes
     ``**timeout** `float` *required*``.
     """
-    # A bare attribute, such as ``required``, has no value and is true.
-    attributes = {
-        name: next((value for value in values if value), "" if "=" in whole else "true")
-        for whole, name, *values in (
-            (m.group(0), *m.groups()) for m in _ATTRIBUTE_RE.finditer(match.group(1))
-        )
-    }
-    name = attributes.get("path") or attributes.get("name")
+    attributes: dict[str, str] = {}
+    for match in _ATTRIBUTE_RE.finditer(tag_attributes):
+        key, value = match.groups()
+        if key is None:  # ``{...spread}``
+            continue
+        if value is None:  # a bare attribute, such as ``required``, is true
+            attributes[key] = "true"
+        else:
+            attributes[key] = value[1:-1].strip() if value.startswith("{") else value[1:-1]
+    # An API parameter has its name in the attribute that says where it is sent.
+    name = next(filter(None, map(attributes.get, _FIELD_NAME_ATTRIBUTES)), None)
     if not name:
         return ""
     parts = [f"**{name}**"]
     if attributes.get("type"):
         parts.append(f"`{attributes['type']}`")
     parts += [f"*{flag}*" for flag in ("required", "deprecated") if attributes.get(flag) == "true"]
-    if attributes.get("default"):
-        parts.append(f"(default: `{attributes['default']}`)")
+    if "default" in attributes:
+        default = attributes["default"] or '""'
+        parts.append(f"(default: `{default}`)")
     return " ".join(parts)
 
 
@@ -157,22 +179,34 @@ def _clean_mintlify_tags(text: str) -> str:
     - Admonition tags (Note, Warning, Tip, Info) become blockquotes.
     - Field tags (ParamField, ResponseField) become a line with the name, type and default.
     - Structural/UI tags are stripped, preserving inner content.
+
+    One pass finds every tag, so that no step sees what another wrote. What is not a whole
+    tag stays as it is, and so does code.
     """
-    for tag_name, pattern in _ADMONITION_RE.items():
-        text = pattern.sub(
-            lambda m, t=tag_name: _make_admonition(m, t),  # type: ignore[misc]
-            text,
-        )
-
-    text = _FIELD_TAG_RE.sub(_render_field_tag, text)
-
-    # Strip remaining structural tags but keep inner content
-    text = _OPEN_TAG_RE.sub("", text)
-    text = _CLOSE_TAG_RE.sub("", text)
+    parts: list[str] = []
+    # The admonitions that are open: the name, and where in ``parts`` its tag is. None is
+    # open twice, so there are at most as many as there are kinds.
+    admonitions: dict[str, int] = {}
+    position = 0
+    for match in _CODE_OR_TAG_RE.finditer(text):
+        parts.append(text[position : match.start()])
+        position = match.end()
+        opened, closed = match["open"], match["close"]
+        if opened in _FIELD_TAGS:
+            parts.append(_render_field_tag(match["attributes"]))
+        elif opened in _ADMONITION_TAGS and not match["empty"]:
+            admonitions.setdefault(opened, len(parts))
+            parts.append(match[0])  # stays if nothing closes it
+        elif closed in admonitions:
+            start = admonitions[closed]
+            parts[start:] = [_make_admonition(closed, "".join(parts[start + 1 :]))]
+            admonitions = {name: at for name, at in admonitions.items() if at < start}
+        elif not opened and not closed:
+            parts.append(match[0])  # code
+    parts.append(text[position:])
 
     # Collapse resulting blank lines
-    text = _COLLAPSE_BLANKS_RE.sub("\n\n", text)
-    return text.strip()
+    return _COLLAPSE_BLANKS_RE.sub("\n\n", "".join(parts)).strip()
 
 
 def _split_into_sections(markdown: str) -> list[tuple[str, str]]:

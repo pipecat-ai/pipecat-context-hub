@@ -703,8 +703,10 @@ the indexed pipecat version; re-verify against the current registry if they drif
 71. **Field names in docs pages.** After a `refresh --force`, run
     `uv run pipecat-context-hub get-doc --path /api-reference/server/frames/system-frames.md` and
     expect ``**timeout** `float` *required*`` under `UserIdleTimeoutUpdateFrame`. The page once had
-    only "New idle timeout in seconds", without the name of the field. Unit-side counterpart:
-    `test_a_field_keeps_its_name_type_and_default`.
+    only "New idle timeout in seconds", without the name of the field. Then run it with
+    `--path /api-reference/server/services/transport/daily.md` and expect
+    ``**api_key** `str` (default: `""`)``: an empty default was once left out. Unit-side
+    counterpart: `test_a_field_keeps_its_name_type_and_default`.
 
 72. **Version of framework source.** Run `uv run pipecat-context-hub search-api "PipelineWorker"
     --pipecat-version <version>` with the `indexed_framework_version` that `status` shows, and
