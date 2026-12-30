@@ -14,6 +14,11 @@ Results are annotated with `version_compatibility`: `"compatible"`,
 `"newer_required"`, `"older_targeted"`, or `"unknown"`. Use
 `version_filter="compatible_only"` to exclude results requiring a newer version.
 
+Framework source (`search_api`, `get_code_snippet`) is `"compatible"` if your version is the indexed
+release or later. If yours is older, it is `"unknown"` and is not excluded, because the index holds one
+release and does not know when an API was added; `pipecat_version_pin` names that release. An index
+of the default branch (`head`) past the last release has no version for framework source.
+
 The framework repo is indexed at its newest release tag (`latest`), which
 re-resolves on every refresh — a plain incremental `refresh` picks up a new
 release without `--force`. Prereleases are skipped unless the repo has nothing

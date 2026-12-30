@@ -26,6 +26,11 @@ from pipecat_context_hub.services.ingest.ast_extractor import (
     build_signature,
     extract_module_info,
 )
+from pipecat_context_hub.services.ingest.github_ingest import (
+    _FRAMEWORK_REPO,
+    _extract_pipecat_version,
+    describe_framework_checkout,
+)
 from pipecat_context_hub.services.ingest.ingest_filters import (
     Unlisted,
     hash_source,
@@ -209,6 +214,33 @@ class SourceIngester:
 
         now = datetime.now(tz=UTC)
 
+        # The Pipecat version that the code of each directory is for. A framework checkout
+        # past its release tag holds unreleased APIs, so it has none.
+        framework_version: str | None = None
+        if self._repo_slug == _FRAMEWORK_REPO:
+            tag, commits_ahead = describe_framework_checkout(clone_dir)
+            framework_version = tag if commits_ahead == 0 else None
+        versions: dict[Path, str | None] = {}
+
+        def add(new_records: list[ChunkedRecord], file: Path) -> None:
+            """Collect the records of ``file``, each with the Pipecat version it is for."""
+            directory = file.parent
+            if directory not in versions:
+                versions[directory] = framework_version
+                if self._repo_slug != _FRAMEWORK_REPO:
+                    try:
+                        versions[directory] = _extract_pipecat_version(
+                            directory, clone_dir, client_js=False
+                        )
+                    except OSError as exc:
+                        error = f"Error reading the Pipecat version of {self._repo_slug}: {exc}"
+                        if error not in errors:  # a file further up is read for each directory
+                            errors.append(error)
+            if (version := versions[directory]) is not None:
+                for record in new_records:
+                    record.metadata["pipecat_version_pin"] = version
+            records.extend(new_records)
+
         # 4. Walk each package directory
         total_files = 0
         for pkg_dir in pkg_dirs:
@@ -267,7 +299,7 @@ class SourceIngester:
                     now=now,
                     repo_slug=self._repo_slug,
                 )
-                records.extend(file_records)
+                add(file_records, py_file)
 
         # 4b. Index .pyi stubs (fallback path for repos without Python packages)
         # Resolve type map once before the loop.
@@ -304,7 +336,7 @@ class SourceIngester:
                 type_map=pyi_type_map,
                 is_stub=True,
             )
-            records.extend(file_records)
+            add(file_records, pyi_file)
 
         # 4c. Index RST type definitions from docs/
         for rst_file in rst_files:
@@ -372,19 +404,18 @@ class SourceIngester:
                 if typedef.rst_refs:
                     metadata["rst_refs"] = typedef.rst_refs
 
-                records.append(
-                    ChunkedRecord(
-                        chunk_id=chunk_id,
-                        content=content,
-                        content_type="source",
-                        source_url=source_url,
-                        repo=self._repo_slug,
-                        path=rel_path,
-                        commit_sha=commit_sha,
-                        indexed_at=now,
-                        metadata=metadata,
-                    )
+                typedef_record = ChunkedRecord(
+                    chunk_id=chunk_id,
+                    content=content,
+                    content_type="source",
+                    source_url=source_url,
+                    repo=self._repo_slug,
+                    path=rel_path,
+                    commit_sha=commit_sha,
+                    indexed_at=now,
+                    metadata=metadata,
                 )
+                add([typedef_record], rst_file)
 
             logger.info(
                 "RST type ingest (%s): file=%s types=%d",
@@ -449,7 +480,7 @@ class SourceIngester:
                     now=now,
                     repo_slug=self._repo_slug,
                 )
-                records.extend(ts_records)
+                add(ts_records, ts_file)
 
             logger.info(
                 "TypeScript source ingest (%s): files=%d chunks=%d",

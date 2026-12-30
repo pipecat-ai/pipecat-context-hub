@@ -706,6 +706,13 @@ the indexed pipecat version; re-verify against the current registry if they drif
     only "New idle timeout in seconds", without the name of the field. Unit-side counterpart:
     `test_a_field_keeps_its_name_type_and_default`.
 
+72. **Version of framework source.** Run `uv run pipecat-context-hub search-api "PipelineWorker"
+    --pipecat-version <version>` with the `indexed_framework_version` that `status` shows, and
+    expect `version_compatibility` `"compatible"` for the hits from `pipecat-ai/pipecat`. With
+    `0.0.95` they are `"unknown"`, also with `--compatible-only`: they are not left
+    out. Every hit was once `"unknown"`. Unit-side counterpart:
+    `test_records_name_the_pipecat_version`.
+
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.
 

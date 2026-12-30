@@ -878,10 +878,14 @@ def _is_safe_file(path: Path, repo_root_resolved: Path) -> bool:
         return False
 
 
-def _extract_pipecat_version(example_dir: Path, repo_root: Path) -> str | None:
+def _extract_pipecat_version(
+    example_dir: Path, repo_root: Path, *, client_js: bool = True
+) -> str | None:
     """Walk upward from example_dir looking for pipecat-ai dependency.
 
     Checks pyproject.toml, requirements.txt, and package.json at each level.
+    package.json names ``@pipecat-ai/client-js``, whose versions are not those of
+    ``pipecat-ai``: ``client_js=False`` leaves it out.
     Returns the version constraint string or None. Raises ``OSError`` if one of
     them cannot be read.
     """
@@ -899,7 +903,7 @@ def _extract_pipecat_version(example_dir: Path, repo_root: Path) -> str | None:
             if version is not None:
                 return version
         pkg_json = current / "package.json"
-        if is_plain_file(pkg_json) and _is_safe_file(pkg_json, resolved_root):
+        if client_js and is_plain_file(pkg_json) and _is_safe_file(pkg_json, resolved_root):
             version = _parse_pipecat_version_from_package_json(pkg_json)
             if version is not None:
                 return version

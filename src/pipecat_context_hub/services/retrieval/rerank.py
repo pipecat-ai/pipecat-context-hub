@@ -99,6 +99,8 @@ def _extract_query_symbols(query: str) -> list[str]:
 def compute_version_compatibility(
     user_version: str,
     chunk_version_pin: str | None,
+    *,
+    framework_source: bool = False,
 ) -> tuple[str, float]:
     """Compute version compatibility and score penalty.
 
@@ -107,6 +109,9 @@ def compute_version_compatibility(
         chunk_version_pin: The chunk's version constraint (e.g., ">=0.0.105")
             or None if unknown. For framework-derived versions (plain "0.0.108"),
             the chunk targets that exact version.
+        framework_source: The chunk is source code of a repo, not an example. A plain
+            version then only says which release was indexed, not when the API was
+            added, so an older user version is "unknown", not "newer_required".
 
     Returns:
         A tuple of (compatibility_label, penalty):
@@ -139,8 +144,9 @@ def compute_version_compatibility(
             chunk_v = Version(pin)
             if user_v >= chunk_v:
                 return ("compatible", 0.0)
-            else:
-                return ("newer_required", VERSION_PENALTY)
+            if framework_source:
+                return ("unknown", 0.0)
+            return ("newer_required", VERSION_PENALTY)
 
         spec = SpecifierSet(pin)
 
@@ -277,7 +283,9 @@ def apply_code_intent_heuristics(
         if pipecat_version:
             chunk_pin = result.chunk.metadata.get("pipecat_version_pin")
             compat_label, version_penalty = compute_version_compatibility(
-                pipecat_version, chunk_pin
+                pipecat_version,
+                chunk_pin,
+                framework_source=result.chunk.content_type == "source",
             )
             compat_map[chunk_id] = compat_label
 

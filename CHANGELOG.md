@@ -42,6 +42,11 @@ This changelog retains repository and Context Hub package history.
   to 36%. About 1 in 70 queries whose match is near the start moved from first place to second or
   third. Paraphrased questions improved little, and previews still show the start of a result. No
   re-index is needed.
+- **`search_api` and `get_code_snippet` say which Pipecat version source code is for.** Every result
+  had `version_compatibility: "unknown"`. Framework source now carries the indexed release, and other
+  repos the version that they depend on, so `compatible_only` also leaves out source that needs a
+  newer Pipecat. With a version older than the indexed release, framework source stays `"unknown"`:
+  the index does not know when an API was added. Run `refresh --force` once to label an existing index.
 
 ### Security
 - **Ignore three `orjson` pip-audit advisories** (`CVE-2026-111182`, `CVE-2026-111189`,
