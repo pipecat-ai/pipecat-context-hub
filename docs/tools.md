@@ -16,7 +16,7 @@ Part of the [Pipecat Context Hub documentation](README.md). For terminal usage, 
 `get_example` returns one file, the one of the hit; `metadata.key_files` names others of the
 example. `files[0].scope` says what `content` holds:
 
-- `full_file`: the whole file.
+- `full_file`: the whole file, with a space for each NUL character, as in the other two.
 - `excerpt`: lines `line_start` to `line_end` of `total_lines`. An answer has at most 50,000
   characters, so a long file comes as the lines around the match. To read on, call again with
   `line_start` (CLI `--line-start`) set to `line_end + 1`, until `line_end` equals `total_lines`;

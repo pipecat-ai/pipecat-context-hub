@@ -56,7 +56,8 @@ class IndexQuery(BaseModel):
         default=False,
         description=(
             "With filter_only: leave readme_content out of the metadata. Every chunk of an "
-            "example holds a copy of it, up to 64 KB, and it is never read from the storage."
+            "example holds a copy of it, up to 64 KB. The SQL query cuts the copies "
+            "from its result, so that Python never sees them."
         ),
     )
     # Enough for every chunk of the largest file that is indexed (512,000 bytes, about
@@ -459,7 +460,9 @@ class ExampleFile(BaseModel):
     """The source file of an example, or a part of it: see ``scope``."""
 
     path: str
-    content: str
+    content: str = Field(
+        description="The text that scope describes. A NUL character of the file is a space here."
+    )
     language: str | None = None
     # No default, so that nobody can forget to say it.
     scope: Literal["full_file", "excerpt", "chunk"] = Field(
