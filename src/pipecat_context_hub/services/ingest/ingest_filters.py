@@ -31,12 +31,19 @@ so a path that slips past discovery (a linked parent, a race) still cannot leave
 the clone there. The ``taxonomy.py`` README and ``.py`` readers and the README
 fallback under the clone root have no ``resolve()`` check and rely on
 ``is_plain_file`` alone.
+
+``list_dir`` and ``walk`` are the only ways an ingester lists a directory of a clone.
+``Path.rglob`` and ``Path.glob`` leave out a directory that they cannot list without a
+word, and the predicates call an entry that they cannot look at neither a file nor a
+directory. The repo would then count as completely indexed.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 from pipecat_context_hub.shared.paths import is_reparse_link
@@ -83,6 +90,79 @@ def is_plain_dir(path: Path) -> bool:
         return not is_reparse_link(path) and stat.S_ISDIR(path.lstat().st_mode)
     except (OSError, ValueError):
         return False
+
+
+#: Directories that could not be listed and entries that could not be looked at, with the
+#: reason.
+Unlisted = dict[Path, OSError]
+
+
+def list_dir(directory: Path, unlisted: Unlisted | None = None) -> list[Path]:
+    """The entries of *directory* except ``.git``, sorted.
+
+    No commit can hold a path with that name, so whatever has it is git's own: the
+    repository of the clone, or the link of a submodule. Git also changes it at any time,
+    with the garbage collection that a fetch leaves running.
+
+    A directory that cannot be listed, and an entry that cannot be looked at, is added to
+    *unlisted* and left out. Without *unlisted* the ``OSError`` is raised.
+
+    That includes an entry that vanished after its name was read. Nothing else may change a
+    clone during a refresh, so the files are then not those of the commit.
+    """
+    entries: list[Path] = []
+    try:
+        names = os.listdir(directory)
+        # Without the right to search it, the names are there but every ``lstat`` fails.
+        # One error for the directory says more than one for each entry.
+        os.lstat(os.path.join(directory, "."))
+    except OSError as exc:
+        if unlisted is None:
+            raise
+        unlisted[directory] = exc
+        return entries
+    for name in names:
+        if name == ".git":
+            continue
+        path = directory / name
+        try:
+            os.lstat(path)
+        except OSError as exc:
+            if unlisted is None:
+                raise
+            unlisted[path] = exc
+        else:
+            entries.append(path)
+    return sorted(entries)
+
+
+def walk(
+    directory: Path,
+    unlisted: Unlisted | None = None,
+    *,
+    skip: Callable[[Path], bool] = lambda _: False,
+) -> list[Path]:
+    """Everything under *directory* except ``.git``, sorted, as ``rglob("*")`` finds it.
+
+    It enters real directories only (``is_plain_dir``), and none that *skip* names, so one
+    that nobody would read is not reported either. See ``list_dir`` for *unlisted*.
+    """
+    found: list[Path] = []
+    pending = [directory]
+    while pending:
+        for path in list_dir(pending.pop(), unlisted):
+            found.append(path)
+            if is_plain_dir(path) and not skip(path):
+                pending.append(path)
+    return sorted(found)
+
+
+def unlisted_errors(unlisted: Unlisted, root: Path) -> list[str]:
+    """One ingest error for each path of the clone *root* that is in *unlisted*."""
+    return [
+        f"Error listing {path.relative_to(root).as_posix()}: {exc}"
+        for path, exc in sorted(unlisted.items())
+    ]
 
 
 def is_storybook_file(path: Path) -> bool:

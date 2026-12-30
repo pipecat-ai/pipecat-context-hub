@@ -28,6 +28,7 @@ def _store_refreshed_days_ago(days: float) -> MagicMock:
     refreshed = datetime.now(timezone.utc) - timedelta(days=days)
     store.get_all_metadata.return_value = {"last_refresh_at": refreshed.isoformat()}
     store.get_index_stats.return_value = {"total": 10, "counts_by_type": {"doc": 10}}
+    store.location = "/tmp/hub"
     return store
 
 
@@ -185,7 +186,7 @@ class TestBothFrontDoors:
 class _Index:
     """An index that a refresh can replace: 21 days old, then new."""
 
-    data_dir = "/tmp/hub"
+    location = "/tmp/hub"
     one_state = staticmethod(contextlib.nullcontext)
 
     def __init__(self) -> None:

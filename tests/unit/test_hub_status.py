@@ -237,7 +237,7 @@ class TestHandleGetHubStatus:
             "commit_shas": [],
         }
         store.get_all_metadata.return_value = metadata or {}
-        store.data_dir = data_dir or Path("/tmp/test")
+        store.location = str(data_dir or Path("/tmp/test"))
         return store
 
     async def test_fresh_install_no_metadata(self):
@@ -415,7 +415,7 @@ class TestHubStatusReadsOffTheLoop:
         )
         store.get_all_metadata.side_effect = read({})
         store.get_counts_by_repo.side_effect = read({})
-        store.data_dir = Path("/tmp/test")
+        store.location = "/tmp/test"
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="status-test") as executor:
             task = asyncio.ensure_future(
@@ -469,9 +469,9 @@ repos = [{ slug = "gamma/one" }]
 
 
 class _StatusStore:
-    """Fake serving index for status: counts, stats, metadata, data_dir only."""
+    """Fake serving index for status: counts, stats, metadata, location only."""
 
-    data_dir = Path("/tmp/hub")
+    location = "/tmp/hub"
 
     def __init__(self, counts: Any) -> None:
         self._counts = counts
@@ -493,7 +493,7 @@ class _StatusStore:
 class _NoCountsStore:
     """Like ``_StatusStore`` but lacking ``get_counts_by_repo`` entirely."""
 
-    data_dir = Path("/tmp/hub")
+    location = "/tmp/hub"
     one_state = staticmethod(contextlib.nullcontext)
 
     def get_index_stats(self) -> dict[str, Any]:
@@ -711,7 +711,7 @@ class TestHubStatusUnreadableCounts:
         store = MagicMock()
         store.get_index_stats.return_value = {"total": 0, "counts_by_type": {}, "commit_shas": []}
         store.get_all_metadata.return_value = {}
-        store.data_dir = Path("/tmp/hub")
+        store.location = "/tmp/hub"
         output = await _status(
             store, configured_repos=frozenset({"acme/one"}), tainted_repos=frozenset()
         )

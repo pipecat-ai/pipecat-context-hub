@@ -13,6 +13,12 @@ This changelog retains repository and Context Hub package history.
 ## [Unreleased]
 
 ### Added
+- **The index can live in Postgres.** Set `PIPECAT_HUB_DATABASE_URL` to a database with pgvector
+  (tested on Postgres 18) and `refresh`, `serve` and every query command use it. Unset, nothing
+  changes: Chroma and SQLite stay the default. A refresh fills a separate copy of the index and
+  switches to it in one step, so searches keep working meanwhile. Needs the new `postgres` extra:
+  `pipecat-ai-context-hub[postgres]`. A project's `.env` cannot set this variable. See "Keeping the index in Postgres" in
+  `docs/configuration.md`.
 - **`serve --transport http`** serves MCP over stateless HTTP at `/mcp`, so one process can serve
   many clients, for both MCP 2026-07-28 and older handshake-based clients. It listens on
   `127.0.0.1:8000` by default, always checks `Host` and `Origin`, needs `--allowed-host` for a
@@ -42,6 +48,21 @@ This changelog retains repository and Context Hub package history.
   `CVE-2026-120506`) that were failing the Dependency Audit check. No `orjson` release fixes them
   (3.13.0 is the latest). `orjson` is installed because `chromadb` requires it, and `chromadb`
   calls it only from its HTTP server and HTTP clients, which the hub never uses.
+
+### Fixed
+- **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
+  The file, or the Pipecat version that it names, was left out of the index without a word, and the
+  repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes
+  again. The same goes for a directory that cannot be listed, which could also stop the `refresh`, and for
+  a file or directory that is listed but cannot be looked at. A dependency file with valid TOML or JSON of an unexpected shape no longer stops the
+  `refresh`.
+- **`refresh` reports docs without a page as an error.** An error page that the docs site sends as a
+  success counted as an update of the docs. The next `refresh` now tries again.
+- **`check_deprecation` keeps its data when the clone of Pipecat is made anew.** If the index was
+  already up to date then, `refresh` replaced the list of deprecated APIs with an empty one.
+- **On Windows, `repos add` and `repos remove` edit the list that is in use** when `config.toml`
+  spells `PIPECAT_HUB_EXTRA_REPOS` in another case. They added a second key before, and one of the
+  two was ignored. If a file has both, the first counts, and a warning names the other.
 
 ## [0.10.2] - 2026-11-24
 

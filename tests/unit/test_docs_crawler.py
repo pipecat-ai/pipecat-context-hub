@@ -515,6 +515,16 @@ class TestDocsCrawlerIngest:
         assert len(result.errors) == 1
         assert "Failed to fetch llms-full.txt" in result.errors[0]
 
+    @pytest.mark.parametrize("body", ["", "<html><h1>Sorry</h1></html>", "# A title\n\nno source"])
+    async def test_ingest_without_a_page_is_an_error(
+        self, crawler: DocsCrawler, mock_writer: AsyncMock, body: str
+    ):
+        """An error page that is sent with status 200 is not an update of the docs."""
+        result = await crawler.ingest(prefetched_text=body)
+        assert result.records_upserted == 0
+        assert len(result.errors) == 1 and "No documentation pages" in result.errors[0]
+        mock_writer.upsert.assert_not_called()
+
     async def test_ingest_handles_upsert_failure(
         self,
         crawler: DocsCrawler,

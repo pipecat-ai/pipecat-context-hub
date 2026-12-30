@@ -6,7 +6,7 @@ Project conventions and decisions for AI coding agents working on this codebase.
 
 - **Python 3.11+** (no upper cap; CI covers 3.12 and 3.14), `uv` package manager, `hatchling` build
 - **Embeddings:** `all-MiniLM-L6-v2` (ONNX Runtime, local, CPU)
-- **Vector store:** ChromaDB | **Keyword index:** SQLite FTS5
+- **Vector store:** ChromaDB | **Keyword index:** SQLite FTS5 | **Optional, for both:** Postgres with pgvector (`PIPECAT_HUB_DATABASE_URL`)
 - **AST parsing:** Python `ast` module + `tree-sitter` (TypeScript/TSX)
 - **Transport:** stdio (default) or stateless HTTP (`serve --transport http`), MCP JSON-RPC
 
@@ -82,7 +82,7 @@ beside vector records, saying to run `refresh --force --reset-index`; and,
 without `--force`, when the vector collection is missing or empty beside a populated
 keyword index: it leaves the vector half untouched and says to run `refresh --force`),
 75 a `refresh` is rewriting the index (stderr says to retry in 60-120 seconds;
-`refresh` itself also exits 75 when the refresh lock is busy). A parity test (`tests/unit/test_cli_query.py`) enforces that
+`refresh` itself also exits 75 when another `refresh` or a reader holds a lock that it needs). A parity test (`tests/unit/test_cli_query.py`) enforces that
 every MCP tool has a CLI command.
 
 A `justfile` is also available as a task runner:
@@ -115,9 +115,67 @@ it installs the terminal-safe output boundary (`shared/terminal.py`'s
 `sys.excepthook`), since it is the one bootstrap every entry point already calls
 before anything logs; tests reset both around every test
 (`tests/conftest.py::_stdlib_output_hooks`). Don't hand-replicate the two calls in a new entry
-point — a source-parity test (`tests/unit/test_config.py`) fails if you do. Full precedence
+point — a source-parity test (`tests/unit/test_config.py`) fails if you do. `PIPECAT_HUB_DATABASE_URL` can hold a password: `StorageConfig` keeps it as a
+`SecretStr`, and only `describe_database()` may be shown. Full precedence
 details and the Windows lookup path: `docs/configuration.md`'s "Config precedence"
 section (the variable table sits just above it).
+
+`PIPECAT_HUB_DATABASE_URL` is the one key that a project cannot set: `load_cwd_dotenv()` skips it,
+and `load_global_config()` does too when the cwd `.env` named the config file. Both loaders compare
+a key only as `_environment_key()` returns it: Windows ignores the case of variable names. `config_key_spellings()` finds a
+setting in `config.toml` by that rule, for the loader and the writer. A script that must
+use only its own data dir takes its environment from `scratch_env()`, because the data dir alone
+no longer isolates a `refresh`.
+
+## Storage Backends
+
+The default index is Chroma plus SQLite; Postgres is opt-in. `tests/unit/test_postgres_index.py`
+holds the two to the same answers. Its database tests are skipped unless
+`PIPECAT_HUB_TEST_DATABASE_URL` names a server with pgvector (CI provides one), so set it
+when you touch `services/index/`:
+
+```bash
+docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1:5432:5432 pgvector/pgvector:pg18
+export PIPECAT_HUB_TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:5432/postgres
+```
+
+A change to the filters, tokenizer or scoring in `fts.py` or `vector.py` needs the same change in
+`postgres.py` (it takes the filter keys from `vector.py`'s `EXACT_FILTER_KEYS` / `POST_FILTER_KEYS`).
+A change to its tables, or to what they hold, needs a new `_FORMAT`.
+
+Four rules, each enforced in one place:
+
+- What a Postgres build may publish: `cli.py`'s `_settle_sources`, just before `publish()`. Every
+  source is complete at the revision its marker names, or as it is in the live build, or absent
+  with its marker and all other metadata about it (`_FRAMEWORK_PROVENANCE_METADATA_KEYS` lists the
+  framework's), and none is excluded. An interrupted refresh is dropped, never continued. An
+  error, not a count, says that an ingest failed, so an ingester reports every file that it cannot
+  read and every directory that it cannot list, and the docs crawler a text without a page. An empty build goes live too, unless `_only_failures_emptied`, right after it, finds that
+  only failures made it empty; `PostgresServingIndex._latest_reader` alone says that a build
+  without records is no index. An error handler around an index write must let `FatalIndexError`
+  through.
+- One tool call reads one build: `PostgresServingIndex.one_call`, around the whole call in
+  `create_server`. Reads whose results are combined go in `one_state`, which also fails when a
+  caller swallowed the refusal of one of them (`indexed_repos` does). The deprecation map is loaded for the build that the call reads, never cached
+  for the server. A read of a table that all builds share goes through `_BuildReader.shared_rows`,
+  so that it fails once the build is dropped.
+- Searches use at most `_SEARCH_CONNECTIONS` of the pool: `_Snapshot._search`. Add no search read
+  that goes around it.
+- A name in a query never finds an object that another database user put in a schema that both can
+  use: `_configure` sets the search path to `pg_catalog, pg_temp` before any other statement. So
+  write pgvector's schema before each of its names: `{pgvector}.vector`,
+  `OPERATOR({pgvector}.<=>)`. Take that schema only from `_checked_pgvector` (through
+  `_find_pgvector` for the writer and `_live_build` for readers): the owner of the schema or of the
+  extension could put something else under the name, so both must be the hub's own user, a superuser
+  or the owner of the database, or for a reader the owner of `pipecat_hub`. Keep the types of the
+  arguments exactly pgvector's, or an overload by someone who may write to that schema could fit better. The objects of the schema `pipecat_hub` are named with it. The writer
+  uses them only if its own user or a superuser owns the schema and the shared tables
+  (`_refuse_unsafe_objects`, before its first write; a new shared table goes into that check).
+  Readers do not check: they may be another user, and trust the owner of the index.
+
+In `postgres.py`, `_location()` alone decides whether an address is accepted and what is shown of
+it. A message that reaches an MCP client never quotes the driver: use `_unavailable()`, which logs
+what it said.
 
 ## MCP Tools — Multi-Concept Queries
 
@@ -185,7 +243,7 @@ src/pipecat_context_hub/
 │   ├── model_loading.py      # quiet_model_loading — offline-first HF env defaults (serve + CLI)
 │   ├── paths.py              # redact_home / redact_home_in_text (log redaction), shown_path (the one rule for naming a configured path: redact_home + shown) + same_dir / is_inside / resolution_chain / lookup_target (filesystem-identity predicates shared by every deletion, trust and write guard; lookup_target is the config writer's target, walked as the kernel does)
 │   ├── terminal.py           # the output boundary, one enforcement point per kind (leaf, stdlib only at import): echo (human text: escape_controls, every non-printable char but newline/tab) and echo_json (JSON stdout: escape_json, \uXXXX inside strings, value-preserving) are the only click.echo in src/ (pinned by test_terminal); escaped_click_errors behind cli.TerminalSafeGroup (click's own ClickException rendering); install_output_escaping (record class escaping message/exc_text/stack_info on read, a foreign factory's records re-classed; default sys.excepthook wrapped; load_env_layers installs it first); shown flags one configured slug/path as repr + [invalid]
-│   ├── index_lock.py         # refresh.lock (exclusive for refresh; readers hold it shared while opening: refresh_excluded) / serve.lock (shared) advisory flocks; serve_is_running
+│   ├── index_lock.py         # clones.lock (exclusive for every refresh) / refresh.lock (exclusive for a refresh that writes the index in the data dir; readers hold it shared while opening: refresh_excluded) / serve.lock (shared) advisory flocks; serve_is_running
 │   ├── exit_codes.py         # EXIT_INVALID_INPUT (1) / EXIT_INDEX_UNREADY (2) / EXIT_REFRESH_IN_PROGRESS (75), shared by serve, refresh and the CLI queries
 │   ├── staleness.py          # staleness_info (reads the index age, never raises) / annotate_response — index-age footer on tool responses
 │   ├── corpus_hint.py        # indexed_repos / groups_not_indexed (the one "not indexed" predicate, shared with get_hub_status) + corpus_hint / attach_corpus_hint
@@ -198,7 +256,7 @@ src/pipecat_context_hub/
 │   ├── embedding.py          # EmbeddingService
 │   ├── onnx_backend.py       # ONNX Runtime inference (bi-encoder + cross-encoder); repo-id resolution, cache probe
 │   ├── ingest/               # Docs crawler, GitHub ingester, Python AST, TS tree-sitter, taxonomy, version extraction, deprecation map
-│   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, reopening (open_ready_index_store: the one reader open for serve + CLI; open_index_for_export: the same, taking the refresh hold itself, for the dashboard scripts; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
+│   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, postgres (both halves in Postgres, imported only when `PIPECAT_HUB_DATABASE_URL` is set: PostgresIndexStore writes a separate build and `publish()` makes it live, PostgresServingIndex reads the live build, one for each tool call; the build's metadata names its deprecation map, `StorageConfig.deprecation_map_for`), reopening (open_serving_index / open_index_for_reading: pick the storage for serve / for the CLI and dashboard scripts; open_ready_index_store: the one reader open for serve + CLI; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
 │   └── retrieval/            # HybridRetriever, decompose, rerank, rerank_window (best_window: the one choice of the text that the cross-encoder scores), evidence
 └── server/
     ├── main.py               # MCP server setup (_SERVER_VERSION here; INSTRUCTIONS_CLIENT_WINDOW / INSTRUCTIONS_TRUST_PHRASES guard the 4096-char instructions window)
@@ -224,7 +282,7 @@ dashboard/
     └── extract_dashboard.py  # Index stats → dashboard_data.json
 ```
 
-Entries an ingest walk discovers inside a cloned repo (files and directories under the clone root) are filtered with `is_plain_file` / `is_plain_dir` (`services/ingest/ingest_filters.py`), never `Path.is_file` / `is_dir` / `exists`: a committed symlink can point outside the clone, and those calls follow links (and on Python 3.11-3.13 raise `PermissionError` on an untraversable target). Management checks on the clone root itself and `.git` are exempt. Discovery uses `is_plain_*`. The code-file, version-file and `source_ingest.py` read sites additionally keep a `resolve()`-within-root check (plus `is_symlink()` where present) as defense in depth; the taxonomy README and `.py` readers and the README fallback under the clone root rely on `is_plain_file` alone.
+Entries an ingest walk discovers inside a cloned repo (files and directories under the clone root) are filtered with `is_plain_file` / `is_plain_dir` (`services/ingest/ingest_filters.py`), never `Path.is_file` / `is_dir` / `exists`: a committed symlink can point outside the clone, and those calls follow links (and on Python 3.11-3.13 raise `PermissionError` on an untraversable target). Management checks on the clone root itself and `.git` are exempt. Discovery uses `is_plain_*`, and lists directories only with `list_dir` / `walk` from the same module, never `rglob`, `glob` or `iterdir`: those leave out a directory that they cannot list, or abort the refresh, and an ingester has to report it, and an entry that it cannot look at, as an error of the repo (`unlisted_errors`). `list_dir` and `walk` leave out `.git` at every depth. The code-file, version-file and `source_ingest.py` read sites additionally keep a `resolve()`-within-root check (plus `is_symlink()` where present) as defense in depth; the taxonomy README and `.py` readers and the README fallback under the clone root rely on `is_plain_file` alone.
 
 ## Typer Bridge (`pipecat context-hub`)
 

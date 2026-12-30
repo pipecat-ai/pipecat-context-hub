@@ -42,6 +42,19 @@
   arbitrary local-attacker isolation. Revisit when Chroma exposes descriptor-
   relative/open-by-handle support or when the vector backend is replaced.
 
+## Postgres as an option (2026-12-28)
+
+`PIPECAT_HUB_DATABASE_URL` moves the whole index, vectors and keywords, to Postgres with
+pgvector. ChromaDB with SQLite stays the default, because it needs no server. Decisions
+made there, measured on the default corpus of 28,392 records:
+
+- **No approximate vector index.** An HNSW index lost matches when a search was filtered.
+  Comparing every vector takes about 30 ms at this size.
+- **BM25 in SQL, with FTS5's tokenizer.** Postgres's own `ts_rank` gave the same first
+  20 results in at most 12 of 56 test queries; repeating FTS5's formula gives them in all 56.
+- **One set of tables for each refresh**, replaced in one step, so searches continue during a
+  refresh and never see half of one.
+
 ## v1 Considerations
 
 If v1 needs lighter packaging or higher throughput, consider:

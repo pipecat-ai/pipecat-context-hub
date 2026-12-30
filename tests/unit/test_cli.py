@@ -2148,6 +2148,30 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         data_dir.mkdir()
         sentinel_file = data_dir / "sentinel.db"
         sentinel_file.write_text("not empty")
+        # They belong to indexes in Postgres, which this reset does not rebuild.
+        postgres_maps = [
+            data_dir / f"deprecation_map_pg_{sha}.json" for sha in ("abcdef1", "2345678")
+        ]
+        for postgres_map in postgres_maps:
+            postgres_map.write_text(f'{{"kept": "{postgres_map.name}"}}')
+        # Never gone for a moment either: a server may be reading them.
+        before = [postgres_map.stat() for postgres_map in postgres_maps]
+        (data_dir / "chroma").mkdir()
+        (data_dir / "chroma" / "old.bin").write_text("old")
+        links = [data_dir / name for name in ("link", "deprecation_map_pg_abc1234.json")]
+        if sys.platform != "win32":
+            # Their target cannot even be looked at. Python 3.14 calls that "not a directory".
+            for link in links:
+                link.symlink_to(tmp_path / "forbidden" / "x")
+            for name in ("is_dir", "is_file"):
+                look = getattr(Path, name)
+
+                def refused(path: Path, look: Any = look, **options: Any) -> bool:
+                    if path in links:
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return bool(look(path, **options))
+
+                monkeypatch.setattr(Path, name, refused)
 
         monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
         monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(data_dir))
@@ -2157,6 +2181,13 @@ class TestResetIndexGlobalConfigInteraction(TestRefreshCommand):
         result = runner.invoke(main, ["refresh", "--reset-index"])
 
         assert result.exit_code == 0, result.output
+        for postgres_map in postgres_maps:
+            assert postgres_map.read_text() == f'{{"kept": "{postgres_map.name}"}}'
+        assert [(m.stat().st_ino, m.stat().st_mtime_ns) for m in postgres_maps] == [
+            (stat.st_ino, stat.st_mtime_ns) for stat in before
+        ]
+        assert not (data_dir / "chroma").exists()
+        assert not any(link.is_symlink() for link in links)
         # Config file survives and still loads without error afterward.
         assert config_file.exists()
         load_global_config()
@@ -4604,6 +4635,18 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
         assert resolve_framework_version(fake_store) == "1.5.0"
 
 
+class TestRepoMetadataKeys:
+    def test_each_key_names_its_repo(self) -> None:
+        slug = "Org/repo.name_1"
+        marker = cli_module._repo_sha_key(slug)
+        for key in (marker, *cli_module._repo_reingest_flag_keys(slug)):
+            assert cli_module._repo_slug_of_key(key) == slug
+            assert cli_module._repo_slug_of_sha_key(key) == (slug if key == marker else None)
+        for key in (cli_module._DOCS_HASH_KEY, "framework_version", "repo:", "repo:x", ""):
+            assert cli_module._repo_slug_of_key(key) is None
+            assert cli_module._repo_slug_of_sha_key(key) is None
+
+
 class TestPruneEnabledValues:
     """`_OPT_IN_ENABLED_VALUES` frozenset exactness and `_prune_enabled()`
     env-var parsing (dev plan docs/dev_plans/20260807-feature-global-config-toml.md,
@@ -5897,12 +5940,12 @@ class TestRefreshLostVectorCollection:
             store.set_metadata(key, value)
         store.close()
 
-        store = _open_index_store_or_exit(HubConfig(), logging.getLogger("test"), rebuild=True)
+        reopened = _open_index_store_or_exit(HubConfig(), logging.getLogger("test"), rebuild=True)
         try:
-            assert store.vector_empty
-            assert store.get_all_metadata() == written
+            assert reopened.vector_empty
+            assert reopened.get_all_metadata() == written
         finally:
-            store.close()
+            reopened.close()
 
     def test_distrust_skip_markers_flags_repos_and_drops_docs_hash(self, tmp_path):
         """M2/M3: commit markers (how cleanup and the tainted purge find repos)
@@ -7276,7 +7319,7 @@ class TestEnvProvenanceCarrier:
             calls.append("cwd")
             return {}
 
-        def _global() -> dict[str, str]:
+        def _global(**_: object) -> dict[str, str]:
             calls.append("global")
             return {}
 

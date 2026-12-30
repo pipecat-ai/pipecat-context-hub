@@ -23,7 +23,14 @@ executable permissions.
 
 ## Readiness and preferences
 
-1. Resolve the configured index directory without creating it: honour
+1. First check whether the index is in Postgres: it is when
+   `PIPECAT_HUB_DATABASE_URL` is set and not blank, in the environment or in
+   `config.toml` (the file that `PIPECAT_HUB_CONFIG_FILE` names, otherwise
+   `~/.config/pipecat-context-hub/config.toml`). Its value can hold a password:
+   test only for its presence, and never print the value or that line of the file.
+   When it is set, skip the check of the index files below, which are absent or
+   describe another index, and run CLI `status`: that alone decides.
+   Otherwise resolve the configured index directory without creating it: honour
    `PIPECAT_HUB_DATA_DIR` when set, otherwise use `~/.pipecat-context-hub`.
    Inspect only path existence and file types. If the directory or either
    required database (`chroma/chroma.sqlite3` and `metadata.db`) is absent, do

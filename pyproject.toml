@@ -89,7 +89,12 @@ Changelog = "https://github.com/pipecat-ai/pipecat-context-hub/blob/main/CHANGEL
 Documentation = "https://docs.pipecat.ai/api-reference/context-hub"
 
 [project.optional-dependencies]
+# Index storage in Postgres (`PIPECAT_HUB_DATABASE_URL`).
+# psycopg sets no floor for its pool, whose `check` came in 3.2.
+postgres = ["psycopg[binary,pool]>=3.2,<4.0", "psycopg-pool>=3.2,<4.0"]
 dev = [
+    "psycopg[binary,pool]>=3.2,<4.0",
+    "psycopg-pool>=3.2,<4.0",
     "pytest>=9.0.3,<10.0",
     "pytest-asyncio>=1.0,<2.0",
     "mypy>=1.10,<2.0",

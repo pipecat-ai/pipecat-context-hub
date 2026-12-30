@@ -422,6 +422,7 @@ class TestSlugGrammar:
             "services/retrieval/rerank.py": 2,
             "services/retrieval/rerank_window.py": 3,  # query, label and chunk text
             "shared/config.py": 1,  # PIPECAT_HUB_RERANKER_ENABLED flag
+            "shared/env_loading.py": 1,  # environment variable names
             "shared/markdown.py": 3,
             "shared/versioning.py": 2,
         }

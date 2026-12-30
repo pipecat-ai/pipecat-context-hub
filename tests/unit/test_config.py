@@ -741,7 +741,7 @@ class TestDashboardScriptConfigParity:
             calls.append("cwd")
             return {"PIPECAT_HUB_A": "from-dotenv"}
 
-        def _global() -> dict[str, str]:
+        def _global(**_: object) -> dict[str, str]:
             calls.append("global")
             return {"PIPECAT_HUB_B": "from-toml"}
 

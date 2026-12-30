@@ -7,7 +7,6 @@ Concrete implementations are wired together during integration (T8).
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
-from pathlib import Path
 from typing import Any, Protocol
 
 from pipecat_context_hub.shared.types import (
@@ -72,19 +71,22 @@ class IndexReader(Protocol):
 class ServingIndex(IndexReader, Protocol):
     """The read surface ``serve`` exposes to tool handlers.
 
-    Satisfied by ``IndexStore`` and by ``serve``'s reopening handle.
+    Satisfied by ``IndexStore``, by ``serve``'s reopening handle and by
+    ``PostgresServingIndex``.
     """
 
     @property
-    def data_dir(self) -> Path:
-        """Path to the index data directory."""
+    def location(self) -> str:
+        """Where the index is, for ``get_hub_status``: its directory, or the address of
+        its database without the user and the password."""
         ...
 
     def one_state(self) -> AbstractContextManager[object]:
         """Hold the index for several synchronous reads whose results are combined.
 
         They all come from one state of it, or the block raises
-        ``IndexUnavailableError``. A search uses :meth:`snapshot` instead.
+        ``IndexUnavailableError``, also where the caller has swallowed the refusal of a
+        read. A search uses :meth:`snapshot` instead.
         """
         ...
 
@@ -106,12 +108,33 @@ class ServingIndex(IndexReader, Protocol):
         ...
 
 
-class FatalIndexError(RuntimeError):
-    """The on-disk index is unsafe to keep using (incompatible or corrupt).
+class ManagedIndex(ServingIndex, Protocol):
+    """A :class:`ServingIndex` whose lifetime ``serve`` manages."""
 
-    Raised by an ``IndexWriter`` (or on open). Ingesters must re-raise it
-    rather than record it as one more per-source error, so a refresh stops
-    instead of writing every remaining source into a damaged index.
+    def one_call(self) -> AbstractContextManager[object]:
+        """Surround a whole tool call, so that all its reads come from one index if this
+        storage can keep the old one. If not, it does nothing."""
+        ...
+
+    def open_now(self) -> None:
+        """Make the index ready, or raise ``IndexUnavailableError`` with the reason."""
+        ...
+
+    def unavailable_reason(self) -> str | None:
+        """Why a tool call cannot be answered now, or None."""
+        ...
+
+    def close(self, wait_secs: float = 0.0) -> bool:
+        """Close, waiting at most *wait_secs* for reads. False if some still run."""
+        ...
+
+
+class FatalIndexError(RuntimeError):
+    """The index is unsafe to keep using (incompatible or corrupt), or its database is lost.
+
+    Raised by any use of an ``IndexWriter`` (or on open). Ingesters and ``refresh`` must
+    re-raise it rather than record it as one more per-source error, so a refresh stops
+    instead of going on to every remaining source.
     """
 
 

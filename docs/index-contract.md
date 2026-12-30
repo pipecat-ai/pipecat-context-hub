@@ -10,6 +10,10 @@ and HNSW safety metadata; semantic paths additionally open ChromaDB. Importing t
 or shelling out to `status` is still too slow to run on every invocation of
 another tool, so the direct metadata contract remains useful.
 
+> This applies to the default storage. With `PIPECAT_HUB_DATABASE_URL` set, the index is
+> in Postgres and `metadata.db` is missing or describes an older, separate index; use
+> `status` instead.
+
 The `index_metadata` table in `<data dir>/metadata.db` is therefore a **published
 read contract**. Read it directly, read-only, with the standard library:
 

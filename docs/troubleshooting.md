@@ -5,7 +5,9 @@ Part of the [Pipecat Context Hub README](README.md).
 - **Empty results** — run `uvx pipecat-ai-context-hub refresh` to populate the index
 - **Stale results** — run `uvx pipecat-ai-context-hub refresh --force` to re-ingest from latest upstream
 - **Index corruption** — run `uvx pipecat-ai-context-hub refresh --force --reset-index` to wipe and rebuild.
-  Only the data directory is removed: your machine-global
+  With Postgres storage no file is deleted: the new index is built beside the one in use and
+  then replaces it. Otherwise only the data directory is removed, except for the lists of
+  deprecated APIs that belong to indexes in Postgres (`deprecation_map_pg_*.json`): your machine-global
   `~/.config/pipecat-context-hub/config.toml` and any project `.env` are
   preserved, and the reset aborts with an error rather than deleting a
   `PIPECAT_HUB_DATA_DIR` that happens to contain either one — including the
@@ -31,13 +33,18 @@ Part of the [Pipecat Context Hub README](README.md).
   threshold in GB, and an unparsable, negative, or non-finite value, or one
   too large to convert to bytes (e.g. `1e300`), silently falls back to the
   5 GB default; with
-  `--reset-index` the check runs after the delete has freed the space.
+  `--reset-index` the check runs after the delete has freed the space, except with
+  Postgres storage, where no files are deleted and it runs first.
   `PIPECAT_HUB_MIN_FREE_GB` is invocation-scoped like `PIPECAT_HUB_PRUNE`: set
   it in the environment, not `config.toml`, which is why it is not in the
   Environment Variables table in `configuration.md`; below it, `refresh` exits **1**) and
   takes an exclusive `refresh.lock` (a sibling file of the data dir,
   `<dirname>.refresh.lock`, e.g. `~/.pipecat-context-hub.refresh.lock`, so `--reset-index` can't delete
   it), so two refreshes can't interleave writes to the same Chroma HNSW files.
+  A second lock, `<dirname>.clones.lock`, covers the repo clones. With Postgres storage a
+  `refresh` takes only that one, so readers of an index in the data dir are not stopped.
+  Both files are beside the data dir, so two containers that share only its volume do not share
+  them: never run their refreshes at the same time.
   Locking is best-effort: if the lock file is a symlink, not a regular file,
   has other hard links, or belongs to another user, it is not used and the
   command logs `Lock file … continuing without a lock` and proceeds unlocked
@@ -52,7 +59,8 @@ Part of the [Pipecat Context Hub README](README.md).
   rebuilding when any index file (keyword database, vector directory or
   deprecation map) survives its delete (on Windows, a running
   `serve` holds them open: stop it, then retry).
-  **While a refresh runs, nothing reads the index:** `serve` answers every tool
+  **While a refresh runs, nothing reads an index in the data directory** (one in
+  Postgres stays readable): `serve` answers every tool
   call with an error saying "retry in 60-120 seconds" (a `serve` started
   mid-refresh still connects, with the index unopened), and one-shot CLI
   queries exit **75** (`EX_TEMPFAIL`) with the same message on stderr. Readers
@@ -157,6 +165,55 @@ Part of the [Pipecat Context Hub README](README.md).
   failed clone (for a private repo, see "Private repos" in
   [configuration.md](configuration.md)).
 
+## Index in Postgres (`PIPECAT_HUB_DATABASE_URL`)
+
+Setup is in [the configuration guide](configuration.md#keeping-the-index-in-postgres).
+
+- **`the Postgres driver cannot be loaded`** — install the hub with its `postgres`
+  extra: `uv tool install "pipecat-ai-context-hub[postgres]"`.
+- **`is not a valid Postgres address`** — it has to look like
+  `postgresql://user:password@host:5432/database`. Percent-encode special characters, in the
+  password and in the options after `?`.
+- **`Ignoring PIPECAT_HUB_DATABASE_URL from .env`** — a project cannot choose the database. Set
+  the variable in the environment or in your own `config.toml`.
+- **`The index database at … cannot be used right now`** — what Postgres said is in the hub's
+  log (stderr), on the line `The index database at … reported`. It is not in the answer to an MCP
+  client, because it can name the user and the server. A running `serve` recovers by itself once
+  the database is back.
+- **`does not write to the database at …`** — the schema `pipecat_hub`, or a table in
+  it, belongs to another database user. If that user is yours, run `refresh` as that user. If not,
+  have an administrator look at who made it, and drop the schema; the next `refresh` builds the
+  index anew. The reason is in [the configuration guide](configuration.md#keeping-the-index-in-postgres).
+- **`does not use pgvector in the database at …`** — the pgvector extension, or the schema that
+  holds it, belongs to a user that the hub does not trust. Its log names that user. What to do is in
+  [the configuration guide](configuration.md#keeping-the-index-in-postgres), under "pgvector has to
+  be in trusted hands".
+- **`The index database at … stopped working during the refresh`** — the index in use is
+  unchanged. Run `refresh` again; it starts from the beginning.
+- **`stopped working at the end of the refresh`** — the connection was lost while the new index
+  went live, so the hub cannot know whether it did. `pipecat-context-hub status` shows which index
+  is in use. Both are complete; run `refresh` again to be sure that it is the new one.
+- **`Leaving … out of the index`** — the settings exclude what the index had of that repo, or they
+  exclude a tag that its clone does not have (deleted upstream, or the clone is gone). If the repo
+  could not be fetched, the next `refresh` that can fetch it decides again. Name a commit in
+  `PIPECAT_HUB_TAINTED_REFS` instead of a tag to avoid the second case.
+- **`The index database took too long to answer`** — one read ran into the limit of 8 seconds, or
+  into the `statement_timeout` you set, or a whole search took more than 15 seconds. Search for fewer or less common words, or check the load
+  of the server.
+- **`An old copy of the index could not be deleted yet`** — this does not stop the `refresh`.
+  Something still reads that copy, and the next `refresh` deletes it.
+- **`may not read the index at …`** — the user in the address lacks rights on the tables,
+  often after a `refresh` created new ones, or on the schema that holds pgvector. See the grants in the configuration guide.
+- **`holds no index yet`** — run `refresh` with the variable set. An index in the data
+  directory is not copied. It also says this after a `refresh` removed the last source.
+- **The docs or a repo are missing after `refresh --reset-index`** — a reset starts from nothing
+  and publishes what it could fetch. Run a plain `refresh` to fetch the rest.
+- **`needs the pgvector extension`** — install pgvector on the server, then run
+  `CREATE EXTENSION vector` in that database as an administrator.
+- **``Another `refresh` is already writing to …``** — a refresh is running, perhaps on another
+  machine. Wait for it to finish. If none is, check that the address is not a pooler in
+  transaction mode, which can keep the lock of a `refresh` that has ended.
+
 ## HTTP server (`serve --transport http`)
 
 The options and limits are in [the command-line guide](cli.md#serving-over-http).
@@ -231,7 +288,8 @@ Variables table, and is ignored when set *inside* `config.toml` (honouring it
 from within the file it locates would be circular). A `~`-rooted value is
 expanded; a value that isn't a usable path is ignored with a warning and **no**
 config file is loaded — the hub will not quietly fall back to the default
-location when you asked for a specific file. Setting it to an *empty* value
+location when you asked for a specific file. If a project's `.env` sets it, the file it names
+cannot set `PIPECAT_HUB_DATABASE_URL`. Setting it to an *empty* value
 (`PIPECAT_HUB_CONFIG_FILE=`) is treated the same way: it disables the lookup
 for that invocation (warning, no config loaded). Unset the variable entirely
 to go back to the default location. `pipecat-context-hub repos add|remove|list`

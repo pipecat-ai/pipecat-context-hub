@@ -4,7 +4,9 @@ Precedence (highest to lowest): real environment variables > cwd ``.env`` >
 ``~/.config/pipecat-context-hub/config.toml`` > :class:`HubConfig` field
 defaults. Both loaders in this module follow the same first-writer-wins
 pattern: a key already present in ``os.environ`` (from a real env var, or
-from an earlier loader call) is never overwritten.
+from an earlier loader call) is never overwritten. One key is the exception:
+``PIPECAT_HUB_DATABASE_URL`` is never taken from a project (see
+:func:`_warn_project_database_url`).
 
 Every entry point that constructs ``StorageConfig``/``HubConfig`` — the CLI
 group callback, the dashboard scripts, and ``scripts/smoke_check_removals.py``
@@ -20,10 +22,12 @@ import logging
 import os
 import stat
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Final, Literal
 
 from pipecat_context_hub.shared.env_keys import (
+    DATABASE_URL_ENV,
     EXTRA_REPOS_ENV,
     TAINTED_REFS_ENV,
     TAINTED_REPOS_ENV,
@@ -100,6 +104,10 @@ SHADOWING_LAYERS: Final[frozenset[str]] = frozenset({LAYER_ENV, LAYER_DOTENV})
 # reference these constants instead of re-hardcoding the same literals — the
 # same single-source-of-truth rule PRUNE_ENV_VAR/DEBUG_PROBE_ENV_VAR follow.
 _CONFIG_FILE_ENV_VAR = "PIPECAT_HUB_CONFIG_FILE"
+# The value of the variable above, if a project's .env set it. In the environment, so that
+# a later load and a child process know it too. Without the prefix of our settings, so
+# that neither a .env nor a config file can set it.
+_PROJECT_CONFIG_FILE_ENV_VAR = "_PIPECAT_CONTEXT_HUB_PROJECT_CONFIG_FILE"
 _DATA_DIR_ENV_VAR = "PIPECAT_HUB_DATA_DIR"
 
 # Keys that look like PIPECAT_HUB_* but must never be set from config.toml,
@@ -132,6 +140,7 @@ _INVOCATION_SCOPED_KEYS = frozenset(
 # written for a newer hub version forward-compatible with an older binary.
 _KNOWN_KEYS = frozenset(
     {
+        DATABASE_URL_ENV,
         _DATA_DIR_ENV_VAR,
         EXTRA_REPOS_ENV,
         "PIPECAT_HUB_FRAMEWORK_VERSION",
@@ -160,6 +169,34 @@ _EXCLUSION_KEYS = frozenset(EXCLUSION_FOLDS)
 # Scalar TOML value types accepted as-is (coerced via str()) or as elements
 # of a homogeneous array.
 _SCALAR_TYPES = (str, int, float, bool)
+
+
+# Windows ignores the case of variable names, and ``os.environ`` upper-cases them there.
+_ENV_IGNORES_CASE = os.name == "nt"
+
+
+def _environment_key(name: str) -> str:
+    """*name* as ``os.environ`` stores it.
+
+    Both loaders compare only this form. Otherwise, on Windows, a differently cased key
+    would pass every check on its name and still set the variable.
+    """
+    return name.upper() if _ENV_IGNORES_CASE else name
+
+
+def _warn_project_database_url(source: str) -> None:
+    """Say that the database address in *source* is not used. Never shows the address.
+
+    A project's files can come from anyone, and the address decides where the Postgres
+    driver connects. It can name a server and leave the password out, and the driver
+    then sends that server the user's own, from ``~/.pgpass`` or ``PGPASSWORD``.
+    """
+    _module_logger.warning(
+        "Ignoring %s from %s: a project cannot choose the index database. "
+        "Set it as an environment variable or in your own config.toml",
+        DATABASE_URL_ENV,
+        source,
+    )
 
 
 def load_cwd_dotenv() -> dict[str, str]:
@@ -191,7 +228,8 @@ def load_cwd_dotenv() -> dict[str, str]:
     applied at the file level rather than the per-key level — no warning is
     emitted for a skipped non-prefixed key, since the overwhelming majority of
     keys in a real-world ``.env`` are for other tools, and warning on every one
-    would be noise on the common case.
+    would be noise on the common case. ``PIPECAT_HUB_DATABASE_URL`` is skipped
+    too, with a warning.
 
     Never raises — neither the cwd lookup nor the file read. ``Path.cwd()`` is
     not infallible — it raises
@@ -237,7 +275,7 @@ def load_cwd_dotenv() -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         key, _, value = line.partition("=")
-        key = key.strip()
+        key = _environment_key(key.strip())
         if not key:
             continue
         # Allowlist by prefix, not by key: a cwd `.env` is a shared, multi-tool
@@ -256,6 +294,10 @@ def load_cwd_dotenv() -> dict[str, str]:
             idx = value.find(" #")
             if idx != -1:
                 value = value[:idx].rstrip()
+        if key == DATABASE_URL_ENV:
+            if value.strip() and key not in os.environ:
+                _warn_project_database_url(".env")
+            continue
         if key not in os.environ:
             try:
                 os.environ[key] = value
@@ -272,7 +314,31 @@ def load_cwd_dotenv() -> dict[str, str]:
                 )
             else:
                 applied[key] = value
+                if key == _CONFIG_FILE_ENV_VAR:
+                    os.environ[_PROJECT_CONFIG_FILE_ENV_VAR] = value
     return applied
+
+
+def _project_chose_config_file() -> bool:
+    chosen = os.environ.get(_CONFIG_FILE_ENV_VAR)
+    return chosen is not None and chosen == os.environ.get(_PROJECT_CONFIG_FILE_ENV_VAR)
+
+
+def scratch_env(data_dir: Path) -> dict[str, str]:
+    """This process's environment, for a hub command that must use only *data_dir*.
+
+    For scripts and benchmarks that run ``refresh`` on a throwaway directory. The
+    directory alone does not isolate them: a database address, from the environment or
+    from ``config.toml``, would send the ``refresh`` to the operator's index in Postgres.
+    ``config.toml`` has to be switched off for that, because a blank value does not
+    outrank it.
+    """
+    return {
+        **os.environ,
+        _DATA_DIR_ENV_VAR: str(data_dir),
+        DATABASE_URL_ENV: "",
+        _CONFIG_FILE_ENV_VAR: "",
+    }
 
 
 def resolve_global_config_path() -> Path | None:
@@ -1056,16 +1122,38 @@ def check_config_write_target(path: Path) -> None:
         raise ConfigNotTrusted(refusal, logged=True)
 
 
+def config_key_spellings(names: Iterable[str]) -> dict[str, str]:
+    """The top-level keys *names* of a config file: each setting, and how the file spells it.
+
+    The one rule by which the loader and the writer find a setting in the file. On
+    Windows, where a file can hold one setting in two spellings, the first one counts.
+    """
+    spellings: dict[str, str] = {}
+    for name in names:
+        key = _environment_key(name)
+        spellings.setdefault(key if key.startswith(_ENV_PREFIX) else name, name)
+    return spellings
+
+
 def parse_global_config(path: Path) -> dict[str, object]:
     """Read ``path`` via :func:`read_trusted_config` and parse it as TOML.
 
+    Settings are named as the environment names them (:func:`config_key_spellings`).
     A missing file yields ``{}``. :class:`ConfigNotTrusted` propagates;
     invalid TOML raises ``tomllib.TOMLDecodeError`` unwrapped.
     """
     text = read_trusted_config(path)
     if text is None:
         return {}
-    return tomllib.loads(text)
+    data = tomllib.loads(text)
+    spellings = config_key_spellings(data)
+    for name in data.keys() - set(spellings.values()):
+        _module_logger.warning(
+            "config.toml key %r repeats a setting that is already there in another spelling; "
+            "skipping",
+            name,
+        )
+    return {key: data[name] for key, name in spellings.items()}
 
 
 def load_global_config() -> dict[str, str]:
@@ -1075,6 +1163,9 @@ def load_global_config() -> dict[str, str]:
     same as `load_cwd_dotenv`). A missing file returns silently. Malformed or
     unreadable files log a warning and never raise. Returns the keys actually
     set, mapped to the value set.
+
+    A file that a cwd ``.env`` named is no more trusted than that ``.env``, so it
+    cannot set the database address either.
     """
     applied: dict[str, str] = {}
     config_path = resolve_global_config_path()
@@ -1112,7 +1203,7 @@ def load_global_config() -> dict[str, str]:
                 # their settings went missing — so name the nested
                 # PIPECAT_HUB_* keys explicitly. This is a likely first-attempt
                 # TOML mistake (section headers are the format's idiom).
-                nested = sorted(k for k in value if k.startswith(_ENV_PREFIX))
+                nested = sorted(k for k in value if _environment_key(k).startswith(_ENV_PREFIX))
                 if nested:
                     _module_logger.warning(
                         "config.toml table %r is not read; %s must be top-level "
@@ -1218,6 +1309,10 @@ def load_global_config() -> dict[str, str]:
                         "will not apply this run",
                         key,
                     )
+            continue
+
+        if key == DATABASE_URL_ENV and _project_chose_config_file():
+            _warn_project_database_url("the config file that .env names")
             continue
 
         coerced = _coerce_config_value(key, value, warn=True)

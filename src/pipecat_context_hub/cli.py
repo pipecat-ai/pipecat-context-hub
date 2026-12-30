@@ -17,11 +17,11 @@ import os
 import shutil
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import click
 
@@ -34,6 +34,7 @@ from pipecat_context_hub.shared.config import HubConfig, ServerConfig
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.repo_access import clone_failure_message
 from pipecat_context_hub.shared.index_lock import (
+    CLONES_LOCK,
     REFRESH_LOCK,
     SERVE_LOCK,
     IndexLock,
@@ -65,6 +66,8 @@ from pipecat_context_hub.shared.versioning import (
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from pipecat_context_hub.server.http_transport import ShutdownSignals
+    from pipecat_context_hub.services.index.postgres import PostgresIndexStore
+    from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
     from pipecat_context_hub.services.index.store import IndexStore
     from pipecat_context_hub.services.ingest.github_ingest import TagNotFoundError
     from pipecat_context_hub.shared.types import ChunkedRecord
@@ -74,10 +77,11 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 # renderer and the producers cannot drift.
 _MISSING_SENTINEL = "\u2014"
 
-# Metadata keys describing the framework repo's version provenance. Cleared
-# together whenever the framework repo's records are purged, replaced, or
-# fail to re-ingest \u2014 centralised so the three call sites that clear them
-# (`_delete_repo_index_data` and two branches in `refresh`) can't drift.
+# Every metadata key that describes the framework repo's records: its version
+# provenance, and in Postgres the deprecation map built from it. Cleared
+# together whenever those records are purged, replaced, or fail to re-ingest
+# \u2014 centralised so the call sites that clear them (`_delete_repo_index_data`,
+# `_settle_sources` and two branches in `refresh`) can't drift.
 _FRAMEWORK_PROVENANCE_METADATA_KEYS: tuple[str, ...] = (
     "framework_version",
     "indexed_framework_version",
@@ -96,9 +100,19 @@ def _framework_pin_not_found(fw_version: str, exc: TagNotFoundError) -> click.Cl
 _module_logger = logging.getLogger(__name__)
 
 
+def _log_index_failure(config: HubConfig, logger: logging.Logger, exc: Exception) -> None:
+    """Log why the index cannot be used, without the user's home directory.
+
+    A database that cannot be reached is not a bug in the hub, so there is no hint to
+    report one with Postgres storage.
+    """
+    hint = "" if config.storage.database_url is not None else f" {bug_report_hint()}"
+    logger.error("%s%s", redact_home_in_text(str(exc)), hint)
+
+
 def _open_index_store_or_exit(
-    config: HubConfig, logger: logging.Logger, *, rebuild: bool
-) -> IndexStore:
+    config: HubConfig, logger: logging.Logger, *, rebuild: bool, reset: bool = False
+) -> IndexStore | PostgresIndexStore:
     """Open the on-disk index store, or exit with `EXIT_INDEX_UNREADY`.
 
     Shared by both `refresh` call sites (pre-`--reset-index` fail-fast path
@@ -107,13 +121,25 @@ def _open_index_store_or_exit(
     *rebuild* is ``--force``: only then may a lost vector collection beside a
     populated keyword index be recreated (see :class:`IndexStore`). A lost
     keyword half beside vector records is refused either way.
+
+    With Postgres storage neither applies; *reset* starts from an empty build,
+    and the live one keeps serving until the new one is published.
     """
     from pipecat_context_hub.services.index.store import IndexStore
 
     try:
+        if config.storage.database_url is not None:
+            from pipecat_context_hub.services.index.reopening import load_postgres_backend
+
+            pg_store: PostgresIndexStore = load_postgres_backend().PostgresIndexStore(
+                config.storage, reset=reset
+            )
+            return pg_store
         # recover=True: refresh holds the exclusive refresh lock, so it alone
         # may repair an interrupted compaction while opening.
         return IndexStore(config.storage, recover=True, create=True, rebuild=rebuild)
+    except RefreshInProgressError as exc:  # another machine is writing to the database
+        raise _RefreshLockBusy(str(exc)) from exc
     except (FatalIndexError, IndexUnavailableError) as exc:
         # A pre-1.0 Chroma dir or a corrupt graph (IncompatibleIndexFormatError),
         # an interrupted compaction the open could not restore
@@ -122,9 +148,7 @@ def _open_index_store_or_exit(
         # collection (MissingVectorCollectionError, raised before the vector
         # half is touched), or, even with --force, a lost keyword half beside
         # vector records (LostKeywordIndexError: the reset remedy).
-        # exc.__str__ embeds the absolute path; redact for
-        # front-door parity with the serve / cli_query error sites.
-        logger.error("%s %s", redact_home_in_text(str(exc)), bug_report_hint())
+        _log_index_failure(config, logger, exc)
         raise SystemExit(EXIT_INDEX_UNREADY) from exc
 
 
@@ -132,17 +156,25 @@ def _open_index_store_or_exit(
 # it fetched. Built and parsed only through these, so the skip shortcut, the
 # stale-repo cleanup and `_distrust_skip_markers` agree on their shape.
 _DOCS_HASH_KEY = "docs:content_hash"
+# Says for the docs what `_repo_vector_empty_key` says for a repo.
+_DOCS_REINGEST_KEY = "docs:reingest"
 
 
 def _repo_sha_key(slug: str) -> str:
     return f"repo:{slug}:commit_sha"
 
 
+def _repo_slug_of_key(key: str) -> str | None:
+    """The repo that any of the keys below or above is about, or None for another key."""
+    kind, _, rest = key.partition(":")
+    slug, _, _ = rest.rpartition(":")
+    return slug if kind == "repo" and slug else None
+
+
 def _repo_slug_of_sha_key(key: str) -> str | None:
     """The repo a :func:`_repo_sha_key` key names, or None for any other key."""
-    if key.startswith("repo:") and key.endswith(":commit_sha"):
-        return key[len("repo:") : -len(":commit_sha")]
-    return None
+    slug = _repo_slug_of_key(key)
+    return slug if slug is not None and key == _repo_sha_key(slug) else None
 
 
 def _repo_delete_pending_key(slug: str) -> str:
@@ -158,6 +190,9 @@ def _repo_delete_pending_key(slug: str) -> str:
 
 
 def _repo_vector_empty_key(slug: str) -> str:
+    """Flag: re-ingest ``slug`` even at the commit that its marker names. Set when the
+    vector half opened empty, and when an ingest failed and the live records were put
+    back (`_settle_sources`)."""
     return f"repo:{slug}:vector_empty"
 
 
@@ -167,7 +202,103 @@ def _repo_reingest_flag_keys(slug: str) -> tuple[str, str]:
     return _repo_delete_pending_key(slug), _repo_vector_empty_key(slug)
 
 
-def _distrust_skip_markers(index_store: IndexStore) -> None:
+def _is_excluded(config: HubConfig, slug: str, sha: str) -> bool:
+    """Whether local policy excludes the repo *slug*, or its commit *sha*.
+
+    Which commit a tag names is known only from the local clone. Without it, or if it has
+    no such tag, the commit counts as excluded.
+    """
+    from pipecat_context_hub.services.ingest.github_ingest import repo_ref_is_tainted
+    from pipecat_context_hub.services.ingest.source_ingest import _sanitize_slug
+
+    refs = set(config.sources.tainted_refs_by_repo.get(slug, []))
+    clone = config.storage.data_dir / "repos" / _sanitize_slug(slug)
+    return config.sources.is_tainted(slug) or repo_ref_is_tainted(clone, sha, refs)
+
+
+def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
+    """Bring every source of a Postgres build into one of three states.
+
+    - Complete at the revision that its marker names: this run ingested it, or skipped it
+      because the live build has it at that revision.
+    - As it is in the live build, marker included, because this run failed to complete it.
+      A flag makes the next refresh ingest it even if it has not changed: `--force` asked
+      for that, and did not get it.
+    - Absent, with its marker and all other metadata about it: policy or pruning removed
+      it, or it never was complete.
+
+    This is the one rule for what a refresh may publish, so it runs just before
+    ``publish``. No revision that policy excludes is in either of the first two states.
+
+    The build began as a copy of the live one, or empty after ``--reset-index``, which also
+    leaves nothing to go back to. A repo is incomplete while it has its delete-pending
+    flag, set before anything of it is deleted and cleared after an ingest without errors.
+    The docs have no marker from then until such an ingest. So only an error makes a source
+    incomplete, never a count: a repo that has become empty is complete.
+    """
+    from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+
+    counts, metadata = store.get_counts_by_repo(), store.get_all_metadata()
+    live = store.fallback_metadata()
+    repos = {slug for slug in map(_repo_slug_of_key, metadata) if slug is not None}
+    for source in sorted({DOCS_COUNT_KEY, *repos, *counts}):
+        docs = source == DOCS_COUNT_KEY
+        marker = _DOCS_HASH_KEY if docs else _repo_sha_key(source)
+        complete = marker in metadata and _repo_delete_pending_key(source) not in metadata
+        if complete and not _is_excluded(config, source, metadata[marker]):
+            continue
+        from_live = marker in live and not _is_excluded(config, source, live[marker])
+        if from_live:
+            _module_logger.warning(
+                "The index keeps what it had of %s, because this refresh did not complete it",
+                source,
+            )
+        elif complete or marker in live:
+            _module_logger.warning(
+                "Leaving %s out of the index: PIPECAT_HUB_TAINTED_REPOS or "
+                "PIPECAT_HUB_TAINTED_REFS excludes what the index had of it, or names a tag "
+                "that its local clone does not have, so that it cannot be checked. The next "
+                "refresh that can fetch it adds it again if it is not excluded",
+                source,
+            )
+        else:
+            _module_logger.warning(
+                "The index does not have %s, because this refresh did not complete it", source
+            )
+        flags = (_DOCS_REINGEST_KEY,) if docs else _repo_reingest_flag_keys(source)
+        keys = [marker, *flags]
+        if source == _FRAMEWORK_REPO:
+            keys += _FRAMEWORK_PROVENANCE_METADATA_KEYS
+        store.restore(None if docs else source, keys, from_live=from_live)
+        if from_live:
+            store.set_metadata(flags[-1], "1")
+
+
+def _only_failures_emptied(config: HubConfig, store: PostgresIndexStore) -> bool:
+    """Whether a settled build has no records because this run failed, so that the live
+    index must stay.
+
+    That is so if the live index has records of a source that is still wanted, and that this
+    run did not complete. It happens only after ``--reset-index``, because otherwise such a
+    source went back to its live state. A source that failed but has no records there, or
+    that is excluded or no longer configured by now, keeps nothing alive.
+    """
+    if store.get_index_stats()["total"]:
+        return False
+    counts, live = store.live_sources()
+    metadata = store.get_all_metadata()
+    for source in counts:
+        docs = source == DOCS_COUNT_KEY
+        marker = _DOCS_HASH_KEY if docs else _repo_sha_key(source)
+        wanted = docs or source in config.sources.effective_repos
+        # Settled, so each marker that is there vouches for a complete source.
+        failed = wanted and marker in live and marker not in metadata
+        if failed and not _is_excluded(config, source, live[marker]):
+            return True
+    return False
+
+
+def _distrust_skip_markers(index_store: IndexStore | PostgresIndexStore) -> None:
     """Stop every skip marker from vouching for records the vector half lacks.
 
     Called when the vector half opened empty (lost and recreated by
@@ -254,13 +385,30 @@ class _RefreshLockBusy(click.ClickException):
     exit_code = EXIT_REFRESH_IN_PROGRESS
 
 
-def _acquire_refresh_lock_or_exit(data_dir: Path, logger: logging.Logger) -> IndexLock:
-    """Take the exclusive refresh lock, released when the click command ends.
+def _acquire_refresh_lock_or_exit(
+    data_dir: Path, logger: logging.Logger, *, index_in_data_dir: bool = True
+) -> None:
+    """Take the exclusive locks of a refresh, released when the click command ends.
 
-    Two refreshes on one data dir interleave writes to the same Chroma HNSW
-    files. A live `serve` is only warned about, never refused: it is a
+    Every refresh on a data dir works in the same repo clones, so each takes the
+    clones lock. One that also rewrites the index there takes the refresh lock,
+    which makes its readers wait: two of them would interleave writes to the same
+    Chroma HNSW files. *index_in_data_dir* is False with Postgres storage: such a
+    refresh leaves an index in the data dir alone, and must not stop its readers.
+    A live `serve` is only warned about, never refused: it is a
     long-running reader and refresh-while-serving is the normal workflow.
     """
+    clones = IndexLock(data_dir, CLONES_LOCK, exclusive=True)
+    try:
+        clones.acquire()
+    except IndexLockedError as exc:
+        raise _RefreshLockBusy(
+            f"Another `refresh` is already running on {shown_path(data_dir)}. "
+            "Wait for it to finish; both would work in the same repo clones."
+        ) from exc
+    click.get_current_context().call_on_close(clones.release)
+    if not index_in_data_dir:
+        return
     lock = IndexLock(data_dir, REFRESH_LOCK, exclusive=True)
     try:
         # Readers hold this lock shared while they open the index (and probe
@@ -286,7 +434,6 @@ def _acquire_refresh_lock_or_exit(data_dir: Path, logger: logging.Logger) -> Ind
             "answers tool calls with a retry-in-60-120-seconds message meanwhile and "
             "reopens the rebuilt index afterwards."
         )
-    return lock
 
 
 # Values of PIPECAT_HUB_WARMUP that disable pre-warm. Anything else
@@ -440,8 +587,11 @@ def _refuse_unsafe_data_dir(data_dir: Path, resolved_data_dir: Path) -> None:
         )
 
 
-def _delete_local_index_storage(data_dir: Path) -> None:
+def _delete_local_index_storage(data_dir: Path, *, keep: Collection[str] = ()) -> None:
     """Delete the persisted local index directory for a clean rebuild.
+
+    The files in it that *keep* names are never touched, and then the directory
+    stays too.
 
     Defense in depth against a colliding ``PIPECAT_HUB_DATA_DIR`` supplied by
     a real environment variable or cwd ``.env`` (the narrower case of a
@@ -514,7 +664,16 @@ def _delete_local_index_storage(data_dir: Path) -> None:
             "at a directory outside your project (or run from elsewhere), then retry "
             "--reset-index."
         )
-    shutil.rmtree(resolved_data_dir, ignore_errors=True)
+    if keep:
+        for path in [path for path in resolved_data_dir.iterdir() if path.name not in keep]:
+            # The link first: `is_dir` follows it, and raises if it leads somewhere forbidden.
+            if not is_reparse_link(path) and path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+    else:
+        shutil.rmtree(resolved_data_dir, ignore_errors=True)
     if data_dir_was_symlink:
         # See the docstring: the symlink survives, its target does not. Put
         # the target back so `PIPECAT_HUB_DATA_DIR=<symlink>` still resolves
@@ -532,7 +691,9 @@ def _delete_local_index_storage(data_dir: Path) -> None:
             )
 
 
-async def _delete_repo_index_data(index_store: IndexStore, slug: str, meta_key: str) -> bool:
+async def _delete_repo_index_data(
+    index_store: IndexStore | PostgresIndexStore, slug: str, meta_key: str
+) -> bool:
     """Remove every trace of ``slug`` from the index: records + bookkeeping.
 
     Shared by every deletion site in ``refresh``'s cleanup pass — tainted
@@ -567,6 +728,8 @@ async def _delete_repo_index_data(index_store: IndexStore, slug: str, meta_key: 
     try:
         index_store.set_metadata(_repo_delete_pending_key(slug), "1")
         await index_store.delete_by_repo(slug)
+    except FatalIndexError:
+        raise
     except Exception:
         _module_logger.exception(
             "Failed to delete index data for %s during cleanup; its stale "
@@ -585,6 +748,8 @@ async def _delete_repo_index_data(index_store: IndexStore, slug: str, meta_key: 
             else repo_keys
         )
         index_store.set_metadata_batch({}, delete_keys=delete_keys)
+    except FatalIndexError:
+        raise
     except Exception:
         _module_logger.exception(
             "Failed to clear bookkeeping metadata for %s after a successful "
@@ -1044,19 +1209,20 @@ def serve(
 
     # Advertise this server so a concurrent `refresh` can warn about it.
     # Best-effort: a lock failure must never stop the server from starting.
-    try:
-        serve_lock = IndexLock(config.storage.data_dir, SERVE_LOCK, exclusive=False)
-        serve_lock.acquire(attempts=5)
-        ctx.call_on_close(serve_lock.release)
-        if signals is not None:
-            atexit.register(serve_lock.release)
-    except (IndexLockedError, OSError):
-        logger.debug("Could not take the serve lock; refresh won't see this server", exc_info=True)
+    # Not with Postgres storage: no refresh of the data dir's index concerns it.
+    if config.storage.database_url is None:
+        try:
+            serve_lock = IndexLock(config.storage.data_dir, SERVE_LOCK, exclusive=False)
+            serve_lock.acquire(attempts=5)
+            ctx.call_on_close(serve_lock.release)
+            if signals is not None:
+                atexit.register(serve_lock.release)
+        except (IndexLockedError, OSError):
+            logger.debug(
+                "Could not take the serve lock; refresh won't see this server", exc_info=True
+            )
 
-    from pipecat_context_hub.services.index.reopening import (
-        ReopeningIndexStore,
-        open_ready_index_store,
-    )
+    from pipecat_context_hub.services.index.reopening import open_serving_index
 
     # Every open, this one included, runs under a shared hold on the refresh
     # lock: a running refresh is rewriting the index files and opening them
@@ -1064,20 +1230,23 @@ def serve(
     # chroma#7510). If one is running, start anyway with the index unopened, so
     # the MCP client connects and its tool calls get a "retry in 60-120
     # seconds" answer instead of a dead server.
-    index_store = ReopeningIndexStore(
-        config.storage.data_dir, lambda: open_ready_index_store(config.storage)
-    )
+    # (Postgres storage has no such limit: a refresh writes a separate build.)
     stats: dict[str, Any] = {}
     deferred_open = False
     try:
-        index_store.open_now()
-        stats = index_store.get_index_stats()
-    except RefreshInProgressError:
-        deferred_open = True
-        logger.warning(
-            "A `refresh` is running; deferring index open until it finishes. "
-            "Tool calls will ask the client to retry in 60-120 seconds."
-        )
+        index_store = open_serving_index(config.storage)
+        try:
+            index_store.open_now()
+            stats = index_store.get_index_stats()
+        except RefreshInProgressError:
+            deferred_open = True
+            logger.warning(
+                "A `refresh` is running; deferring index open until it finishes. "
+                "Tool calls will ask the client to retry in 60-120 seconds."
+            )
+        except BaseException:
+            index_store.close()
+            raise
     except IndexUnavailableError as exc:
         logger.error("%s", exc)
         raise SystemExit(EXIT_INDEX_UNREADY) from exc
@@ -1097,9 +1266,10 @@ def serve(
     counts_by_type = stats.get("counts_by_type", {}) or {}
     counts_repr = ",".join(f"{k}={v}" for k, v in sorted(counts_by_type.items()))
     logger.info(
-        "pipecat-context-hub v%s starting: data_dir=%s total=%d counts_by_type={%s}",
+        "pipecat-context-hub v%s starting: data_dir=%s%s total=%d counts_by_type={%s}",
         _SERVER_VERSION,
         shown_path(config.storage.data_dir),
+        "" if config.storage.database_url is None else f" database={index_store.location}",
         stats.get("total", 0),
         counts_repr or ("(deferred: refresh running)" if deferred_open else "(empty)"),
     )
@@ -1180,28 +1350,38 @@ def serve(
 
         retriever = HybridRetriever(index_store, embedding_svc, cross_encoder=cross_encoder)
 
-        # Load deprecation map from disk if available. A refresh rewrites it
-        # alongside the index, so it is reloaded on every index reopen too.
+        # Load deprecation map from disk if available. A refresh publishes it
+        # alongside the index. The embedded index is reopened after one, which reloads
+        # the map too. An index in Postgres changes at any moment and several calls can
+        # read different builds, so each call loads the map that its own build names.
         from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
 
-        dep_map_path = config.storage.deprecation_map_path
+        def _read_deprecation_map() -> DeprecationMap:
+            path = config.storage.deprecation_map_for(index_store.get_all_metadata)
+            return DeprecationMap.load(path)
 
         def _load_deprecation_map() -> None:
-            retriever.deprecation_map = DeprecationMap.load(dep_map_path)
+            retriever.deprecation_map = _read_deprecation_map()
             if retriever.deprecation_map.load_error:
                 logger.warning(
                     "Deprecation map %s (%s); check_deprecation cannot report "
                     "deprecations until `refresh` rebuilds it",
                     retriever.deprecation_map.load_error,
-                    shown_path(dep_map_path),
+                    shown_path(config.storage.deprecation_map_for(index_store.get_all_metadata)),
                 )
             if retriever.deprecation_map.entries:
                 logger.info(
                     "Loaded deprecation map: %d entries", len(retriever.deprecation_map.entries)
                 )
 
-        _load_deprecation_map()
-        index_store.add_open_listener(_load_deprecation_map)
+        try:
+            _load_deprecation_map()
+        except IndexUnavailableError as exc:
+            logger.error("%s", exc)
+            raise SystemExit(EXIT_INDEX_UNREADY) from exc
+        embedded = config.storage.database_url is None
+        if embedded:
+            cast("ReopeningIndexStore", index_store).add_open_listener(_load_deprecation_map)
 
         idle_tracker = IdleTracker() if signals is None else None
         search_limit = (
@@ -1221,6 +1401,8 @@ def serve(
             configured_repos=configured_repos,
             tainted_repos=tainted_repos,
             search_limit=search_limit,
+            one_call=index_store.one_call,
+            deprecation_map=None if embedded else _read_deprecation_map,
         )
 
         if signals is not None and search_limit is not None and binding is not None:
@@ -1307,7 +1489,8 @@ class _PinPreflightWriter:
 @click.option(
     "--reset-index",
     is_flag=True,
-    help="Delete local index state before rebuilding. Use this when the persisted Chroma index is unhealthy.",
+    help="Rebuild the index from nothing. Use this when the index is unhealthy. Local index "
+    "files are deleted first; an index in Postgres stays in use until the new one is ready.",
 )
 @click.option(
     "--framework-version",
@@ -1381,10 +1564,19 @@ def refresh(
 
     # `--reset-index` is the recovery path for a runaway index that has filled
     # the disk, so it must not be refused for lack of space the delete itself
-    # frees: its check runs after the delete, below.
-    if not reset_index:
+    # frees: its check runs after the delete, below. With Postgres storage it
+    # deletes nothing here, so nothing is freed and the check runs now.
+    if not reset_index or config.storage.database_url is not None:
         _require_free_disk(config.storage.data_dir)
-    _acquire_refresh_lock_or_exit(config.storage.data_dir, logger)
+    _acquire_refresh_lock_or_exit(
+        config.storage.data_dir, logger, index_in_data_dir=config.storage.database_url is None
+    )
+
+    def open_store(*, rebuild: bool, reset: bool = False) -> IndexStore | PostgresIndexStore:
+        """Open the index, and close it however this command ends, before its locks go."""
+        store = _open_index_store_or_exit(config, logger, rebuild=rebuild, reset=reset)
+        ctx.call_on_close(store.close)
+        return store
 
     # Fail fast on an incompatible on-disk index before spending a network
     # round-trip on the framework-pin pre-flight below. Skipped when
@@ -1392,9 +1584,9 @@ def refresh(
     # store after the delete, further down, preserving today's order where
     # the pin pre-flight validates the pin before destroying the existing
     # index (deliberate — see the pre-flight's own comment above).
-    index_store: IndexStore
+    index_store: IndexStore | PostgresIndexStore
     if not reset_index:
-        index_store = _open_index_store_or_exit(config, logger, rebuild=force)
+        index_store = open_store(rebuild=force)
 
     # ----- 0. Validate an explicit framework pin -----
     # Resolve a concrete pin before any indexing work, so a typo costs one
@@ -1422,9 +1614,11 @@ def refresh(
     preflight_recovered_repos: set[str] = set()
     # Captured on success so the main clone loop below can reuse it for the
     # framework repo instead of repeating an identical clone_or_fetch call —
-    # see the reuse site further down. None when the pre-flight didn't run,
-    # didn't complete, or --reset-index will invalidate the checkout anyway.
+    # see the reuse site further down. None when the pre-flight didn't run or
+    # didn't complete.
     preflight_clone_result: CloneResult | None = None
+    # With Postgres storage `--reset-index` deletes nothing in the data dir.
+    reset_deletes_clones = reset_index and config.storage.database_url is None
     if fw_pin_is_concrete and _FRAMEWORK_REPO in config.sources.effective_repos:
         preflight_github = GitHubRepoIngester(config, _PinPreflightWriter())
         try:
@@ -1444,9 +1638,23 @@ def refresh(
             )
         preflight_recovered_repos = set(preflight_github.recovered_repos)
 
-    if reset_index:
+    if reset_index and config.storage.database_url is not None:
+        # The new build replaces the live one even if it lacks sources that failed, unless
+        # failures left it empty; a later plain `refresh` fetches them. The data dir may
+        # also hold an embedded index, which is not this one.
+        logger.warning(
+            "Rebuilding the index from nothing; the live one stays in use until this refresh ends"
+        )
+        force = True
+        index_store = open_store(rebuild=True, reset=True)
+    elif reset_index:
         logger.warning("Deleting local index storage before refresh")
-        _delete_local_index_storage(config.storage.data_dir)
+        # The data dir can also hold the deprecation maps of indexes in Postgres,
+        # which this reset does not rebuild.
+        _delete_local_index_storage(
+            config.storage.data_dir,
+            keep={path.name for path in config.storage.postgres_deprecation_maps},
+        )
         # The delete ignores errors; Windows refuses to delete a file another
         # process (a running `serve`) holds open. Never rebuild over the rest.
         # The deprecation map counts too: a stale one would be served beside
@@ -1464,8 +1672,11 @@ def refresh(
         # Storage was just deleted, so this always opens a fresh index — the
         # IncompatibleIndexFormatError this guards against can't fire here,
         # but the same helper is reused for one open call site either way.
-        index_store = _open_index_store_or_exit(config, logger, rebuild=True)
+        index_store = open_store(rebuild=True)
 
+    postgres = (
+        cast("PostgresIndexStore", index_store) if config.storage.database_url is not None else None
+    )
     if index_store.vector_empty:
         _distrust_skip_markers(index_store)
 
@@ -1505,7 +1716,7 @@ def refresh(
     # deleted `data_dir/repos` (and with it that repaired clone) between the
     # two — the main loop clones from scratch there, so nothing was recovered
     # as far as this run's final state is concerned.
-    if preflight_recovered_repos and not reset_index:
+    if preflight_recovered_repos and not reset_deletes_clones:
         github.recovered_repos.update(preflight_recovered_repos)
 
     @dataclass
@@ -1594,7 +1805,8 @@ def refresh(
         if raw_text is not None:
             content_hash = hashlib.sha256(raw_text.encode()).hexdigest()
             stored_hash = index_store.get_metadata(_DOCS_HASH_KEY)
-            if not force and stored_hash == content_hash:
+            reingest = index_store.get_metadata(_DOCS_REINGEST_KEY) is not None
+            if not force and not reingest and stored_hash == content_hash:
                 logger.info("Docs unchanged (hash=%s…), skipping", content_hash[:8])
                 source_status[docs_key] = {
                     "status": "skipped",
@@ -1613,6 +1825,8 @@ def refresh(
                     # content_type="doc" but carry a repo and belong to that
                     # repo's ingest, which this pass does not re-run.
                     await index_store.delete_by_content_type("doc", without_repo=True)
+                except FatalIndexError:
+                    raise
                 except Exception as exc:
                     all_errors.append(f"Failed to delete stale docs records: {exc}")
                     source_status[docs_key] = {
@@ -1632,6 +1846,8 @@ def refresh(
                     )
                     if not docs_result.errors:
                         index_store.set_metadata(_DOCS_HASH_KEY, content_hash)
+                        if reingest:
+                            index_store.delete_metadata(_DOCS_REINGEST_KEY)
                     source_status[docs_key] = {
                         "status": "error" if docs_result.errors else "updated",
                         "sha": _MISSING_SENTINEL,
@@ -1726,12 +1942,10 @@ def refresh(
                 if (
                     repo_slug == framework_slug
                     and preflight_clone_result is not None
-                    and not reset_index
+                    and not reset_deletes_clones
                 ):
                     # The pre-flight above already cloned/fetched and resolved
-                    # this exact tag; --reset-index invalidates that checkout
-                    # (storage was deleted since), so it only reuses it here
-                    # when the index wasn't reset.
+                    # this exact tag, and the clone is still there.
                     clone = preflight_clone_result
                 else:
                     clone = await asyncio.to_thread(
@@ -1909,6 +2123,8 @@ def refresh(
                 # intact.
                 index_store.set_metadata(_repo_delete_pending_key(repo_slug), "1")
                 await index_store.delete_by_repo(repo_slug)
+            except FatalIndexError:
+                raise
             except Exception as exc:
                 msg = f"Failed to delete stale records for {repo_slug}: {exc}"
                 all_errors.append(msg)
@@ -1974,6 +2190,8 @@ def refresh(
             if repo_has_errors:
                 try:
                     await index_store.delete_by_repo(repo_slug)
+                except FatalIndexError:
+                    raise
                 except Exception:
                     logger.exception(
                         "Failed to purge partial records for %s after ingest errors",
@@ -2065,16 +2283,14 @@ def refresh(
         # ----- 3. Deprecation map -----
         # Built solely from pipecat's machine-readable registry
         # (scripts/deprecations/deprecations.json) — the single source of truth.
-        # It reflects the current checkout, so --framework-version pins it to the
-        # registry as it stood at that tag.
+        # It is read from the checkout of the commit it is labelled with, so
+        # --framework-version pins it to the registry as it stood at that tag.
         from pipecat_context_hub.services.ingest.deprecation_map import (
             REGISTRY_RELATIVE_PATH,
             REMOVALS_RELATIVE_PATH,
             add_removals_from_registry,
             build_deprecation_map_from_registry,
         )
-
-        dep_map_path = config.storage.deprecation_map_path
 
         # Reuse the same record-replacement gate as framework provenance below,
         # so the map and the stamp can never describe different revisions.
@@ -2086,10 +2302,19 @@ def refresh(
             fw_path, fw_sha = prefetched[framework_slug]
             registry_path = fw_path / REGISTRY_RELATIVE_PATH
             try:
+                if framework_slug not in ingested_repos:
+                    # An unchanged repo was not checked out. Another index that uses this
+                    # data dir can have left the clone at another commit, and a new clone
+                    # has no files yet. The version stamp below reads HEAD too.
+                    await asyncio.to_thread(github.checkout_commit, fw_path, fw_sha)
                 dep_map = build_deprecation_map_from_registry(registry_path, commit_sha=fw_sha)
                 # Merge removed symbols (no-op until pipecat ships removals.json).
                 add_removals_from_registry(dep_map, fw_path / REMOVALS_RELATIVE_PATH)
-                dep_map.save(dep_map_path)
+                dep_map.save(
+                    config.storage.deprecation_map_for(
+                        lambda: {"deprecation_map_commit_sha": fw_sha}
+                    )
+                )
             except Exception as exc:
                 # Either the registry was present-but-unreadable/malformed
                 # (corrupt/truncated JSON, I/O error, structurally invalid
@@ -2124,7 +2349,8 @@ def refresh(
             # run, or the swap failed leaving no ``latest`` collection): that stops the refresh, exit 2.
             try:
                 kept = index_store.compact_vector()
-                logger.info("Compacted vector index after forced refresh (%d records)", kept)
+                if postgres is None:  # which has nothing to compact
+                    logger.info("Compacted vector index after forced refresh (%d records)", kept)
             except FatalIndexError:
                 raise
             except Exception:
@@ -2271,6 +2497,14 @@ def refresh(
             metadata_to_set["last_refresh_errored_at"] = now
 
         index_store.set_metadata_batch(metadata_to_set, delete_keys=metadata_to_delete)
+        if postgres is not None:
+            _settle_sources(config, postgres)
+            by_type = postgres.get_index_stats()["counts_by_type"]
+            postgres.set_metadata("content_type_counts", json.dumps(by_type))
+        if postgres is not None and _only_failures_emptied(config, postgres):
+            postgres.discard()
+        else:
+            index_store.publish()
 
         # ----- Summary table -----
         _print_refresh_summary(
@@ -2282,16 +2516,14 @@ def refresh(
             unpruned_repo_count=unpruned_repo_count,
         )
     except FatalIndexError as exc:
-        # Only the post-write HNSW guard (during ingest or compaction) and a
-        # compaction swap that failed leaving no ``latest`` raise this mid-run
-        # (the open-time checks fire in `_open_index_store_or_exit`). The
-        # ingesters re-raise it so a corrupt index stops the refresh instead of
-        # being recorded as one more per-source error while the remaining
-        # sources keep writing into it.
-        logger.error("%s %s", redact_home_in_text(str(exc)), bug_report_hint())
+        # Mid-run, only these raise it: the post-write HNSW guard (during ingest or
+        # compaction), a compaction swap that failed leaving no ``latest``, and with
+        # Postgres storage a database that was lost (the open-time checks fire in
+        # `_open_index_store_or_exit`). The ingesters re-raise it so that the refresh
+        # stops, instead of recording one more per-source error and going on to the
+        # remaining sources.
+        _log_index_failure(config, logger, exc)
         raise SystemExit(EXIT_INDEX_UNREADY) from exc
-    finally:
-        index_store.close()
 
 
 def _stdout_can_encode(text: str) -> bool:

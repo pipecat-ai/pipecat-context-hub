@@ -23,6 +23,12 @@
 # must honour it.
 # PIPECAT_HUB_DATA_DIR = "~/.pipecat-context-hub"
 
+# Keep the index in this Postgres database (with pgvector) instead of in Chroma
+# and SQLite files. Needs the `postgres` extra; see docs/configuration.md. It can
+# hold a password, so keep this file readable only by you. A project's `.env` cannot
+# set it. For a database on another machine, add `?sslmode=verify-full&sslrootcert=system`.
+# PIPECAT_HUB_DATABASE_URL = "postgresql://user:password@localhost:5432/pipecat_hub"
+
 # Repo slugs to ingest alongside defaults, as a native TOML array. Edit it by
 # hand, or with `pipecat-context-hub repos add|remove` (offline; `repos list`
 # shows what is in effect). `repos` edits only this key and keeps comments,

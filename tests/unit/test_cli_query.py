@@ -51,6 +51,7 @@ def _assert_url_is_not_message_leading(stderr: str, url: str) -> None:
 def _index_store_mock(total: int) -> MagicMock:
     """A stand-in IndexStore with the methods the query runtime touches."""
     store = MagicMock()
+    store.location = "/tmp/hub"
     store.get_index_stats.return_value = {
         "total": total,
         "counts_by_type": {"doc": total, "code": 0, "source": 0},
@@ -1434,7 +1435,7 @@ class TestStatusCoverageFields:
             tainted = frozenset(sources.tainted_repos)
         mcp_store = _index_store_mock(total=10)
         mcp_store.get_counts_by_repo.return_value = counts
-        mcp_store.data_dir = tmp_path
+        mcp_store.location = str(tmp_path)
         server = create_server(
             MagicMock(), index_store=mcp_store, configured_repos=configured, tainted_repos=tainted
         )
@@ -1836,7 +1837,7 @@ class TestCorpusHintBothFrontDoors(_HintCatalogMixin):
         assert cli.exit_code == 0, cli.stderr
         cli_hint = json.loads(cli.stdout)["corpus_hint"]
         mcp_store = _hint_store(counts)
-        mcp_store.data_dir = tmp_path
+        mcp_store.location = str(tmp_path)
         mcp_payload = self._mcp_payload(
             mcp_store, tool, arguments, configured=configured, tainted=tainted
         )

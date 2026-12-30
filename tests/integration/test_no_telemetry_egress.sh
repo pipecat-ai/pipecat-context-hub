@@ -43,6 +43,8 @@ cd "$REPO_ROOT" || exit 2
 
 DATA_DIR="${1:-/tmp/pch-egress-$$}"
 export PIPECAT_HUB_DATA_DIR="$DATA_DIR"
+# Keeps the run off an index in Postgres (`scratch_env` in shared/env_loading.py).
+export PIPECAT_HUB_DATABASE_URL="" PIPECAT_HUB_CONFIG_FILE=""
 SKIP_REFRESH="${SKIP_REFRESH:-0}"
 
 # Hosts/peers that are legitimate during `refresh` (git fetch + model fetch).

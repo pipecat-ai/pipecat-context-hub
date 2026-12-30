@@ -570,7 +570,11 @@ class HubStatusOutput(BaseModel):
     commit_shas: list[str] = Field(
         default_factory=list, description="Distinct git commit SHAs in the index."
     )
-    index_path: str = Field(default="", description="Path to the index data directory.")
+    index_path: str = Field(
+        default="",
+        description="Where the index is: its data directory, or the address of its Postgres "
+        "database as postgresql://host:port/name.",
+    )
     framework_version: str | None = Field(
         default=None,
         description=(

@@ -373,6 +373,10 @@ class DocsCrawler:
             except Exception as e:
                 errors.append(f"Processing page '{title}': {e}")
 
+        if not all_records and not errors:
+            # An error page that is sent as a success looks like this.
+            errors.append(f"No documentation pages found in {self._source.docs_llms_txt_url}")
+
         upserted = 0
         if all_records:
             try:

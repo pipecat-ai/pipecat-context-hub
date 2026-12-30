@@ -6,7 +6,8 @@ Part of the [Pipecat Context Hub README](README.md). This file owns the `PIPECAT
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PIPECAT_HUB_DATA_DIR` | `~/.pipecat-context-hub` | Index, clones, and metadata location. Consumers of the metadata contract must honour it |
+| `PIPECAT_HUB_DATA_DIR` | `~/.pipecat-context-hub` | Location of the index, its metadata and the repo clones. With `PIPECAT_HUB_DATABASE_URL`, only of the clones and the list of deprecated APIs. Consumers of the metadata contract must honour it |
+| `PIPECAT_HUB_DATABASE_URL` | *(unset)* | Keep the index in this Postgres database instead of in Chroma and SQLite files. See [Keeping the index in Postgres](#keeping-the-index-in-postgres) |
 | `PIPECAT_HUB_EXTRA_REPOS` | *(empty)* | Comma-separated repo slugs to ingest alongside defaults (case-insensitive: a case variant of a slug already listed is ignored, the first spelling wins) |
 | `PIPECAT_HUB_FRAMEWORK_VERSION` | `latest` | Pin the framework repo to a specific git tag (e.g. `v0.0.96`), `latest` for its newest release tag, or `head` (or `main`) for its default branch |
 | `PIPECAT_HUB_TAINTED_REPOS` | *(empty)* | Comma-separated repo slugs to skip entirely (matched case-insensitively) |
@@ -36,6 +37,139 @@ Settings resolve from real environment variables, then a project `.env`, then
 `~/.config/pipecat-context-hub/config.toml` (first writer wins). Details and examples:
 [Config precedence](#config-precedence-env-vars-env-and-configtoml).
 
+## Keeping the index in Postgres
+
+By default the index is a set of Chroma and SQLite files in the data directory, and
+nothing needs setting up. To keep it in Postgres instead, set
+`PIPECAT_HUB_DATABASE_URL`. You need Postgres with the
+[pgvector](https://github.com/pgvector/pgvector) extension; the hub is tested on
+Postgres 18 with pgvector 0.8 and 1.0.
+
+```bash
+# 1. A local database, if you don't have one
+docker run -d --name pipecat-hub-db -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_PASSWORD=hub -e POSTGRES_DB=pipecat_hub \
+  -v pipecat-hub-db:/var/lib/postgresql pgvector/pgvector:pg18
+
+# 2. The hub with the Postgres driver
+uv tool install "pipecat-ai-context-hub[postgres]"
+
+# 3. Build the index there, and use it
+export PIPECAT_HUB_DATABASE_URL=postgresql://postgres:hub@127.0.0.1:5432/pipecat_hub
+pipecat-context-hub refresh
+pipecat-context-hub serve
+```
+
+Every command then uses the database, so set the variable for your MCP client too (in
+its `env` block, or in `config.toml`). A project's `.env` cannot set it (see
+[Config precedence](#config-precedence-env-vars-env-and-configtoml)). Unset it to go back to the files, which
+are left as they were. The two are separate: a `refresh` updates only the one in use.
+
+- **The address can hold a password.** The hub shows only the host, port and database
+  name (or the name of the libpq service), in its messages and in `get_hub_status`. Percent-encode special characters everywhere in
+  the address (`@` as `%40`, `/` as `%2F`); an address where they are not is refused. So is one
+  with an unusual host or database name: use letters, digits, spaces and `. _ - $`. When
+  the database refuses a connection, its own words go to the hub's log, and can name the user and
+  the server's IP address. MCP clients get only a general reason.
+- **Ask for encryption when the database is on another machine.** The Postgres driver's default,
+  `sslmode=prefer`, uses an unencrypted connection if the server offers no encryption, and does not
+  check whose server it is. Add `?sslmode=verify-full&sslrootcert=system` to the address (or the
+  path of your provider's certificate instead of `system`). `?sslmode=require` encrypts, but does
+  not check the server.
+- **Connect directly, not through a pooler in transaction mode** (PgBouncer, or the "pooled"
+  address that some hosts offer). A `refresh` holds a session lock so that no other one
+  writes at the same time, and such a pooler does not keep it with the session.
+- **The database has to hold any character**, so its encoding must be `UTF8` (or `SQL_ASCII`).
+  `refresh` stops with exit code 2 if it is another one, such as `LATIN1`. To make one that fits:
+  `CREATE DATABASE <name> ENCODING 'UTF8' LOCALE 'C' TEMPLATE template0`.
+- **The first `refresh` creates what it needs**: the `vector` extension, if it is
+  missing (an administrator may have to run `CREATE EXTENSION vector`), and a schema
+  named `pipecat_hub`. A user that may not create schemas needs that one made for it:
+  `CREATE SCHEMA pipecat_hub AUTHORIZATION <user>`.
+- **pgvector has to be in trusted hands.** Whoever owns the extension, or the schema that it is in,
+  could put something else in its place that runs with the rights of the hub's user. So `refresh`,
+  `serve` and the query commands use it only if each of the two belongs to their own user, to a
+  superuser or to the owner of the database. Readers also accept the owner of the schema
+  `pipecat_hub`. Other users may have the right to create objects in that schema. `refresh` installs
+  pgvector in the first schema of its user's search path, under the same rule. If the hub refuses,
+  its log names the owner. An administrator can then move the extension
+  (`ALTER EXTENSION vector SET SCHEMA public`), or make a trusted user the owner of its schema
+  (`ALTER SCHEMA <schema> OWNER TO <user>`). The owner of an extension cannot be changed: it has to
+  be dropped and created again as a trusted user. `DROP EXTENSION vector CASCADE` also deletes
+  every column of vectors in the database, those of other programs too, so run
+  `refresh --reset-index` afterwards.
+- **`refresh` writes only to a schema of its own user.** The owner of the schema `pipecat_hub`, or
+  of the tables `build`, `metadata` and `live` in it, could make a write run their code with the
+  rights of the hub's user. So `refresh` stops with exit code 2, before it writes to them, unless
+  each of them belongs to its user or to a superuser. This happens when you change the user that
+  runs `refresh`, or when another user of a shared database made the schema first. Run `refresh`
+  as the owner, or drop the schema (`DROP SCHEMA pipecat_hub CASCADE`) and build the index anew.
+- **Readers trust the owner of the index.** `serve` and the query commands may run as another user
+  than `refresh`, so they do not check who made the schema. Whoever owns it decides what they
+  answer, and can make a read run code with the rights of the reading user. If others can create
+  schemas in the database, let readers use it only after your own first `refresh`, and give them a
+  user that can do nothing but read.
+- **A separate user for reading** needs no rights to write, but each `refresh` creates new
+  tables, so it needs default privileges too. Run this once, after the
+  first `refresh` and as the user that runs it:
+
+  ```sql
+  GRANT USAGE ON SCHEMA pipecat_hub TO reader;
+  GRANT SELECT ON ALL TABLES IN SCHEMA pipecat_hub TO reader;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA pipecat_hub GRANT SELECT ON TABLES TO reader;
+  ```
+
+  Grant no more than that. `GRANT ALL` includes `TRIGGER`, with which the other user can make a
+  `refresh` run their code with the rights of the hub's user.
+
+  If pgvector is in a schema other than `public`, each user also needs `USAGE` on that one:
+  `GRANT USAGE ON SCHEMA <schema> TO reader`. The hub finds it there by itself.
+
+- **A `refresh` never disturbs searches.** It fills a separate copy and switches to it at
+  the end, in one step. If it is interrupted, the index in use is unchanged. The next `refresh`
+  deletes what the interrupted one left and starts again, so it also indexes again what that one
+  had finished. The previous copy is kept until the next refresh, so allow for three
+  copies during a refresh, at about 300 MB each for the default repos.
+- **A source is replaced whole or not at all.** If the docs or a repo cannot be fetched, or fail
+  while they are indexed, the new copy keeps what the index in use has of them, and the next
+  `refresh` tries again. A repo that you exclude or prune is removed, and so are the records of
+  one that has nothing to index any more. If nothing is left,
+  searches say that there is no index, until a `refresh` finds something again.
+- **An excluded tag needs the clone.** `PIPECAT_HUB_TAINTED_REFS` can name a tag, and only the
+  clone in the data directory knows its commit. If the clone or the tag is not there, `refresh`
+  leaves the repo out and says so in a warning. Name the commit instead to avoid that.
+- **`refresh --reset-index` can publish a partial index.** It also builds a new copy, but from
+  nothing, so a source that fails is missing afterwards, whole. The summary at the end marks it
+  `error`, and a later plain `refresh` fetches it. If nothing could be indexed, and a source
+  that is in the index in use failed, that index stays, excluded repos included, until the next
+  `refresh`. It also stays if only the newest commit of a repo is excluded and the indexed one is
+  not, because a plain `refresh` keeps that one too. A reset does not touch the files in the data
+  directory.
+- **An index in the data directory stays available** while a `refresh` writes to Postgres. Two
+  refreshes that share a data directory still run one at a time, because they share the clones.
+- **Containers that share a data directory need care.** The lock that keeps two refreshes apart is
+  a file beside the data directory, not in it. Two containers that share only the volume of the
+  data directory do not share that lock, with either kind of storage. Do not run their refreshes at
+  the same time, or give each container its own data directory.
+- **A read stops after 8 seconds**, and a search that makes several of them starts no more after
+  15 seconds. `serve` runs at most six reads of searches at once, so that they never block status
+  and lookup calls. To choose another limit for one read, set `statement_timeout` for the user or
+  the database in Postgres. A `refresh` ignores the time limits that are set there.
+- **Results** are the same as with the files for keyword search. For meaning-based search,
+  Postgres compares every record and Chroma uses an approximation, so Postgres can find a
+  close match that Chroma misses.
+- **The data directory is still used**, for the clones of the repos and for the list of
+  deprecated APIs. So run `refresh` on each machine that runs `serve`: another machine's
+  `serve` finds the index, but `check_deprecation` reports that its data is missing until
+  that machine has run `refresh` for the same Pipecat commit. There is one such file for each
+  indexed Pipecat commit, `deprecation_map_pg_<commit>.json`, of about 0.6 MB. Old ones are not deleted, because
+  another database may use them; you can delete them yourself.
+- **Do not share the data directory with an older version of the hub.** Its
+  `refresh --reset-index` deletes the whole directory, the list of deprecated APIs too, even
+  while a newer version is refreshing. Another `refresh` brings the list back.
+- **The [index metadata contract](index-contract.md) covers only the files.** Tools that read
+  `metadata.db` directly do not see an index in Postgres.
+
 ## Config precedence: env vars, `.env`, and `config.toml`
 
 Every entry point (the CLI, the `pipecat context-hub` Typer bridge, `serve`,
@@ -53,6 +187,9 @@ layers, first-writer-wins, in this order:
    scalars, e.g. `PIPECAT_HUB_EXTRA_REPOS = ["org/repo-a", "org/repo-b"]`, is
    accepted and coerced to the same comma-separated form as the env-var
    form). See [`config.toml.example`](../config.toml.example).
+   On Windows, the names of the keys can be in any case, like those of environment
+   variables, and `repos add` and `repos remove` keep your spelling. If the file has
+   one key in two spellings, the first counts, and a warning names the other.
    Keep it private — `chmod 600 ~/.config/pipecat-context-hub/config.toml`.
    Its values go straight into the process environment, so on POSIX systems a
    world-writable file, or one owned by another user, is ignored with a
@@ -61,7 +198,13 @@ layers, first-writer-wins, in this order:
 Anything not set in any layer falls back to `HubConfig`'s field defaults
 (the table above).
 
-A project `.env` always outranks `config.toml` — that's true for every
+One setting is different: `PIPECAT_HUB_DATABASE_URL` is ignored in a project
+`.env`, with a warning, and also in a config file that a `.env` names with
+`PIPECAT_HUB_CONFIG_FILE`. A hub command that such a hub starts ignores that config file's
+address too. A repo you cloned could otherwise send the hub, and the Postgres password stored on your machine (`~/.pgpass`, `PGPASSWORD`), to a
+server of its choice. Set it in the environment or in your own `config.toml`.
+
+For every other setting, a project `.env` outranks `config.toml` — that's true for every
 invocation, not just a normal project-local CLI run. In particular, if an
 MCP client happens to launch `serve` with its working directory set to a
 project checkout that has its own `.env`, that `.env` shadows `config.toml`
@@ -147,7 +290,7 @@ A repo added with `--unlisted` is not vetted by the catalog: once refreshed, its
 
 ## Private repos
 
-`refresh` clones with the GitHub account in its environment, using whatever credentials git is configured with (usually its credential helper or `GIT_ASKPASS`; with the `gh` CLI, run `gh auth login` and `gh auth setup-git`), so a private repo is indexed only if that account can read it. When a refresh cannot fetch a repo, it keeps that repo's already indexed records (except with `refresh --reset-index`, which deletes the whole index first), so losing access does not remove them: they stay searchable until a later refresh fetches the repo, or you remove it from your config and run `refresh --prune`. GitHub reports a private repo you cannot see exactly like one that does not exist (`Repository not found`). When a failed clone or fetch looks like GitHub refusing access, the error adds a hint naming both causes. Only git's own error output counts, read without the local clone directory it repeats. The hint fires when git reports the repo not found (`Repository not found`, or `repository '<url>' not found`), `Authentication failed`, `could not read Username` or `Password` (no credential helper supplied one), `terminal prompts disabled`, ssh's `Permission denied (publickey)` (or any method list containing `publickey`), `Too many authentication failures`, GitHub's SSH key audit (`We're doing an SSH key audit`), `Permission to <repo> denied to <user>`, an org's SAML SSO refusal, or `returned error: 401`, `returned error: 403` or `returned error: 404`. An invalid configured slug never gets the hint. A network failure or a local disk error gets none either, except in the rare case where a file name or path in git's own message contains one of these phrases (accepted; see `AGENTS.md`). To fix it, check that the account git actually used can open the repo in a browser. `gh auth status` names `gh`'s account, which may not be the one git used: git sends whatever credentials it is configured with. If your git config rewrites the HTTPS URL to SSH (an `insteadOf` rule), check the SSH key instead. Ask git for the URL it used, with the rewrite applied. A first clone uses `https://github.com/<owner>/<repo>.git` and leaves no checkout when it fails: `git ls-remote --get-url https://github.com/<owner>/<repo>.git` shows what that URL becomes. A refresh of an existing clone fetches that clone's own `origin`, which the clone's config can also rewrite: `git -C <clone dir> remote get-url origin` shows it (the clone is under `repos/` in the hub's data directory). Then test with the same user, host and port that URL names: `ssh -T -p <port> <user>@<host>` (leave out `-p` if it names no port). The host is not always `github.com`: a host alias with its own key, or GitHub Enterprise. The test uses the `~/.ssh/config` entry for that host; if git sets its own ssh command (`core.sshCommand` or `GIT_SSH_COMMAND`), git may have used a different key. If the repo is public, check the spelling of the slug. The hub never takes a token itself: git supplies whatever credentials it is configured with. With `gh` as git's credential helper, that is the token `gh` itself uses: `GH_TOKEN` (or `GITHUB_TOKEN`) if set, otherwise the one `gh auth login` stored. For a token, prefer a fine-grained token with read-only *Contents* access to just that repo; the hub only reads. A classic token's `repo` scope also works, but it grants the account's full access to every private repo it can reach, including write where the account has write. An org can block classic tokens; GitHub then returns 403 even when the account can open the repo in a browser. Authorise the token for the org if the org uses SSO. A fine-grained token may not see an org repo where you are only an outside collaborator. Indexed private-repo content reaches your coding agent like any other repo's. This is about the hub's own clone; Pipecat Cloud's GitHub integration (`pipecat cloud github connect`) is a separate GitHub App with its own repository access.
+`refresh` clones with the GitHub account in its environment, using whatever credentials git is configured with (usually its credential helper or `GIT_ASKPASS`; with the `gh` CLI, run `gh auth login` and `gh auth setup-git`), so a private repo is indexed only if that account can read it. When a refresh cannot fetch a repo, it keeps that repo's already indexed records (except with `refresh --reset-index`, which builds the index from nothing), so losing access does not remove them: they stay searchable until a later refresh fetches the repo, or you remove it from your config and run `refresh --prune`. GitHub reports a private repo you cannot see exactly like one that does not exist (`Repository not found`). When a failed clone or fetch looks like GitHub refusing access, the error adds a hint naming both causes. Only git's own error output counts, read without the local clone directory it repeats. The hint fires when git reports the repo not found (`Repository not found`, or `repository '<url>' not found`), `Authentication failed`, `could not read Username` or `Password` (no credential helper supplied one), `terminal prompts disabled`, ssh's `Permission denied (publickey)` (or any method list containing `publickey`), `Too many authentication failures`, GitHub's SSH key audit (`We're doing an SSH key audit`), `Permission to <repo> denied to <user>`, an org's SAML SSO refusal, or `returned error: 401`, `returned error: 403` or `returned error: 404`. An invalid configured slug never gets the hint. A network failure or a local disk error gets none either, except in the rare case where a file name or path in git's own message contains one of these phrases (accepted; see `AGENTS.md`). To fix it, check that the account git actually used can open the repo in a browser. `gh auth status` names `gh`'s account, which may not be the one git used: git sends whatever credentials it is configured with. If your git config rewrites the HTTPS URL to SSH (an `insteadOf` rule), check the SSH key instead. Ask git for the URL it used, with the rewrite applied. A first clone uses `https://github.com/<owner>/<repo>.git` and leaves no checkout when it fails: `git ls-remote --get-url https://github.com/<owner>/<repo>.git` shows what that URL becomes. A refresh of an existing clone fetches that clone's own `origin`, which the clone's config can also rewrite: `git -C <clone dir> remote get-url origin` shows it (the clone is under `repos/` in the hub's data directory). Then test with the same user, host and port that URL names: `ssh -T -p <port> <user>@<host>` (leave out `-p` if it names no port). The host is not always `github.com`: a host alias with its own key, or GitHub Enterprise. The test uses the `~/.ssh/config` entry for that host; if git sets its own ssh command (`core.sshCommand` or `GIT_SSH_COMMAND`), git may have used a different key. If the repo is public, check the spelling of the slug. The hub never takes a token itself: git supplies whatever credentials it is configured with. With `gh` as git's credential helper, that is the token `gh` itself uses: `GH_TOKEN` (or `GITHUB_TOKEN`) if set, otherwise the one `gh auth login` stored. For a token, prefer a fine-grained token with read-only *Contents* access to just that repo; the hub only reads. A classic token's `repo` scope also works, but it grants the account's full access to every private repo it can reach, including write where the account has write. An org can block classic tokens; GitHub then returns 403 even when the account can open the repo in a browser. Authorise the token for the org if the org uses SSO. A fine-grained token may not see an org repo where you are only an outside collaborator. Indexed private-repo content reaches your coding agent like any other repo's. This is about the hub's own clone; Pipecat Cloud's GitHub integration (`pipecat cloud github connect`) is a separate GitHub App with its own repository access.
 
 ## Repo catalog
 

@@ -99,7 +99,8 @@ cancels nothing.
 The four search tools (`search_docs`, `search_examples`, `search_api`,
 `get_code_snippet`) share a limited number of slots. A search that finds none
 free waits, then returns a tool error asking the agent to retry. While a
-`refresh` runs, every new tool call returns the refresh retry message. A call that is
+`refresh` runs, every new tool call returns the refresh retry message, unless the index is
+in Postgres: then calls are answered from the index in use. With the default storage, a call that is
 still reading the index when a `refresh` starts also asks to retry, so that no
 answer mixes the old index with the new one. A search that has finished reading
 returns its results, all from the old index. (The server cannot notice a `refresh`
@@ -253,7 +254,7 @@ ref or session are both kept and reported in `ingest.json`. The `context-hub-ses
 | `0` | Success |
 | `1` | Invalid input |
 | `2` | Index missing, empty, unreadable or incompatible |
-| `75` | A refresh is rewriting the index; retry in 60–120 seconds |
+| `75` | A refresh is rewriting the index; retry in 60–120 seconds (not with the index in Postgres, which stays readable) |
 
 These are query exit codes. See [troubleshooting](troubleshooting.md) for refresh
 failures, index recovery and lock contention.

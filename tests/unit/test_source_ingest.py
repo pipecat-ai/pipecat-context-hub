@@ -522,7 +522,7 @@ class TestSourceIngester:
         # Also create a top-level __init__.py
         (src_dir / "__init__.py").write_text('"""Pipecat package."""\n')
 
-        # Init a git repo so _get_commit_sha works.
+        # Init a git repo so its commit can be read.
         commit_sha = _create_git_repo(
             clone_dir,
             {
@@ -1112,6 +1112,35 @@ class TestSymlinksAreNotFollowed:
         await self._ingest(tmp_path)
 
         assert [p.name for p in seen] == ["types.rst"]
+
+    async def test_a_docs_file_that_cannot_be_read_is_an_error(self, tmp_path: Path, monkeypatch):
+        """Without one, the refresh would record the source as complete without its types."""
+        clone_dir = self._clone(tmp_path)
+        (clone_dir / "docs").mkdir()
+        types = clone_dir / "docs" / "types.rst"
+        types.write_text("anything")
+        read_text = Path.read_text
+
+        def fail(path: Path, *args, **kwargs):
+            if path == types:
+                raise OSError("disk error")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail)
+
+        result, _ = await self._ingest(tmp_path)
+
+        assert [e for e in result.errors if "types.rst" in e and "disk error" in e]
+
+    async def test_a_commit_that_cannot_be_read_is_an_error(self, tmp_path: Path):
+        """The records were given the commit "unknown", under the marker of the real one."""
+        clone_dir = self._clone(tmp_path)
+        (clone_dir / ".git" / "HEAD").unlink()
+
+        result, records = await self._ingest(tmp_path)
+
+        assert "Error reading the commit of pipecat-ai/pipecat" in result.errors[0]
+        assert not records
 
     def test_symlinked_subdir_does_not_make_a_ts_project(self, tmp_path: Path):
         clone_dir = tmp_path / "repo"

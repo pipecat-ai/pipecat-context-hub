@@ -210,7 +210,8 @@ the indexed pipecat version; re-verify against the current registry if they drif
     must yield `("1.6.0", 55)`. Confirms the index records the revision it was
     actually built from, not just an operator's pin — a `null`
     `indexed_framework_version` after a successful pipecat ingest is the regression.
-    Run it on a fresh copy of the index (`PIPECAT_HUB_DATA_DIR`) with no other
+    Run it on a fresh copy of the index (`PIPECAT_HUB_DATA_DIR`, with
+    `PIPECAT_HUB_DATABASE_URL=` and `PIPECAT_HUB_CONFIG_FILE=` blank) with no other
     hub process open. Exit 139 (SIGSEGV in `chromadb_rust_bindings`) is the
     known, probabilistic Chroma 1.5.x family (see
     `docs/dev_plans/20261014-fix-index-write-guards.md`; upstream chroma#7510),
@@ -671,7 +672,8 @@ the indexed pipecat version; re-verify against the current registry if they drif
 
     The first two failed before e58aa05. The third failed only with a fix that
     was rejected, so check it when you change how the label counts. The ranks
-    are for pipecat at 8ffe5512. If upstream changed a target, take another query
+    are for pipecat at 8ffe5512 (1.18.0); at 1.19.0 `TTSService.stop` comes before the
+    first target, with either storage. If upstream changed a target, take another query
     whose words are in the target's label or past character 1,000, but not all
     in its first 1,000 characters. Unit counterpart:
     `test_frozen_live_queries_smoke_item_68`, with the text of all three chunks.
@@ -688,6 +690,15 @@ the indexed pipecat version; re-verify against the current registry if they drif
     the start lacks was enough to score an unrelated part. The ranks are for
     pipecat at 8ffe5512. Unit counterpart:
     `test_frozen_live_queries_smoke_item_69`, with the text of both chunks.
+70. **Index in Postgres.** Against a scratch database with pgvector (setup in
+    [configuration.md](configuration.md#keeping-the-index-in-postgres)), set
+    `PIPECAT_HUB_DATABASE_URL` and run `refresh`, then `status` (non-zero counts, no
+    password in the output) and `search-api "push_frame"`. Unset the variable and run
+    the same search: with both indexes from the same commits, the top hits agree. Then, with
+    the variable set again, start `serve --transport http --port 8011`, run `refresh --force`
+    and keep calling `search_api`: no call fails or asks for a retry. With the server still
+    running, `search_api` for `0` repeated 100 times, with spaces between, answers within
+    a few seconds (its keyword half once ran for over a minute).
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.
@@ -706,7 +717,7 @@ live local index:
    — hits include `pipecat.transports.websocket.server` (models load; ~3s)
 4. `uv run pipecat-context-hub get-doc` (no flags) — exit 1, one-line
    validation message on stderr, empty stdout
-5. `PIPECAT_HUB_DATA_DIR=$(mktemp -d) uv run pipecat-context-hub status` —
+5. `PIPECAT_HUB_DATABASE_URL= PIPECAT_HUB_CONFIG_FILE= PIPECAT_HUB_DATA_DIR=$(mktemp -d) uv run pipecat-context-hub status` —
    exit 2 (`EXIT_INDEX_UNREADY`, `shared/exit_codes.py`), stderr says to
    run `refresh`, and (this is an empty-index first run, the most routine
    of the three exit-2 paths) also

@@ -8,12 +8,15 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, computed_field, model_validator
+from pydantic import BaseModel, Field, SecretStr, computed_field, model_validator
 
 from pipecat_context_hub.shared.env_keys import (
+    DATABASE_URL_ENV,
     EXTRA_REPOS_ENV,
     TAINTED_REFS_ENV,
     TAINTED_REPOS_ENV,
@@ -53,6 +56,12 @@ _FRAMEWORK_VERSION_ENV = "PIPECAT_HUB_FRAMEWORK_VERSION"
 # (e.g. migration tests, perf baselines, throwaway corpora). An explicit
 # StorageConfig(data_dir=...) still wins — the env var only sets the default.
 _DATA_DIR_ENV = "PIPECAT_HUB_DATA_DIR"
+
+
+def _default_database_url() -> SecretStr | None:
+    """``PIPECAT_HUB_DATABASE_URL``, or None when it is unset or blank."""
+    url = os.environ.get(DATABASE_URL_ENV, "").strip()
+    return SecretStr(url) if url else None
 
 
 def _default_data_dir() -> Path:
@@ -166,6 +175,14 @@ class StorageConfig(BaseModel):
     )
     sqlite_filename: str = Field(default="metadata.db", description="SQLite database filename.")
     chroma_dirname: str = Field(default="chroma", description="ChromaDB persistence directory.")
+    database_url: SecretStr | None = Field(
+        default_factory=_default_database_url,
+        description=(
+            "Postgres address (PIPECAT_HUB_DATABASE_URL). When set, the index lives there "
+            "instead of in ChromaDB and SQLite; data_dir still holds the repo clones. "
+            "Secret, because it can contain a password."
+        ),
+    )
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -181,8 +198,30 @@ class StorageConfig(BaseModel):
 
     @property
     def deprecation_map_path(self) -> Path:
-        """The deprecation map ``refresh`` publishes and ``serve`` loads."""
+        """The deprecation map of the index in the data dir."""
         return self.data_dir / "deprecation_map.json"
+
+    def deprecation_map_for(self, metadata: Callable[[], Mapping[str, str]]) -> Path:
+        """The deprecation map that belongs to the index whose *metadata* this reads.
+
+        With Postgres storage there is one file for each Pipecat commit, which the
+        index names. So a refresh can write the file before the index that needs it is
+        live, and several databases can share one data dir. A name that is missing or
+        malformed gives a file that does not exist.
+        """
+        if self.database_url is None:
+            return self.deprecation_map_path
+        commit = metadata().get("deprecation_map_commit_sha", "")
+        if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
+            commit = "none"
+        return self.data_dir / f"deprecation_map_pg_{commit}.json"
+
+    @property
+    def postgres_deprecation_maps(self) -> list[Path]:
+        """Every deprecation map here that belongs to an index in Postgres."""
+        found = self.data_dir.glob("deprecation_map_pg_*.json")
+        # Not `Path.is_file`, which raises for a link that leads somewhere forbidden.
+        return sorted(path for path in found if os.path.isfile(path))
 
     @property
     def index_artifact_paths(self) -> tuple[Path, ...]:

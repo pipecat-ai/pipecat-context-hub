@@ -23,6 +23,19 @@ jobs:
         # Floor (3.12) + the newest Python the compiled stack ships wheels for
         # (3.14). requires-python is unbounded above; this matrix is what we test.
         python-version: ["3.12", "3.14"]
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.6-pg18
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-retries 30
+    env:
+      PIPECAT_HUB_TEST_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
 

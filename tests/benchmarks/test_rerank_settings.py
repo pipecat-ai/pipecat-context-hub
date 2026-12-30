@@ -242,7 +242,7 @@ def test_rerank_settings() -> None:
         pytest.skip("peak RSS needs the POSIX resource module")
 
     from pipecat_context_hub.services import onnx_backend
-    from pipecat_context_hub.services.index.reopening import open_index_for_export
+    from pipecat_context_hub.services.index.reopening import open_index_for_reading
     from pipecat_context_hub.shared.config import HubConfig
     from pipecat_context_hub.shared.model_loading import quiet_model_loading
 
@@ -253,7 +253,7 @@ def test_rerank_settings() -> None:
         if not onnx_backend.is_model_cached(model_name):
             pytest.fail(f"weights for {model_name} are not cached; run `refresh` first")
     try:
-        store = open_index_for_export(config.storage)
+        store = open_index_for_reading(config.storage)
     except Exception as exc:
         pytest.fail(f"local default index is not usable: {exc}")
     try:

@@ -26,9 +26,10 @@ import pytest
 
 from pipecat_context_hub.server.main import _SERVER_VERSION
 from pipecat_context_hub.services.embedding import EmbeddingService
-from pipecat_context_hub.services.index.store import IndexStore
+from pipecat_context_hub.services.index.reopening import open_index_for_reading
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.shared.config import HubConfig
+from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.types import (
     GetCodeSnippetInput,
     GetCodeSnippetOutput,
@@ -422,18 +423,18 @@ def live_quality_context() -> Generator[dict[str, Any], None, None]:
     _require_opt_in()
 
     config = HubConfig()
-    if not config.storage.sqlite_path.is_file():
-        # A reader open never creates the index, so the health probe below would
-        # fail (with reset advice) on a machine that simply has not refreshed yet.
-        pytest.skip("Local index is missing. Run 'pipecat-context-hub refresh' first.")
-    _assert_vector_index_healthy(config)
+    if config.storage.database_url is None:
+        if not config.storage.sqlite_path.is_file():
+            # A reader open never creates the index, so the health probe below would
+            # fail (with reset advice) on a machine that simply has not refreshed yet.
+            pytest.skip("Local index is missing. Run 'pipecat-context-hub refresh' first.")
+        _assert_vector_index_healthy(config)
 
-    store = IndexStore(config.storage)
+    try:
+        store = open_index_for_reading(config.storage)
+    except IndexUnavailableError as exc:
+        pytest.skip(str(exc))
     stats = store.get_index_stats()
-    if stats["total"] == 0:
-        store.close()
-        pytest.skip("Local index is empty. Run 'pipecat-context-hub refresh' first.")
-
     metadata = store.get_all_metadata()
     repo_counts = store.get_counts_by_repo()
     missing_default = [repo for repo in _DEFAULT_REPOS if repo_counts.get(repo, 0) == 0]
@@ -529,7 +530,7 @@ class TestRetrievalQuality:
             "matrix_version": _MATRIX_VERSION,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "server_version": _SERVER_VERSION,
-            "index_path": str(live_quality_context["store"].data_dir),
+            "index_path": live_quality_context["store"].location,
             "last_refresh_at": live_quality_context["metadata"].get("last_refresh_at"),
             "last_refresh_duration_seconds": live_quality_context["metadata"].get(
                 "last_refresh_duration_seconds"

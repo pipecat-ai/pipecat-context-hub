@@ -91,7 +91,7 @@ async def handle_get_hub_status(
         total_records=stats["total"],
         counts_by_type=stats["counts_by_type"],
         commit_shas=stats.get("commit_shas", []),
-        index_path=str(index_store.data_dir),
+        index_path=index_store.location,
         framework_version=metadata.get("framework_version"),
         indexed_framework_version=metadata.get("indexed_framework_version"),
         indexed_framework_commits_ahead=commits_ahead,

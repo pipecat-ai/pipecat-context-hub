@@ -27,10 +27,14 @@ from pipecat_context_hub.services.ingest.ast_extractor import (
     extract_module_info,
 )
 from pipecat_context_hub.services.ingest.ingest_filters import (
+    Unlisted,
     hash_source,
     is_plain_dir,
     is_plain_file,
     is_storybook_file,
+    list_dir,
+    unlisted_errors,
+    walk,
 )
 from pipecat_context_hub.services.ingest.rst_type_parser import parse_rst_types
 from pipecat_context_hub.services.ingest.ts_tree_sitter_parser import (
@@ -50,7 +54,6 @@ logger = logging.getLogger(__name__)
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
         "__pycache__",
-        ".git",
         "tests",
         "test",
         ".mypy_cache",
@@ -65,7 +68,6 @@ _TS_SKIP_DIRS: frozenset[str] = frozenset(
         "node_modules",
         "dist",
         "build",
-        ".git",
         "tests",
         "test",
         "__tests__",
@@ -144,37 +146,50 @@ class SourceIngester:
         # 1. Locate the repo clone
         clone_dir = self._repos_dir / _sanitize_slug(self._repo_slug)
 
+        # Every directory below is listed through this, so that one that cannot be is an
+        # error of this repo, never a repo with less in it.
+        unlisted: Unlisted = {}
+        root_entries = list_dir(clone_dir, unlisted) if clone_dir.is_dir() else []
+
         # 2. Check for .pyi stubs at repo root BEFORE src/ check.
         # Root-only glob (not recursive) — stubs are at repo root for known
         # targets like daily-python. .pyi files are NOT in _CODE_EXTENSIONS
         # to avoid duplicate indexing by GitHubRepoIngester.
-        pyi_files: list[Path] = sorted(f for f in clone_dir.glob("*.pyi") if is_plain_file(f))
+        pyi_files: list[Path] = [f for f in root_entries if f.match("*.pyi") and is_plain_file(f)]
 
         # 3. Discover Python packages under src/
         src_dir = clone_dir / "src"
         pkg_dirs: list[Path] = []
         if is_plain_dir(src_dir):
-            pkg_dirs = sorted(
-                d for d in src_dir.iterdir() if is_plain_dir(d) and is_plain_file(d / "__init__.py")
-            )
+            pkg_dirs = [
+                d
+                for d in list_dir(src_dir, unlisted)
+                if is_plain_dir(d)
+                and any(f.name == "__init__.py" and is_plain_file(f) for f in list_dir(d, unlisted))
+            ]
 
         # 2b. Check for RST type docs in docs/
         rst_files: list[Path] = []
         docs_dir = clone_dir / "docs"
         if is_plain_dir(docs_dir):
-            rst_files = sorted(f for f in docs_dir.rglob("*.rst") if is_plain_file(f))
+            rst_files = [
+                f for f in walk(docs_dir, unlisted) if f.match("*.rst") and is_plain_file(f)
+            ]
 
         # 2c. Detect TypeScript repo (package.json or tsconfig.json at root
         # or in any immediate subdirectory — handles nested-package repos
         # like small-webrtc-prebuilt where TS lives under client/)
         ts_files: list[Path] = []
-        is_ts_repo = _has_ts_markers(clone_dir)
+        is_ts_repo = _has_ts_markers(clone_dir, unlisted)
         if is_ts_repo:
-            ts_files = _find_ts_files(clone_dir)
+            ts_files = _find_ts_files(clone_dir, unlisted)
 
         # Nothing to index
         if not pkg_dirs and not pyi_files and not rst_files and not ts_files:
-            return IngestResult(source=f"source:{self._repo_slug}")
+            return IngestResult(
+                source=f"source:{self._repo_slug}",
+                errors=unlisted_errors(unlisted, clone_dir),
+            )
 
         if pyi_files and not pkg_dirs:
             logger.info(
@@ -184,14 +199,20 @@ class SourceIngester:
             )
 
         # 3. Get commit SHA
-        commit_sha = _get_commit_sha(clone_dir)
+        try:
+            commit_sha = GitRepo(str(clone_dir)).head.commit.hexsha
+        except Exception as exc:
+            return IngestResult(
+                source=f"source:{self._repo_slug}",
+                errors=[f"Error reading the commit of {self._repo_slug}: {exc}"],
+            )
 
         now = datetime.now(tz=UTC)
 
         # 4. Walk each package directory
         total_files = 0
         for pkg_dir in pkg_dirs:
-            py_files = _find_python_files(pkg_dir)
+            py_files = _find_python_files(pkg_dir, unlisted)
             total_files += len(py_files)
             logger.info(
                 "Found %d Python files in %s (%s)",
@@ -292,8 +313,11 @@ class SourceIngester:
             except ValueError:
                 errors.append(f"RST file escapes repo: {rst_file}")
                 continue
-
-            type_defs = parse_rst_types(rst_file)
+            try:
+                type_defs = parse_rst_types(rst_file)
+            except OSError as exc:
+                errors.append(f"Error reading {rst_file.relative_to(clone_dir).as_posix()}: {exc}")
+                continue
             if not type_defs:
                 continue
 
@@ -441,6 +465,8 @@ class SourceIngester:
                 self._repo_slug,
             )
 
+        errors.extend(unlisted_errors(unlisted, clone_dir))
+
         # 5. Batch upsert
         upserted = 0
         if records:
@@ -471,19 +497,11 @@ class SourceIngester:
         )
 
 
-def _get_commit_sha(clone_dir: Path) -> str:
-    """Get HEAD commit SHA from git repo."""
-    try:
-        return GitRepo(str(clone_dir)).head.commit.hexsha
-    except Exception:
-        return "unknown"
-
-
-def _find_python_files(src_dir: Path) -> list[Path]:
+def _find_python_files(src_dir: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Find all .py files under src_dir, skipping test dirs."""
     files: list[Path] = []
-    for p in sorted(src_dir.rglob("*.py")):
-        if not is_plain_file(p):
+    for p in walk(src_dir, unlisted, skip=lambda d: d.name in _SKIP_DIRS):
+        if not p.match("*.py") or not is_plain_file(p):
             continue
         if any(part in _SKIP_DIRS for part in p.relative_to(src_dir).parts):
             continue
@@ -491,7 +509,7 @@ def _find_python_files(src_dir: Path) -> list[Path]:
     return files
 
 
-def _has_ts_markers(clone_dir: Path) -> bool:
+def _has_ts_markers(clone_dir: Path, unlisted: Unlisted | None = None) -> bool:
     """Check if a repo contains TypeScript markers (package.json or tsconfig.json).
 
     Checks both the repo root and immediate subdirectories to handle
@@ -500,21 +518,22 @@ def _has_ts_markers(clone_dir: Path) -> bool:
     """
     if not clone_dir.is_dir():
         return False
-    for marker in ("package.json", "tsconfig.json"):
-        if is_plain_file(clone_dir / marker):
-            return True
-        # Check immediate subdirectories (not recursive — avoids node_modules)
-        for child in clone_dir.iterdir():
-            if (
-                is_plain_dir(child)
-                and child.name not in _TS_SKIP_DIRS
-                and is_plain_file(child / marker)
-            ):
-                return True
-    return False
+
+    def marked(entries: list[Path]) -> bool:
+        return any(
+            p.name in ("package.json", "tsconfig.json") and is_plain_file(p) for p in entries
+        )
+
+    entries = list_dir(clone_dir, unlisted)
+    # Immediate subdirectories too (not recursive — avoids node_modules)
+    return marked(entries) or any(
+        marked(list_dir(child, unlisted))
+        for child in entries
+        if child.name not in _TS_SKIP_DIRS and is_plain_dir(child)
+    )
 
 
-def _find_ts_files(clone_dir: Path) -> list[Path]:
+def _find_ts_files(clone_dir: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Find TypeScript source files in a repo, skipping non-source dirs.
 
     Discovers ``.ts`` and ``.tsx`` files, excluding node_modules, dist,
@@ -524,9 +543,10 @@ def _find_ts_files(clone_dir: Path) -> list[Path]:
     skippable directory.
     """
     files: list[Path] = []
+    entries = walk(clone_dir, unlisted, skip=lambda d: d.name in _TS_SKIP_DIRS)
     for ext in (".ts", ".tsx"):
-        for p in sorted(clone_dir.rglob(f"*{ext}")):
-            if not is_plain_file(p):
+        for p in entries:
+            if not p.match(f"*{ext}") or not is_plain_file(p):
                 continue
             rel_parts = p.relative_to(clone_dir).parts
             if any(part in _TS_SKIP_DIRS for part in rel_parts):

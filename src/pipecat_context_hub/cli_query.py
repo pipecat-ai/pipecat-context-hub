@@ -50,9 +50,8 @@ from pipecat_context_hub.shared.exit_codes import (
 )
 from pipecat_context_hub.shared.index_lock import (
     RefreshInProgressError,
-    refresh_excluded,
 )
-from pipecat_context_hub.shared.interfaces import IndexUnavailableError
+from pipecat_context_hub.shared.interfaces import IndexUnavailableError, ServingIndex
 from pipecat_context_hub.shared.model_loading import quiet_model_loading
 from pipecat_context_hub.shared.paths import redact_home_in_text
 from pipecat_context_hub.shared.reranker import runtime_reranker_reason
@@ -69,7 +68,6 @@ from pipecat_context_hub.shared.types import (
 )
 
 if TYPE_CHECKING:
-    from pipecat_context_hub.services.index.store import IndexStore
     from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
     from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
     from pipecat_context_hub.shared.config import HubConfig
@@ -266,7 +264,7 @@ class _QueryRuntime:
     """Everything a one-shot tool dispatch needs, built by ``_query_runtime``."""
 
     retriever: HybridRetriever
-    index_store: IndexStore
+    index_store: ServingIndex
     reranker_status: RerankerStatus
     # The live CrossEncoderReranker instance, or None when ``reranker_status``
     # was already disabled pre-dispatch (``not_cached``/``config_disabled``) or
@@ -327,6 +325,22 @@ def _resolve_reranker(
 
 
 @contextlib.contextmanager
+def _exit_when_unavailable() -> Iterator[None]:
+    """Exit with the reason and its code when the index cannot be read, at the open or later.
+
+    An index in Postgres can go away between two reads of one command.
+    """
+    try:
+        yield
+    except RefreshInProgressError as exc:
+        _echo_stderr_warning(f"Error: {exc}")
+        raise SystemExit(EXIT_REFRESH_IN_PROGRESS) from exc
+    except IndexUnavailableError as exc:
+        _echo_stderr_warning(f"Error: {exc}")
+        raise SystemExit(EXIT_INDEX_UNREADY) from exc
+
+
+@contextlib.contextmanager
 def _query_runtime(config: HubConfig, *, needs_embeddings: bool) -> Iterator[_QueryRuntime]:
     """Open the index and build a retriever for a single tool dispatch.
 
@@ -337,21 +351,12 @@ def _query_runtime(config: HubConfig, *, needs_embeddings: bool) -> Iterator[_Qu
     than a traceback, because the primary caller is a coding agent that will
     read stderr and run the suggested command.
     """
-    from pipecat_context_hub.services.index.reopening import open_ready_index_store
+    from pipecat_context_hub.services.index.reopening import open_index_for_reading
     from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 
-    try:
-        # Open under a shared hold on the refresh lock, so a refresh can't be
-        # rewriting the index while it is opened (nor start mid-open). Same
-        # open-and-check as `serve`, so the two report the same problems.
-        with refresh_excluded(config.storage.data_dir):
-            index_store = open_ready_index_store(config.storage)
-    except RefreshInProgressError as exc:
-        _echo_stderr_warning(f"Error: {exc}")
-        raise SystemExit(EXIT_REFRESH_IN_PROGRESS) from exc
-    except IndexUnavailableError as exc:
-        _echo_stderr_warning(f"Error: {exc}")
-        raise SystemExit(EXIT_INDEX_UNREADY) from exc
+    with _exit_when_unavailable():
+        # Same open-and-check as `serve`, so the two report the same problems.
+        index_store = open_index_for_reading(config.storage)
 
     try:
         embedding_svc = None
@@ -373,7 +378,9 @@ def _query_runtime(config: HubConfig, *, needs_embeddings: bool) -> Iterator[_Qu
 
         from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
 
-        retriever.deprecation_map = DeprecationMap.load(config.storage.deprecation_map_path)
+        retriever.deprecation_map = DeprecationMap.load(
+            config.storage.deprecation_map_for(index_store.get_all_metadata)
+        )
         configured_repos, tainted_repos = config.sources.repo_sets()
 
         yield _QueryRuntime(
@@ -438,7 +445,10 @@ def _invoke(ctx: click.Context, tool: str, args: dict[str, Any], *, needs_embedd
     # Drop None/empty values so handler-side pydantic models see absent
     # fields, exactly as an MCP client omitting them.
     cleaned = {k: v for k, v in args.items() if v is not None and v != () and v != []}
-    with _query_runtime(config, needs_embeddings=needs_embeddings) as runtime:
+    with (
+        _exit_when_unavailable(),
+        _query_runtime(config, needs_embeddings=needs_embeddings) as runtime,
+    ):
         try:
             request = parse_arguments(tool, cleaned)
             # The same corpus hint and staleness footer the MCP door adds, from the

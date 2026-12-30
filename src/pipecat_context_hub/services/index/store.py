@@ -135,11 +135,19 @@ class IndexStore:
         """Path to the index data directory."""
         return self._data_dir
 
+    @property
+    def location(self) -> str:
+        """The data directory, as ``get_hub_status`` reports it."""
+        return str(self._data_dir)
+
     def clear(self) -> None:
         """Drop all records from both indexes for a clean rebuild."""
         self._vector.clear()
         self._fts.clear()
         logger.info("IndexStore cleared")
+
+    def publish(self) -> None:
+        """Nothing to do: every write to this store is live at once."""
 
     def compact_vector(self) -> int:
         """Rebuild the vector graph without dead elements. Returns records kept."""
