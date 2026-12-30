@@ -19,13 +19,16 @@ example. `files[0].scope` says what `content` holds:
 - `full_file`: the whole file.
 - `excerpt`: lines `line_start` to `line_end` of `total_lines`. An answer has at most 50,000
   characters, so a long file comes as the lines around the match. To read on, call again with
-  `line_start` (CLI `--line-start`) set to `line_end + 1`; start with 1 to read all of it. If
-  `line_truncated` is true, one line alone was too long and is cut.
+  `line_start` (CLI `--line-start`) set to `line_end + 1`, until `line_end` equals `total_lines`;
+  start with 1 to read all of it. Above 1 the README is left out. If `line_truncated` is true,
+  `content` is only a part of one line that is too long.
 - `chunk`: only the indexed chunk. The file could not be rebuilt from the index, or the ID is not
   one of example code. `evidence.unknown` says why.
 
-`citation.line_range` is the part that the search matched. `capability_tags` has the same tags as in
-`search_examples`; `metadata.capabilities` is always empty here. `readme_truncated` says that the README
+`citation.line_range` gives the lines of the indexed chunk, without its overlap with the chunk before
+it; the search can have matched in that overlap. `capability_tags` has the same tags as in
+`search_examples`; `metadata.capabilities` is always empty here. Of `capability_tags` and
+`metadata.key_files` only the first 100 are returned, in at most 8,000 characters each. `readme_truncated` says that the README
 was cut to leave room for the file; `include_readme=false` (CLI `--no-readme`) leaves it out. For
 more lines of an example use `line_start` here, not `get_code_snippet` with a `path`: the line
 numbers that it has for example code can be wrong in files with more than one chunk.

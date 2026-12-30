@@ -140,7 +140,13 @@ class TaxonomyEntry(BaseModel):
             "answer, because the index does not hold those: see its capability_tags."
         ),
     )
-    key_files: list[str] = Field(default_factory=list, description="Primary files in this example.")
+    key_files: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Primary files in this example. get_example returns at most the first 100, in 8,000 "
+            "characters."
+        ),
+    )
     summary: str = Field(default="", description="Short auto-generated summary.")
     readme_content: str | None = Field(default=None, description="README contents if present.")
     commit_sha: str | None = Field(default=None, description="Git commit SHA at index time.")
@@ -443,7 +449,8 @@ class GetExampleInput(BaseModel):
         ge=1,
         description=(
             "Return the file from this line on. To read on after an answer with scope "
-            "'excerpt', pass its line_end + 1. Above 1 the README is left out."
+            "'excerpt', pass its line_end + 1, until line_end equals total_lines. Above 1 the "
+            "README is left out."
         ),
     )
 
@@ -487,10 +494,17 @@ class GetExampleOutput(BaseModel):
         default_factory=list, description="The one file that the example_id belongs to."
     )
     citation: Citation = Field(
-        description="Its line_range is the part of the file that the search matched."
+        description=(
+            "Its line_range gives the lines of the indexed chunk, without its overlap with the "
+            "chunk before it. The search can have matched in that overlap."
+        )
     )
     capability_tags: list[str] = Field(
-        default_factory=list, description="Capability tags, as in search_examples."
+        default_factory=list,
+        description=(
+            "Capability tags, as in search_examples, but at most the first 100, in 8,000 "
+            "characters."
+        ),
     )
     readme_truncated: bool = Field(
         default=False,

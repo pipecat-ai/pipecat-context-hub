@@ -1646,8 +1646,10 @@ class TestServerInstructions:
         tool = next(t for t in iter_tool_definitions() if t.name == "get_example")
         get_help = runner.invoke(get_example_command, ["--help"]).output
         docs = (Path(__file__).parents[2] / "docs" / "tools.md").read_text(encoding="utf-8")
+        reads_on = tool.input_schema["properties"]["line_start"]["description"]
+        assert "until line_end equals total_lines" in reads_on
         for surface in (tool.description, get_help, docs):
-            for name in ("scope", "full_file", "excerpt", "chunk", "line_end"):
+            for name in ("scope", "full_file", "excerpt", "chunk", "line_end", "total_lines"):
                 assert name in surface
             assert "line_start" in surface or "--line-start" in surface
         search_help = runner.invoke(search_examples_command, ["--help"]).output

@@ -140,9 +140,10 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "get_example",
         "Retrieve the source file that a search_examples hit comes from, by its example_id. "
         "Other files of the example are named in metadata.key_files. files[0].scope says what "
-        "content holds: 'full_file', 'excerpt' (a long file: call again with line_start set to "
-        "line_end + 1 to read on, or to 1 to start at the top) or 'chunk' (only the indexed "
-        "part). citation.line_range is the part that the search matched.",
+        "content holds: 'full_file', 'excerpt' (a long file: to read on, call again with "
+        "line_start set to line_end + 1, until line_end equals total_lines; 1 starts at the "
+        "top) or 'chunk' (only the indexed part). citation.line_range gives the lines of the "
+        "hit's chunk, without its overlap with the chunk before it, where the match can also be.",
         GetExampleInput,
         _handle_get_example,
         is_search=True,

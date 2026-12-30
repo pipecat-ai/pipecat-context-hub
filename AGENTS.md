@@ -140,7 +140,8 @@ export PIPECAT_HUB_TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:5432/p
 ```
 
 A change to the filters, tokenizer or scoring in `fts.py` or `vector.py` needs the same change in
-`postgres.py` (it takes the filter keys from `vector.py`'s `EXACT_FILTER_KEYS` / `POST_FILTER_KEYS`).
+`postgres.py` (it takes the filter keys from `vector.py`'s `EXACT_FILTER_KEYS` / `POST_FILTER_KEYS`;
+`source_url` is in neither, because `IndexQuery` allows it only with `filter_only`).
 A change to its tables, or to what they hold, needs a new `_FORMAT`.
 
 Four rules, each enforced in one place:

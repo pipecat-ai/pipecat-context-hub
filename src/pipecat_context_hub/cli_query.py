@@ -634,7 +634,8 @@ def search_examples_command(
     "--line-start",
     default=None,
     type=click.IntRange(min=1),
-    help="Return the file from this line on (to read on: line_end + 1 of the last answer).",
+    help="Return the file from this line on (to read on: line_end + 1 of the last answer, "
+    "until line_end equals total_lines).",
 )
 @click.pass_context
 def get_example_command(
@@ -643,8 +644,10 @@ def get_example_command(
     """Fetch the source file of an example (use after search-examples).
 
     files[0].scope says what its content holds: full_file, excerpt (a long file:
-    read on with --line-start, one more than line_end) or chunk (only the
-    indexed part). citation.line_range is the part that the search matched.
+    read on with --line-start, one more than line_end, until line_end equals
+    total_lines) or chunk (only the indexed part). citation.line_range gives
+    the lines of the hit's chunk, without its overlap with the chunk before it,
+    where the match can also be.
     """
     _invoke(
         ctx,

@@ -706,7 +706,7 @@ the indexed pipecat version; re-verify against the current registry if they drif
     with the first line of the file and equals it at the commit in `citation.commit_sha`, and
     `citation.line_range` lies inside it. Then take a hit in a file of more than 50,000
     characters: `scope` is `excerpt`, and `--line-start` with `line_end + 1` continues it
-    without a gap. Run it with both storages when the index code changed.
+    without a gap until `line_end` equals `total_lines`. Run it with both storages when the index code changed.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.

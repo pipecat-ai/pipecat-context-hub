@@ -138,7 +138,7 @@ Apply the same preferences, detail lookups, citations and evidence rules below.
 Installed help controls flag mapping: `version_filter="compatible_only"` uses
 `--compatible-only` with `--pipecat-version`; lifecycle `version` uses
 `--at-version`; example `tags` use repeated `--tag`; `include_readme=false` uses
-`--no-readme`. The handler-operation table above names internal fields; map them
+`--no-readme`; `line_start` uses `--line-start`. The handler-operation table above names internal fields; map them
 to verified CLI flags. Never run `refresh`,
 `install`, reset/repair, package-manager commands or Cloud commands as recovery.
 
@@ -158,8 +158,8 @@ separating multiple concepts with ` + ` or ` & ` (for example `TTS + STT`).
 Check that hits cover each requested concept. Read the relevant page/section
 with `get_doc` and the relevant example with `get_example`. If its answer has
 `files[0].scope`, only `full_file` means the whole file: for an `excerpt` read on with
-`line_start` set to `line_end + 1` when more is needed, and treat a `chunk` as a
-fragment. An answer without `scope` comes from an older Context Hub and is a
+`line_start` set to `line_end + 1` when more is needed, until `line_end` equals
+`total_lines`, and treat a `chunk` as a fragment. An answer without `scope` comes from an older Context Hub and is a
 fragment too. Use `search_api`
 and `get_code_snippet` where a concrete API assertion needs definition evidence.
 Check deprecations for Pipecat imports before recommending them. A name that matches no registry symbol exactly but names deprecated members returns no verdict and lists them; query one of the listed symbols. A null `status` with `candidates` is that hint, not a clean `current`.

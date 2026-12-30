@@ -38,6 +38,7 @@ from pipecat_context_hub.shared.types import (
     GetExampleOutput,
     IndexQuery,
     IndexResult,
+    TaxonomyEntry,
 )
 from tests.unit.test_index_store import _make_record
 
@@ -520,6 +521,9 @@ def test_names_are_limited_in_number_and_size() -> None:
     assert fit_names(["a"] * 200) == ["a"] * 100
     assert fit_names(["é" * 100] * 50, chars=1300) == ["é" * 100] * 2
     assert fit_names([]) == []
+    for model, field in ((TaxonomyEntry, "key_files"), (GetExampleOutput, "capability_tags")):
+        description = model.model_fields[field].description
+        assert description and "at most the first 100, in 8,000 characters" in description
 
 
 def test_a_file_has_to_say_what_it_holds() -> None:
