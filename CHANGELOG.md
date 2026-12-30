@@ -69,6 +69,9 @@ This changelog retains repository and Context Hub package history.
   now `"older_targeted"`. A user on a development version gets `"compatible"` if the pin allows it.
   `Pipecat_AI` is read as `pipecat-ai`. A requirement with an environment marker no longer counts,
   because it does not hold for everyone. Run `refresh --force` once for the last two.
+- **A malformed dependency file in an indexed repo no longer stops `refresh`**, for example with
+  thousands of nested brackets, and a version with thousands of digits no longer makes a search
+  fail. Both are read as no version.
 - **`refresh` indexes the framework again when a release tag is added to the commit that it has.** The
   commit was unchanged, so the examples kept the version from before while `status` showed the new one.
 - **A tag that names no release no longer hides the release before it.** With a tag such as

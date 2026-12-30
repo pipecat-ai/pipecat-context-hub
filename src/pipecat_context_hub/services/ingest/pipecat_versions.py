@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import NamedTuple
 
 from git import Repo as GitRepo
-from packaging.requirements import InvalidRequirement, Requirement
+from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
@@ -19,6 +20,16 @@ from pipecat_context_hub.services.ingest.ingest_filters import is_plain_file
 from pipecat_context_hub.shared.versioning import exact_release_version
 
 logger = logging.getLogger(__name__)
+
+
+# Far more than a version constraint needs, and little enough that each number in it can be
+# converted: Python refuses one of more than 4,300 digits.
+_PIN_RE = re.compile(r"[ -~]{1,200}")
+
+
+def _usable(pin: object) -> str | None:
+    """*pin* if the index can hold it and the scorer can read it, else None."""
+    return pin if isinstance(pin, str) and _PIN_RE.fullmatch(pin) else None
 
 
 def _pipecat_pin(dependencies: Iterable[object]) -> str | None:
@@ -30,10 +41,10 @@ def _pipecat_pin(dependencies: Iterable[object]) -> str | None:
     for dependency in dependencies:
         try:
             requirement = Requirement(dependency)  # type: ignore[arg-type]
-        except (InvalidRequirement, TypeError):
+        except Exception:  # not only `InvalidRequirement`: brackets can nest too deep
             continue
         if canonicalize_name(requirement.name) == "pipecat-ai" and requirement.marker is None:
-            return str(requirement.specifier) or None
+            return _usable(str(requirement.specifier))
     return None
 
 
@@ -67,7 +78,7 @@ def _parse_pipecat_version_from_package_json(path: Path) -> str | None:
         for section in ("dependencies", "devDependencies"):
             version = data.get(section, {}).get("@pipecat-ai/client-js")
             if version:
-                return str(version)
+                return _usable(version)
     except Exception:
         return None
     return None

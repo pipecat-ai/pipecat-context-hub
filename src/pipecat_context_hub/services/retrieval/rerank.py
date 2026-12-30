@@ -128,8 +128,8 @@ def compute_version_compatibility(
         return ("unknown", 0.0)
 
     try:
-        from packaging.specifiers import InvalidSpecifier, SpecifierSet
-        from packaging.version import InvalidVersion, Version
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
 
         user_v = Version(user_version)
         pin = chunk_version_pin.strip()
@@ -168,7 +168,7 @@ def compute_version_compatibility(
         if "newer_required" in sides:
             return ("newer_required", VERSION_PENALTY)
         return ("older_targeted" if sides else "unknown", 0.0)
-    except (InvalidVersion, InvalidSpecifier, TypeError):
+    except (ValueError, TypeError):  # also a number with too many digits for Python
         return ("unknown", 0.0)
 
 

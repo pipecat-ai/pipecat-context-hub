@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from git import Repo as GitRepo
 
+from pipecat_context_hub.services.ingest.github_ingest import GitHubRepoIngester
 from pipecat_context_hub.services.ingest.pipecat_versions import (
     _extract_pipecat_version,
     _parse_pipecat_version_from_package_json,
@@ -18,6 +19,10 @@ from pipecat_context_hub.services.ingest.pipecat_versions import (
     _parse_pipecat_version_from_requirements,
     describe_framework_checkout,
 )
+from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
+from pipecat_context_hub.services.retrieval.rerank import compute_version_compatibility
+from pipecat_context_hub.shared.config import HubConfig, StorageConfig
+from tests._ingest_helpers import create_git_repo, make_mock_writer
 
 
 class TestParsePyproject:
@@ -279,6 +284,107 @@ class TestExtractPipecatVersion:
             '[project]\ndependencies = ["pipecat-ai==0.0.1"]\n'
         )
         assert _extract_pipecat_version(example, repo_root) is None
+
+
+_NESTED = "(" * 3_000 + "os_name == 'a'" + ")" * 3_000
+
+# What a dependency file can ask for, and the pin that it gives.
+_REQUIREMENTS = {
+    "pipecat-ai": None,
+    "pipecat-ai>=1.0,<2": "<2,>=1.0",
+    "pipecat-ai==1.*": "==1.*",
+    "pipecat-ai===x": "===x",
+    "pipecat-ai==" + "1" * 198: "==" + "1" * 198,  # 200 characters
+    "pipecat-ai==" + "1" * 199: None,
+    "pipecat-ai==" + "1" * 5_000: None,
+    "pipecat-ai" + ",".join(f"!=1.{n}" for n in range(100)): None,
+    f"pipecat-ai==1.0; {_NESTED}": None,
+    "pipecat-ai===1.0\u00e9": None,
+    "pipecat-ai==1.0\0": None,
+    "pipecat-ai==": None,
+    "pipecat-ai @ https://example.com/a.whl": None,
+}
+_CLIENT_JS_VERSIONS = {
+    "^1.7.0": "^1.7.0",
+    ">=1.7.0 <2": ">=1.7.0 <2",
+    "workspace:*": "workspace:*",
+    "": None,
+    "1" * 200: "1" * 200,
+    "1" * 201: None,
+    "1" * 5_000: None,
+    "1.0\0": None,
+    "1.0\ud800": None,
+    "1.0\n": None,
+    "1.0\u00e9": None,
+    7: None,
+    None: None,
+    ("1.0",): None,
+}
+
+
+class TestAnyDependencyFile:
+    """Anyone who can commit to an indexed repo writes these files. Whatever is in one, it
+    gives a version that the index can hold and the scorer can read, or none."""
+
+    @pytest.mark.parametrize(
+        "name, content, expected",
+        [
+            *(
+                pytest.param(name, text, pin, id=f"{name}-{n}")
+                for n, (requirement, pin) in enumerate(_REQUIREMENTS.items())
+                for name, text in (
+                    ("requirements.txt", requirement),
+                    ("pyproject.toml", f"project.dependencies = [{json.dumps(requirement)}]"),
+                )
+            ),
+            *(
+                pytest.param(
+                    "package.json",
+                    json.dumps({"devDependencies": {"@pipecat-ai/client-js": version}}),
+                    pin,
+                    id=f"package.json-{n}",
+                )
+                for n, (version, pin) in enumerate(_CLIENT_JS_VERSIONS.items())
+            ),
+            # The rest of the file is no reason to fail either.
+            ("requirements.txt", f"x; {_NESTED}\nx=={'1' * 5_000}\npipecat-ai==1.0", "==1.0"),
+            ("pyproject.toml", "a = " + "[" * 100_000, None),
+            ("package.json", "[" * 100_000, None),
+            ("package.json", '{"dependencies": ' + "1" * 5_000 + "}", None),
+        ],
+    )
+    async def test_it_gives_a_usable_version_or_none(
+        self, tmp_path: Path, name: str, content: str, expected: str | None
+    ) -> None:
+        slug = "org/repo"
+        files = {"src/pkg/__init__.py": "x = 1\n", "examples/bot/bot.py": "y = 1\n"}
+        repo_path = tmp_path / "repos/org_repo"
+        create_git_repo(repo_path, files)
+        for directory in ("src/pkg", "examples/bot"):
+            (repo_path / directory / name).write_text(content, encoding="utf-8")
+        config = HubConfig(storage=StorageConfig(data_dir=tmp_path))
+        writer = make_mock_writer()
+
+        source = await SourceIngester(config, writer, slug).ingest()
+        examples = await GitHubRepoIngester(config, writer).ingest(
+            repos=[slug], prefetched={slug: (repo_path, "HEAD")}
+        )
+
+        assert source.errors == examples.errors == []
+        pins = {
+            record.path: record.metadata.get("pipecat_version_pin")
+            for call in writer.upsert.call_args_list
+            for record in call.args[0]
+        }
+        assert pins["examples/bot/bot.py"] == expected
+        assert pins["src/pkg/__init__.py"] == (None if name == "package.json" else expected)
+        for pin in pins.values():
+            assert compute_version_compatibility("1.2.0", pin)[0] in (
+                "compatible",
+                "newer_required",
+                "older_targeted",
+                "unknown",
+            )
 
 
 class TestDescribeFrameworkCheckout:

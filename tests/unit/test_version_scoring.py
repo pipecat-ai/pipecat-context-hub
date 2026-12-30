@@ -226,6 +226,15 @@ class TestComputeVersionCompatibility:
         assert label == "unknown"
         assert penalty == 0.0
 
+    @pytest.mark.parametrize("prefix", ["", "==", ">=1,!=", "^"])
+    @pytest.mark.parametrize("is_source", [True, False])
+    def test_a_number_that_python_refuses_to_read(self, prefix: str, is_source: bool) -> None:
+        """An index can hold such a pin, and one must not make every search fail."""
+        number = "1" * 5_000
+        for user, pin in (("1.0", prefix + number), (number, f"{prefix}1"), (number, number)):
+            found = compute_version_compatibility(user, pin, is_source=is_source)
+            assert found == ("unknown", 0.0)
+
     def test_invalid_specifier(self) -> None:
         label, penalty = compute_version_compatibility("0.0.95", ">>>bad")
         assert label == "unknown"
