@@ -168,18 +168,57 @@ class TestComputeVersionCompatibility:
         assert label == "newer_required"
         assert penalty == VERSION_PENALTY
 
+    @pytest.mark.parametrize(
+        ("pin", "below", "inside", "above"),
+        [
+            # The label of a user below, inside and above what the pin allows. "-": there is
+            # no such side.
+            ("==1.19.*", "1.18.0", "1.19.4", "1.20.0"),
+            ("==1.*", "0.0.99", "1.20.0", "2.0.0"),
+            ("==1.19.0", "1.18.0", "1.19.0", "1.20.0"),
+            ("===1.19.0", "1.18.0", "1.19.0", "1.20.0"),
+            ("~=1.19.0", "1.18.0", "1.19.4", "1.20.0"),
+            (">=1.19", "1.18.0", "1.19.0", "-"),
+            (">1.19", "1.19", "1.20.0", "-"),
+            ("<1.19", "-", "1.18.0", "1.19.0"),
+            ("<=1.19", "-", "1.19.0", "1.20.0"),
+            (">=1.0,==1.19.*", "1.18.0", "1.19.4", "1.20.0"),
+            ("==1.19.*,<3", "1.18.0", "1.19.4", "1.20.0"),
+            (">=1.19,<2,!=1.20.*", "1.18.0", "1.21.0", "2.0.0"),
+            # A user on a prerelease has a version like any other.
+            (">=1.19", "1.19.0rc1", "1.20.0.dev3", "-"),
+            ("==1.19.*", "1.18.0.dev3", "1.19.1.dev3", "1.20.0rc1"),
+        ],
+    )
+    @pytest.mark.parametrize("is_source", [False, True])
+    def test_on_which_side_of_the_pin_the_user_is(
+        self, pin: str, below: str, inside: str, above: str, is_source: bool
+    ) -> None:
+        for user, expected in (
+            (below, ("newer_required", VERSION_PENALTY)),
+            (inside, ("compatible", 0.0)),
+            (above, ("older_targeted", 0.0)),
+        ):
+            if user != "-":
+                found = compute_version_compatibility(user, pin, is_source=is_source)
+                assert found == expected, user
+
+    @pytest.mark.parametrize("pin", ["!=1.19.*", ">=1.0,!=1.19.*", "!=1.19.4,<2"])
+    def test_an_excluded_version_has_no_side(self, pin: str) -> None:
+        assert compute_version_compatibility("1.19.4", pin) == ("unknown", 0.0)
+
     def test_framework_source_says_nothing_to_an_older_user(self) -> None:
         """The indexed release does not say when an API was added."""
-        label, penalty = compute_version_compatibility("1.18.0", "1.19.0", framework_source=True)
+        label, penalty = compute_version_compatibility("1.18.0", "1.19.0", is_source=True)
         assert (label, penalty) == ("unknown", 0.0)
 
     def test_framework_source_fits_the_indexed_and_later_versions(self) -> None:
         for user in ("1.19.0", "1.20.0"):
-            result = compute_version_compatibility(user, "1.19.0", framework_source=True)
+            result = compute_version_compatibility(user, "1.19.0", is_source=True)
             assert result == ("compatible", 0.0)
 
     def test_source_with_a_dependency_still_needs_the_newer_version(self) -> None:
-        label, penalty = compute_version_compatibility("1.18.0", ">=1.19", framework_source=True)
+        label, penalty = compute_version_compatibility("1.18.0", ">=1.19", is_source=True)
         assert (label, penalty) == ("newer_required", VERSION_PENALTY)
 
     def test_invalid_user_version(self) -> None:
