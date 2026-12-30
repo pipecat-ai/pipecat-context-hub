@@ -12,6 +12,11 @@ independent plugin release history and is included in prepared plugin copies.
   `status` and `candidates` is a hint for a bare member name (query one of the listed
   symbols), not a clean `current`.
 
+### Fixed
+
+- The `explore` skill now works with an index in Postgres (`PIPECAT_HUB_DATABASE_URL`). It
+  looked for the index files first, and reported retrieval as unavailable without them.
+
 ## [0.2.4] - 2026-10-23
 
 > Submitted to OpenAI for review. The submitted artifact is frozen; later
