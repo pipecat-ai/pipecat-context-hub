@@ -65,6 +65,13 @@ _OPEN_TAG_RE = re.compile(
     rf"<(?:{_STRIP_TAG_ALT})(?:\s[^>]*)?\s*/?>",
 )
 _CLOSE_TAG_RE = re.compile(rf"</(?:{_ALL_TAG_NAMES})>")
+
+# A documented parameter or response field. Its name, type and default are only in the
+# attributes, and their values can hold ">" (``type="Record<string, unknown>"``), so
+# ``_OPEN_TAG_RE`` is not enough for it.
+_ATTRIBUTE = r"""([\w-]+)(?:=(?:"([^"]*)"|'([^']*)'|\{([^{}]*)\}))?"""
+_FIELD_TAG_RE = re.compile(rf"<(?:ParamField|ResponseField)((?:\s+{_ATTRIBUTE})*)\s*/?>")
+_ATTRIBUTE_RE = re.compile(_ATTRIBUTE)
 _COLLAPSE_BLANKS_RE = re.compile(r"\n{3,}")
 
 
@@ -119,10 +126,36 @@ def _make_admonition(match: re.Match[str], tag_name: str) -> str:
     return "\n".join(bq_lines)
 
 
+def _render_field_tag(match: re.Match[str]) -> str:
+    """Write the opening tag of a field as text, much as the docs site's own .md pages do.
+
+    ``<ParamField path="timeout" type="float" required>`` becomes
+    ``**timeout** `float` *required*``.
+    """
+    # A bare attribute, such as ``required``, has no value and is true.
+    attributes = {
+        name: next((value for value in values if value), "" if "=" in whole else "true")
+        for whole, name, *values in (
+            (m.group(0), *m.groups()) for m in _ATTRIBUTE_RE.finditer(match.group(1))
+        )
+    }
+    name = attributes.get("path") or attributes.get("name")
+    if not name:
+        return ""
+    parts = [f"**{name}**"]
+    if attributes.get("type"):
+        parts.append(f"`{attributes['type']}`")
+    parts += [f"*{flag}*" for flag in ("required", "deprecated") if attributes.get(flag) == "true"]
+    if attributes.get("default"):
+        parts.append(f"(default: `{attributes['default']}`)")
+    return " ".join(parts)
+
+
 def _clean_mintlify_tags(text: str) -> str:
     """Convert Mintlify XML-like tags to clean markdown.
 
     - Admonition tags (Note, Warning, Tip, Info) become blockquotes.
+    - Field tags (ParamField, ResponseField) become a line with the name, type and default.
     - Structural/UI tags are stripped, preserving inner content.
     """
     for tag_name, pattern in _ADMONITION_RE.items():
@@ -130,6 +163,8 @@ def _clean_mintlify_tags(text: str) -> str:
             lambda m, t=tag_name: _make_admonition(m, t),  # type: ignore[misc]
             text,
         )
+
+    text = _FIELD_TAG_RE.sub(_render_field_tag, text)
 
     # Strip remaining structural tags but keep inner content
     text = _OPEN_TAG_RE.sub("", text)

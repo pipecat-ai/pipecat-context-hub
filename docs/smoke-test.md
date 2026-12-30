@@ -700,6 +700,12 @@ the indexed pipecat version; re-verify against the current registry if they drif
     running, `search_api` for `0` repeated 100 times, with spaces between, answers within
     a few seconds (its keyword half once ran for over a minute).
 
+71. **Field names in docs pages.** After a `refresh --force`, run
+    `uv run pipecat-context-hub get-doc --path /api-reference/server/frames/system-frames.md` and
+    expect ``**timeout** `float` *required*`` under `UserIdleTimeoutUpdateFrame`. The page once had
+    only "New idle timeout in seconds", without the name of the field. Unit-side counterpart:
+    `test_a_field_keeps_its_name_type_and_default`.
+
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.
 

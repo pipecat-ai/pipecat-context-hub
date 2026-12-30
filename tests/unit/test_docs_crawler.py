@@ -200,6 +200,54 @@ class TestCleanMintlifyTags:
         assert "<ParamField" not in result
         assert "API key" in result
 
+    @pytest.mark.parametrize(
+        ("tag", "line"),
+        [
+            # Every form that docs.pipecat.ai used on 2026-12-30.
+            (
+                '<ParamField path="timeout" type="float" required>',
+                "**timeout** `float` *required*",
+            ),
+            (
+                '<ParamField\n  path="x"\n  type="int | None"\n  default="None"\n>',
+                "**x** `int | None` (default: `None`)",
+            ),
+            (
+                '<ParamField path="fatal" type="bool" default="False" deprecated>',
+                "**fatal** `bool` *deprecated* (default: `False`)",
+            ),
+            ('<ParamField path="id" type="string" required={false}>', "**id** `string`"),
+            (
+                '<ParamField path="label" type="string" required={true} default="rtvi-ai">',
+                "**label** `string` *required* (default: `rtvi-ai`)",
+            ),
+            (
+                """<ParamField path="extra" type="Mapping[str, Any]" default='{"a": True}'>""",
+                '**extra** `Mapping[str, Any]` (default: `{"a": True}`)',
+            ),
+            (
+                '<ParamField path="metadata" type="Record<string, unknown>" optional>',
+                "**metadata** `Record<string, unknown>`",
+            ),
+            (
+                '<ParamField path="on_bus_message" type="async (message: BusMessage) -> None">',
+                "**on_bus_message** `async (message: BusMessage) -> None`",
+            ),
+            (
+                '<ResponseField name="video" type="boolean" default={false}>',
+                "**video** `boolean` (default: `false`)",
+            ),
+            ('<ResponseField name="Returns">', "**Returns**"),
+        ],
+    )
+    def test_a_field_keeps_its_name_type_and_default(self, tag: str, line: str):
+        name = tag[1:].split()[0]
+        result = _clean_mintlify_tags(f"{tag}\n  What it does.\n</{name}>")
+        assert result == f"{line}\n  What it does."
+
+    def test_a_self_closing_field_keeps_its_name(self):
+        assert _clean_mintlify_tags('<ParamField path="a" type="str" />') == "**a** `str`"
+
     def test_converts_note_to_blockquote(self):
         text = "<Note>Important info here.</Note>"
         result = _clean_mintlify_tags(text)
