@@ -3656,18 +3656,18 @@ class TestRefreshProvenanceMetadata:
         with patch(
             "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
             return_value=("1.6.0", 55),
-        ) as mock_describe:
+        ):
             result = CliRunner().invoke(main, ["refresh"])
 
         assert result.exit_code == 0, result.output
         # The framework's records were never deleted, so nothing about it is
         # restamped.
         mock_store.delete_by_repo.assert_not_awaited()
-        mock_describe.assert_not_called()
 
         written = {call.args[0]: call.args[1] for call in mock_store.set_metadata.call_args_list}
         for batch_call in mock_store.set_metadata_batch.call_args_list:
             written.update(batch_call.args[0])
+        assert "repo:pipecat-ai/pipecat:pipecat_version" not in written
         assert "indexed_framework_version" not in written
         assert "indexed_framework_commits_ahead" not in written
 
@@ -4225,16 +4225,16 @@ class TestRefreshRecordReplacementGate:
         with patch(
             "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
             return_value=("1.6.0", 0),
-        ) as mock_describe:
+        ):
             result = CliRunner().invoke(main, ["refresh"])
 
         assert result.exit_code == 0, result.output
         assert dep_map_path.read_bytes() == prior_bytes
         deleted_repos = [call.args[0] for call in mock_store.delete_by_repo.call_args_list]
         assert self.FRAMEWORK_SLUG not in deleted_repos
-        mock_describe.assert_not_called()
 
         written = self._written(mock_store)
+        assert f"repo:{self.FRAMEWORK_SLUG}:pipecat_version" not in written
         assert "indexed_framework_version" not in written
         assert "indexed_framework_commits_ahead" not in written
 
@@ -4587,6 +4587,7 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
             "docs:content_hash": hashlib.sha256(content.encode()).hexdigest(),
             **_sha_metadata("abc123"),
             f"repo:{self.FRAMEWORK_SLUG}:commit_sha": "same-framework-sha",
+            f"repo:{self.FRAMEWORK_SLUG}:pipecat_version": "1.5.0+0",
             "indexed_framework_version": "1.5.0",
             "indexed_framework_commits_ahead": "0",
             "deprecation_map_commit_sha": "same-framework-sha",
@@ -7209,6 +7210,7 @@ class TestDeleteRepoIndexDataBookkeepingGuard:
             "indexed_framework_commits_ahead",
             "deprecation_map_commit_sha",
             f"repo:{_FRAMEWORK_REPO}:commit_sha",
+            f"repo:{_FRAMEWORK_REPO}:pipecat_version",
             f"repo:{_FRAMEWORK_REPO}:cleanup_failed",
             f"repo:{_FRAMEWORK_REPO}:vector_empty",
         }

@@ -910,8 +910,10 @@ def _extract_pipecat_version(
     return None
 
 
-def describe_framework_checkout(repo_path: Path) -> tuple[str | None, int | None]:
-    """Describe a checkout as (nearest release tag, commits ahead of that tag).
+def describe_framework_checkout(
+    repo_path: Path, commit: str = "HEAD"
+) -> tuple[str | None, int | None]:
+    """Describe *commit* as (nearest release tag, commits ahead of that tag).
 
     A ``head`` refresh tracks the default branch, where the nearest tag is a
     floor rather than an identity — a checkout eighty commits past ``v1.5.0``
@@ -926,7 +928,7 @@ def describe_framework_checkout(repo_path: Path) -> tuple[str | None, int | None
     """
     try:
         repo = GitRepo(str(repo_path))
-        described = str(repo.git.describe("--tags", "--long")).strip()
+        described = str(repo.git.describe("--tags", "--long", commit)).strip()
     except GitCommandError:
         # The ordinary case: a tag-less clone. `git describe` exits non-zero
         # with "no names found", which is expected often enough not to log.
@@ -964,6 +966,66 @@ def _get_framework_version(repo_path: Path) -> str | None:
 
 # Framework repo slug — examples in this repo derive version from git tag.
 _FRAMEWORK_REPO = "pipecat-ai/pipecat"
+
+
+class PipecatVersions:
+    """Which Pipecat version the chunks of a repo are for: the one rule of both ingesters.
+
+    All of the framework repo is for the release that ``refresh`` checked out,
+    *framework_checkout_version*. If that is None, git describes the checkout. Its nearest
+    tag is then only a floor, which will do for an example. *api_source* has none past
+    that tag, because it holds APIs that no release has.
+
+    Any other repo is for the version that its nearest dependency file asks for. An
+    example without a Python one can take that of ``@pipecat-ai/client-js``.
+
+    A file that cannot be read is added to *errors*, once.
+    """
+
+    def __init__(
+        self,
+        repo_slug: str,
+        repo_path: Path,
+        errors: list[str],
+        *,
+        framework_checkout_version: str | None,
+        api_source: bool,
+    ) -> None:
+        self._repo_slug = repo_slug
+        self._repo_path = repo_path
+        self._errors = errors
+        self._api_source = api_source
+        self._by_directory: dict[Path, str | None] = {}
+        self._is_framework = repo_slug == _FRAMEWORK_REPO
+        self._framework_version: str | None = None
+        if not self._is_framework:
+            return
+        if framework_checkout_version is not None:
+            self._framework_version = framework_checkout_version.strip()
+        elif api_source:
+            tag, commits_ahead = describe_framework_checkout(repo_path)
+            self._framework_version = tag if commits_ahead == 0 else None
+        else:
+            self._framework_version = _get_framework_version(repo_path)
+
+    def of(self, directory: Path) -> str | None:
+        """The version that the files directly in *directory* are for."""
+        if self._is_framework:
+            return self._framework_version
+        if directory not in self._by_directory:
+            self._by_directory[directory] = self._declared(directory)
+        return self._by_directory[directory]
+
+    def _declared(self, directory: Path) -> str | None:
+        try:
+            return _extract_pipecat_version(
+                directory, self._repo_path, client_js=not self._api_source
+            )
+        except OSError as exc:
+            error = f"Error reading the Pipecat version of {self._repo_slug}: {exc}"
+            if error not in self._errors:  # a file further up is read for each directory
+                self._errors.append(error)
+            return None
 
 
 def _build_chunk_metadata(
@@ -1176,33 +1238,13 @@ class GitHubRepoIngester:
         now = datetime.now(tz=UTC)
         chunking = self._config.chunking
 
-        # Extract pipecat version: framework repo uses git tag,
-        # other repos extract per-example-directory from dependency files.
-        is_framework = repo_slug == _FRAMEWORK_REPO
-        # Derived into its own name rather than rebound onto the parameter, so
-        # `framework_checkout_version` stays immutable and readable as the
-        # caller's input.
-        chunk_version: str | None = None
-        if is_framework:
-            if framework_checkout_version is not None:
-                # A caller-provided tag is an exact release identity, already
-                # normalized by the caller (e.g. `exact_release_version`).
-                # Unlike git-describe this must not turn a release checkout
-                # into its nearest reachable floor.
-                chunk_version = framework_checkout_version.strip()
-            else:
-                chunk_version = _get_framework_version(repo_path)
-            if chunk_version:
-                logger.debug("Framework version from git tag: %s", chunk_version)
-
-        def version_in(directory: Path) -> str | None:
-            try:
-                return _extract_pipecat_version(directory, repo_path)
-            except OSError as exc:
-                error = f"Error reading the Pipecat version of {repo_slug}: {exc}"
-                if error not in errors:  # a file further up is read for each example
-                    errors.append(error)
-                return None
+        versions = PipecatVersions(
+            repo_slug,
+            repo_path,
+            errors,
+            framework_checkout_version=framework_checkout_version,
+            api_source=False,
+        )
 
         is_root_fallback = repo_path in example_dirs
         duplicate_files_skipped = 0
@@ -1219,11 +1261,7 @@ class GitHubRepoIngester:
                     repo_slug,
                 )
 
-            # Version extraction: framework uses git tag, others walk-up.
-            if is_framework:
-                ex_version = chunk_version
-            else:
-                ex_version = version_in(ex_dir)
+            ex_version = versions.of(ex_dir)
 
             # When the repo root IS the example, skip top-level non-source
             # dirs (tests/, docs/, .github/, …) to avoid polluting example
@@ -1355,13 +1393,7 @@ class GitHubRepoIngester:
                 )
             root_taxonomy = taxonomy_lookup.get(".")
 
-            # Version for root-level files: use repo-root extraction. For the
-            # framework repo, reuse the already-derived `chunk_version` (which
-            # falls back to `_get_framework_version(repo_path)` when
-            # `framework_checkout_version` is None) rather than
-            # `framework_checkout_version` directly, so a None checkout
-            # version doesn't leave root-level framework files unversioned.
-            root_version = chunk_version if is_framework else version_in(repo_path)
+            root_version = versions.of(repo_path)
 
             root_files = _iter_root_level_code_files(repo_path, unlisted)
             for code_file in root_files:

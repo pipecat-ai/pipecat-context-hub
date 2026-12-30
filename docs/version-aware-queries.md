@@ -28,8 +28,8 @@ result is `"newer_required"` if your version is below what the requirement allow
 
 The framework repo is indexed at its newest release tag (`latest`), which
 re-resolves on every refresh — a plain incremental `refresh` picks up a new
-release without `--force`. Prereleases are skipped unless the repo has nothing
-else.
+release without `--force`, also if its tag is on a commit that is indexed already.
+Prereleases are skipped unless the repo has nothing else.
 
 After a pipecat upgrade, though, prefer `refresh --force`. A new release replaces
 the framework repo's records, and Chroma only marks deleted vectors dead: the
@@ -41,9 +41,10 @@ Skipping it is safe: queries stay correct and only the graph file is oversized.
 That default keeps the framework aligned with the rest of the index: the docs
 site publishes from a release-time promotion, and the example repos depend on
 released wheels. A default-branch framework checkout would be the only source
-contributing unreleased APIs, and since `indexed_framework_version` is a
-git-describe *floor*, those APIs would be stamped with the previous release's
-number — which reads as "compatible" to a caller running that release.
+contributing unreleased APIs. `search_api` and `get_code_snippet` return those as
+`"unknown"`, so nothing says that your release lacks them. The examples of that
+checkout are labelled with the last release before it, and read as `"compatible"`
+to a caller running that release.
 
 Pin a different version, or ask for the default branch, with
 `--framework-version`:

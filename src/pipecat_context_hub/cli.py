@@ -81,7 +81,8 @@ _MISSING_SENTINEL = "\u2014"
 # provenance, and in Postgres the deprecation map built from it. Cleared
 # together whenever those records are purged, replaced, or fail to re-ingest
 # \u2014 centralised so the call sites that clear them (`_delete_repo_index_data`,
-# `_settle_sources` and two branches in `refresh`) can't drift.
+# `_settle_sources` and two branches in `refresh`) can't drift. What the records themselves
+# say of their version is `_repo_version_key`.
 _FRAMEWORK_PROVENANCE_METADATA_KEYS: tuple[str, ...] = (
     "framework_version",
     "indexed_framework_version",
@@ -196,6 +197,22 @@ def _repo_vector_empty_key(slug: str) -> str:
     return f"repo:{slug}:vector_empty"
 
 
+def _repo_version_key(slug: str) -> str:
+    """The Pipecat version that the indexed records of the framework repo are labelled with,
+    as `_version_label` writes it. No key: none was known, or a version of the hub that did
+    not label source wrote them.
+
+    The commit marker does not say it, because a release tag can be added to a commit that
+    is indexed already. Nor does `indexed_framework_version`, which can be missing while
+    the records are there.
+    """
+    return f"repo:{slug}:pipecat_version"
+
+
+def _version_label(version: str | None, commits_ahead: int | None) -> str | None:
+    return None if version is None else f"{version}+{commits_ahead}"
+
+
 def _repo_reingest_flag_keys(slug: str) -> tuple[str, str]:
     """Flags that each block ``slug``'s unchanged-skip shortcut until a
     successful re-ingest (or the repo's removal) clears them all."""
@@ -268,7 +285,7 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
         flags = (_DOCS_REINGEST_KEY,) if docs else _repo_reingest_flag_keys(source)
         keys = [marker, *flags]
         if source == _FRAMEWORK_REPO:
-            keys += _FRAMEWORK_PROVENANCE_METADATA_KEYS
+            keys += [_repo_version_key(source), *_FRAMEWORK_PROVENANCE_METADATA_KEYS]
         store.restore(None if docs else source, keys, from_live=from_live)
         if from_live:
             store.set_metadata(flags[-1], "1")
@@ -741,7 +758,7 @@ async def _delete_repo_index_data(
         # No framework records left for the pin or provenance to describe.
         # The re-ingest flags too: with the commit marker gone, cleanup never
         # finds this repo again to clear them.
-        repo_keys = [meta_key, *_repo_reingest_flag_keys(slug)]
+        repo_keys = [meta_key, _repo_version_key(slug), *_repo_reingest_flag_keys(slug)]
         delete_keys = (
             [*_FRAMEWORK_PROVENANCE_METADATA_KEYS, *repo_keys]
             if slug == _FRAMEWORK_REPO
@@ -1723,11 +1740,6 @@ def refresh(
     class _FrameworkProvenance:
         """Tracks whether this run's framework repo state is safe to stamp.
 
-        `checkout`: the framework checkout used this run, so the metadata
-        pass below can record which pipecat revision the index reflects.
-        None when the framework repo was not cloned (unconfigured, tainted,
-        or clone failed).
-
         `ready` answers "does the recorded pin/stamp describe what the index
         holds" — previously two identical booleans (`framework_pin_applies`
         and `framework_provenance_ready`) were set together and read once
@@ -1736,10 +1748,11 @@ def refresh(
         its ref was not tainted, and its records were either re-ingested
         error-free or left untouched because the repo was unchanged.
 
-        `checked_out_tag`: the tag of the commit actually checked out for a
-        pinned framework refresh, as returned (and origin-verified) by
-        `clone_or_fetch` itself. None for a `head` (default-branch) refresh
-        or a failed clone.
+        `version` and `commits_ahead`: the release that this run's framework
+        commit is, or is that many commits past. Decided once, after the
+        fetch, for everything that needs it: the skip shortcut, both
+        ingesters and the stamp. Both None if no release is known or the
+        clone failed.
 
         `records_purged_this_run`: True when the framework repo's records
         were deleted this run but its re-ingest did not complete cleanly, so
@@ -1765,9 +1778,9 @@ def refresh(
         written to metadata.
         """
 
-        checkout: Path | None = None
         ready: bool = False
-        checked_out_tag: str | None = None
+        version: str | None = None
+        commits_ahead: int | None = None
         records_purged_this_run: bool = False
         records_replaced_this_run: bool = False
         deprecation_map_published: bool = False
@@ -1953,9 +1966,16 @@ def refresh(
                     )
                 repo_path, commit_sha = clone.path, clone.commit_sha
                 if repo_slug == framework_slug:
-                    # Already concrete for both a `latest` pin and a literal one;
-                    # None at `head`, which carries no release identity.
-                    fw_state.checked_out_tag = clone.resolved_tag
+                    # The tag that `clone_or_fetch` resolved and verified counts, if it
+                    # names a release: `git describe` can choose another one at the same
+                    # commit. A `head` refresh has no tag, and git accepts tags that name
+                    # no release; the nearest release tag is then only a floor.
+                    exact = exact_release_version(clone.resolved_tag)
+                    fw_state.version, fw_state.commits_ahead = (
+                        (exact, 0)
+                        if exact is not None
+                        else describe_framework_checkout(repo_path, commit_sha)
+                    )
                 repo_shas[repo_slug] = commit_sha
                 prefetched[repo_slug] = (repo_path, commit_sha)
             except Exception as exc:
@@ -2044,6 +2064,11 @@ def refresh(
                 index_store.get_metadata(_repo_delete_pending_key(repo_slug)) is not None
             )
             vector_empty = index_store.get_metadata(_repo_vector_empty_key(repo_slug)) is not None
+            # The records of another repo take their version from its files, so the commit
+            # says it all.
+            mislabelled = repo_slug == framework_slug and index_store.get_metadata(
+                _repo_version_key(repo_slug)
+            ) != _version_label(fw_state.version, fw_state.commits_ahead)
             if (
                 not force
                 and stored_sha == commit_sha
@@ -2051,6 +2076,7 @@ def refresh(
                 and repo_slug not in github.recovered_repos
                 and not delete_pending
                 and not vector_empty
+                and not mislabelled
             ):
                 logger.info(
                     "Repo %s unchanged (sha=%s…), skipping",
@@ -2089,6 +2115,13 @@ def refresh(
                     logger.warning(
                         "Repo %s SHA unchanged (sha=%s…) but the vector index "
                         "opened empty since it was indexed — re-ingesting",
+                        repo_slug,
+                        commit_sha[:8],
+                    )
+                elif not force and stored_sha == commit_sha and mislabelled:
+                    logger.info(
+                        "Repo %s SHA unchanged (sha=%s…) but its records do not name the "
+                        "Pipecat version that it is now known as — re-ingesting",
                         repo_slug,
                         commit_sha[:8],
                     )
@@ -2141,15 +2174,19 @@ def refresh(
             repo_has_errors = False
             repo_upserted = 0
 
+            # A checkout past a release is not that release: the ingesters decide what its
+            # records say.
+            checkout_version = (
+                fw_state.version
+                if repo_slug == framework_slug and fw_state.commits_ahead == 0
+                else None
+            )
+
             # Code ingest (per-repo for error tracking)
             code_result = await github.ingest(
                 repos=[repo_slug],
                 prefetched=prefetched,
-                framework_checkout_version=(
-                    exact_release_version(fw_state.checked_out_tag)
-                    if repo_slug == framework_slug
-                    else None
-                ),
+                framework_checkout_version=checkout_version,
             )
             total_upserted += code_result.records_upserted
             repo_upserted += code_result.records_upserted
@@ -2165,7 +2202,9 @@ def refresh(
 
             # Source ingest
             source_ingester = SourceIngester(config, writer, repo_slug)
-            source_result = await source_ingester.ingest()
+            source_result = await source_ingester.ingest(
+                framework_checkout_version=checkout_version
+            )
             total_upserted += source_result.records_upserted
             repo_upserted += source_result.records_upserted
             all_errors.extend(source_result.errors)
@@ -2254,7 +2293,6 @@ def refresh(
             # and "the framework records are coherent with it" — previously
             # two identically-set booleans, now one field.
             fw_state.ready = True
-            fw_state.checkout = prefetched[framework_slug][0]
             fw_state.records_replaced_this_run = (
                 framework_slug in changed_repos and framework_slug in ingested_repos
             )
@@ -2272,6 +2310,13 @@ def refresh(
             sha_key = _repo_sha_key(repo_slug)
             if repo_slug not in changed_repos or repo_slug in ingested_repos:
                 index_store.set_metadata(sha_key, sha)
+                if repo_slug == framework_slug:
+                    version_key = _repo_version_key(repo_slug)
+                    label = _version_label(fw_state.version, fw_state.commits_ahead)
+                    if label is not None:
+                        index_store.set_metadata(version_key, label)
+                    elif index_store.get_metadata(version_key) is not None:
+                        index_store.delete_metadata(version_key)
             else:
                 index_store.set_metadata_batch(
                     {
@@ -2305,7 +2350,7 @@ def refresh(
                 if framework_slug not in ingested_repos:
                     # An unchanged repo was not checked out. Another index that uses this
                     # data dir can have left the clone at another commit, and a new clone
-                    # has no files yet. The version stamp below reads HEAD too.
+                    # has no files yet.
                     await asyncio.to_thread(github.checkout_commit, fw_path, fw_sha)
                 dep_map = build_deprecation_map_from_registry(registry_path, commit_sha=fw_sha)
                 # Merge removed symbols (no-op until pipecat ships removals.json).
@@ -2443,15 +2488,6 @@ def refresh(
             # on-disk map always describe the same revision — see the
             # `deprecation_map_published` field docstring above.
             #
-            # A pinned refresh already knows the verified tag its commit was
-            # resolved from (returned by `clone_or_fetch`) — trust that over
-            # `git describe`, which can pick a different tag when multiple point
-            # at the same commit. But only a tag that *parses as a release*
-            # asserts exactness: git (and this tool's tag-input validation)
-            # accept branch-shaped tags too, and stamping one verbatim would
-            # publish a non-version as `indexed_framework_version` with
-            # `commits_ahead="0"`. Those fall through to describe's floor
-            # semantics, exactly like a `head` refresh.
             # nosec B101 - invariant, not a runtime check: this branch only runs
             # when deprecation_map_published is True, which is set only after
             # dep_map_commit_sha is assigned alongside it (see its field
@@ -2460,24 +2496,12 @@ def refresh(
             assert fw_state.dep_map_commit_sha is not None  # nosec B101
             metadata_to_set["deprecation_map_commit_sha"] = fw_state.dep_map_commit_sha
 
-            exact_version = exact_release_version(fw_state.checked_out_tag)
-            if exact_version is not None:
-                metadata_to_set["indexed_framework_version"] = exact_version
-                metadata_to_set["indexed_framework_commits_ahead"] = "0"
+            if fw_state.version is not None:
+                metadata_to_set["indexed_framework_version"] = fw_state.version
+                metadata_to_set["indexed_framework_commits_ahead"] = str(fw_state.commits_ahead)
             else:
-                # nosec B101 - invariant, not a runtime check: this branch only
-                # runs when fw_state.ready is True, which is set only after
-                # fw_state.checkout is assigned a Path (see the `ready` field
-                # docstring above). AssertionError would mean a caller-contract
-                # bug, not untrusted input.
-                assert fw_state.checkout is not None  # nosec B101
-                indexed_version, commits_ahead = describe_framework_checkout(fw_state.checkout)
-                if indexed_version is not None and commits_ahead is not None:
-                    metadata_to_set["indexed_framework_version"] = indexed_version
-                    metadata_to_set["indexed_framework_commits_ahead"] = str(commits_ahead)
-                else:
-                    metadata_to_delete.append("indexed_framework_version")
-                    metadata_to_delete.append("indexed_framework_commits_ahead")
+                metadata_to_delete.append("indexed_framework_version")
+                metadata_to_delete.append("indexed_framework_commits_ahead")
         elif fw_state.records_replaced_this_run:
             # The framework repo's records were deleted and re-ingested this
             # run, but the deprecation-map build/save failed (else

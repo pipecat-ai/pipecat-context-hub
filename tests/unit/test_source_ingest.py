@@ -13,7 +13,7 @@ import pytest
 from git import Repo as GitRepo
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
-from pipecat_context_hub.services.ingest import source_ingest
+from pipecat_context_hub.services.ingest import github_ingest
 from pipecat_context_hub.services.ingest.ast_extractor import extract_module_info
 from pipecat_context_hub.services.ingest.source_ingest import (
     _SKIP_DIRS,
@@ -623,6 +623,26 @@ class TestSourceIngester:
         assert {"src/pkg/sub/a.py", "stub.pyi", "web/app.ts"} <= {r.path for r in records}
         assert {r.metadata.get("pipecat_version_pin") for r in records} == {expected}
 
+    @pytest.mark.parametrize("extra_commit", [False, True])
+    async def test_the_release_that_was_checked_out_counts(
+        self, tmp_path: Path, extra_commit: bool
+    ):
+        """Not the tag that `git describe` prefers: here the annotated one, no release."""
+        clone_dir = tmp_path / "repos" / "pipecat-ai_pipecat"
+        _create_git_repo(clone_dir, {"src/pipecat/__init__.py": "x = 1\n"})
+        repo = GitRepo(str(clone_dir))
+        repo.git.tag("--no-sign", "v1.5.0")
+        repo.git.tag("--no-sign", "-a", "nightly-build", "-m", "x")
+        if extra_commit:
+            repo.index.commit("later")
+        for given, expected in (("1.5.0", "1.5.0"), (None, None)):
+            writer = _make_mock_writer()
+            ingester = SourceIngester(self._make_config(tmp_path), writer, "pipecat-ai/pipecat")
+            result = await ingester.ingest(framework_checkout_version=given)
+            assert result.errors == []
+            records: list[ChunkedRecord] = writer.upsert.call_args[0][0]
+            assert {r.metadata.get("pipecat_version_pin") for r in records} == {expected}
+
     async def test_an_unreadable_version_is_one_error_of_the_repo(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
@@ -634,7 +654,7 @@ class TestSourceIngester:
         def refuse(directory: Path, root: Path, **_: object) -> str | None:
             raise OSError("no access")
 
-        monkeypatch.setattr(source_ingest, "_extract_pipecat_version", refuse)
+        monkeypatch.setattr(github_ingest, "_extract_pipecat_version", refuse)
         writer = _make_mock_writer()
 
         result = await SourceIngester(self._make_config(tmp_path), writer, "acme/bot").ingest()

@@ -180,7 +180,7 @@ class _FakeSourceIngester:
     def __init__(self, _config: HubConfig, _writer: object, repo_slug: str) -> None:
         self._repo_slug = repo_slug
 
-    async def ingest(self) -> IngestResult:
+    async def ingest(self, **_: object) -> IngestResult:
         return IngestResult(
             source=f"source:{self._repo_slug}",
             records_upserted=1,

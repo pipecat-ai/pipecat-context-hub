@@ -46,7 +46,8 @@ This changelog retains repository and Context Hub package history.
   had `version_compatibility: "unknown"`. Framework source now carries the indexed release, and other
   repos the version that they depend on, so `compatible_only` also leaves out source that needs a
   newer Pipecat. With a version older than the indexed release, framework source stays `"unknown"`:
-  the index does not know when an API was added. Run `refresh --force` once to label an existing index.
+  the index does not know when an API was added. The next `refresh` labels the framework in an
+  existing index; run `refresh --force` once to label the other repos.
 
 ### Security
 - **Ignore three `orjson` pip-audit advisories** (`CVE-2026-111182`, `CVE-2026-111189`,
@@ -63,6 +64,8 @@ This changelog retains repository and Context Hub package history.
   now `"older_targeted"`. A user on a development version gets `"compatible"` if the pin allows it.
   `Pipecat_AI` is read as `pipecat-ai`. A requirement with an environment marker no longer counts,
   because it does not hold for everyone. Run `refresh --force` once for the last two.
+- **`refresh` indexes the framework again when a release tag is added to the commit that it has.** The
+  commit was unchanged, so the examples kept the version from before while `status` showed the new one.
 - **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
   The file, or the Pipecat version that it names, was left out of the index without a word, and the
   repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes

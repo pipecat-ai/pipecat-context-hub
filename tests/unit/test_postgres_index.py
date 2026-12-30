@@ -1875,7 +1875,7 @@ class _World:
         async def ingest(self: Any, repos: Any = None, prefetched: Any = None, **_: Any) -> Any:
             return await world._ingest(repos[0], prefetched[repos[0]][1], self._writer)
 
-        async def ingest_source(self: SourceIngester) -> IngestResult:
+        async def ingest_source(self: SourceIngester, **_: Any) -> IngestResult:
             return IngestResult(source="")
 
         patch.setattr(DocsCrawler, "fetch_llms_txt", fetch_docs)
@@ -1887,7 +1887,7 @@ class _World:
         patch.setattr(
             github_ingest,
             "describe_framework_checkout",
-            lambda path: (_VERSIONS[world.online[slugs[path.name]]], 0),
+            lambda path, commit: (_VERSIONS[commit], 0),
         )
         patch.setattr(EmbeddingService, "ensure_model", lambda self: None)
         patch.setattr(EmbeddingService, "embed_records", lambda self, records: records)
@@ -2095,10 +2095,16 @@ class _World:
             found[source] = revision
             if source != _DOCS:
                 assert markers.pop(f"repo:{source}:commit_sha") == revision
+            if source == _FRAMEWORK:
+                label = markers.pop(f"repo:{source}:pipecat_version")
+                assert label == f"{_VERSIONS[revision]}+0"
         docs = found.get(_DOCS)
         assert metadata.get("docs:content_hash") == (
             docs and hashlib.sha256(docs.encode()).hexdigest()
         )
+        if _FRAMEWORK not in found and f"repo:{_FRAMEWORK}:commit_sha" in markers:
+            label = markers.pop(f"repo:{_FRAMEWORK}:pipecat_version")  # complete, but empty
+            assert label == f"{_VERSIONS[_NEW]}+0"
         for key, value in markers.items():
             assert key.endswith(":commit_sha") and value == _NEW, key
             found[key.split(":")[1]] = _EMPTY
@@ -2837,6 +2843,114 @@ class TestIndexesThatShareADataDir:
         output, *found = refresh(None, pin)
         assert re.search(rf"^{_FRAMEWORK} +skipped ", output, re.M), output
         assert tuple(found) == self._PINS[pin]
+
+    @pytest.mark.parametrize("kind", ["files", pytest.param("postgres", marks=needs_server)])
+    def test_every_record_names_the_release_that_status_shows(
+        self,
+        refresh: Callable[..., Any],
+        request: pytest.FixtureRequest,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: str,
+    ) -> None:
+        """Whatever tags its commit has or gets, and whichever of them the pin selects.
+
+        The commit is the same from the second refresh on. So only the version can tell that
+        the records have to be made again.
+        """
+        database = None
+        if kind == "postgres":
+            address = request.getfixturevalue("storage").database_url
+            database = address.get_secret_value()
+        with GitRepo(tmp_path / "origin") as origin:
+            example = tmp_path / "origin/examples/bot/bot.py"
+            example.parent.mkdir(parents=True)
+            example.write_text("def bot():\n    return 1\n")
+            origin.git.add("-A")
+            origin.index.commit("an example")
+
+        def tag(*args: str) -> Callable[[], None]:
+            def add() -> None:
+                with GitRepo(tmp_path / "origin") as origin:
+                    origin.git.tag("--no-sign", *args)
+
+            return add
+
+        def forget() -> None:
+            """As in an index that a hub made before it labelled source."""
+            storage = StorageConfig()
+            index = IndexStore(storage) if database is None else pg.PostgresIndexStore(storage)
+            index.delete_metadata(f"repo:{_FRAMEWORK}:pipecat_version")
+            index.publish()
+            index.close()
+
+        def unsaved() -> None:
+            monkeypatch.setattr(DeprecationMap, "save", fail_to_save)
+
+        def saved() -> None:
+            monkeypatch.setattr(DeprecationMap, "save", save)
+
+        def fail_to_save(*_: Any) -> None:
+            raise OSError("no space left")
+
+        save = DeprecationMap.save
+        # `git describe` prefers an annotated tag to v1.1.0, and this one is no release.
+        nightly = tag("-a", "nightly-build", "-m", "x")
+        released = ("1.1.0", "1.1.0", ("1.1.0", "0"))
+        for what, change, pin, status, expected in (
+            ("past a release", None, "head", "updated", ("1.0.0", None, ("1.0.0", "2"))),
+            ("again", None, "head", "skipped", ("1.0.0", None, ("1.0.0", "2"))),
+            ("released", tag("v1.1.0"), "latest", "updated", released),
+            ("again", None, "latest", "skipped", released),
+            ("by its tag", None, "v1.1.0", "skipped", released),
+            ("another tag", nightly, "latest", "skipped", released),
+            ("by what git says", None, "head", "updated", (None, None, (None, None))),
+            ("again", None, "head", "skipped", (None, None, (None, None))),
+            ("with both tags", None, "latest", "updated", released),
+            ("an older hub", forget, "latest", "updated", released),
+            ("no map", unsaved, "latest", "skipped", released),
+            ("a tag that names no release", None, "nightly-build", "updated", None),
+            ("the map again", saved, "nightly-build", "skipped", (None, None, (None, None))),
+        ):
+            if change is not None:
+                change()
+            if database is None:
+                monkeypatch.delenv("PIPECAT_HUB_DATABASE_URL", raising=False)
+            else:
+                monkeypatch.setenv("PIPECAT_HUB_DATABASE_URL", database)
+            result = CliRunner().invoke(
+                cli.main, ["refresh", "--framework-version", pin], catch_exceptions=False
+            )
+            assert result.exit_code == 0, result.output
+            assert re.search(rf"^{_FRAMEWORK} +{status} ", result.output, re.M), (
+                what,
+                result.output,
+            )
+            index: Any
+            if database is None:
+                index = IndexStore(StorageConfig())
+            else:
+                index = pg.PostgresServingIndex(StorageConfig())
+            try:
+                metadata = index.get_all_metadata()
+                pins = {
+                    kind: {
+                        found.chunk.metadata.get("pipecat_version_pin")
+                        for found in _keyword(
+                            index, "", filters={"content_type": kind}, filter_only=True, limit=50
+                        )
+                    }
+                    for kind in ("code", "source")
+                }
+            finally:
+                index.close()
+            stamp = tuple(
+                metadata.get(f"indexed_framework_{name}") for name in ("version", "commits_ahead")
+            )
+            if expected is None:  # without its map, nothing is said of the framework
+                expected = (None, None, (None, None))
+            assert pins == {"code": {expected[0]}, "source": {expected[1]}}, what
+            assert stamp == expected[2], what
 
     def test_a_commit_that_cannot_be_checked_out(
         self,

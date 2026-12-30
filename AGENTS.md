@@ -127,6 +127,20 @@ setting in `config.toml` by that rule, for the loader and the writer. A script t
 use only its own data dir takes its environment from `scratch_env()`, because the data dir alone
 no longer isolates a `refresh`.
 
+## Pipecat Version of a Chunk
+
+`pipecat_version_pin` says which Pipecat version a chunk is for. Three places decide it:
+
+- `refresh` in `cli.py` decides once, after the fetch, which release the framework commit is, or how
+  many commits it is past one. The tag that `clone_or_fetch` resolved counts before `git describe`.
+  Both ingesters, `indexed_framework_version` and the skip check use that answer. The skip check
+  compares it with `_repo_version_key`, because a tag can be added to a commit that is indexed already.
+- `PipecatVersions` in `github_ingest.py` labels the chunks, for both ingesters. Of a checkout past a
+  release, examples get that release and API source gets none. In other repos, only a `pipecat-ai`
+  requirement without an environment marker counts (`_pipecat_pin`), and for an example without one
+  that of `@pipecat-ai/client-js`.
+- `compute_version_compatibility` in `rerank.py` compares it with the user's version.
+
 ## Storage Backends
 
 The default index is Chroma plus SQLite; Postgres is opt-in. `tests/unit/test_postgres_index.py`
@@ -147,8 +161,9 @@ Four rules, each enforced in one place:
 
 - What a Postgres build may publish: `cli.py`'s `_settle_sources`, just before `publish()`. Every
   source is complete at the revision its marker names, or as it is in the live build, or absent
-  with its marker and all other metadata about it (`_FRAMEWORK_PROVENANCE_METADATA_KEYS` lists the
-  framework's), and none is excluded. An interrupted refresh is dropped, never continued. An
+  with its marker and all other metadata about it (`_FRAMEWORK_PROVENANCE_METADATA_KEYS` and
+  `_repo_version_key` are the framework's), and none is excluded. An interrupted refresh is dropped,
+  never continued. An
   error, not a count, says that an ingest failed, so an ingester reports every file that it cannot
   read and every directory that it cannot list, and the docs crawler a text without a page. An empty build goes live too, unless `_only_failures_emptied`, right after it, finds that
   only failures made it empty; `PostgresServingIndex._latest_reader` alone says that a build

@@ -26,11 +26,7 @@ from pipecat_context_hub.services.ingest.ast_extractor import (
     build_signature,
     extract_module_info,
 )
-from pipecat_context_hub.services.ingest.github_ingest import (
-    _FRAMEWORK_REPO,
-    _extract_pipecat_version,
-    describe_framework_checkout,
-)
+from pipecat_context_hub.services.ingest.github_ingest import PipecatVersions
 from pipecat_context_hub.services.ingest.ingest_filters import (
     Unlisted,
     hash_source,
@@ -136,8 +132,13 @@ class SourceIngester:
         self._writer = writer
         self._repo_slug = repo_slug
 
-    async def ingest(self) -> IngestResult:
-        """Extract API metadata from repo source and index it."""
+    async def ingest(self, framework_checkout_version: str | None = None) -> IngestResult:
+        """Extract API metadata from repo source and index it.
+
+        Args:
+            framework_checkout_version: The release that the framework checkout is, as in
+                ``GitHubRepoIngester.ingest``. If omitted, git describes the checkout.
+        """
         start = time.monotonic()
         errors: list[str] = []
         records: list[ChunkedRecord] = []
@@ -214,29 +215,17 @@ class SourceIngester:
 
         now = datetime.now(tz=UTC)
 
-        # The Pipecat version that the code of each directory is for. A framework checkout
-        # past its release tag holds unreleased APIs, so it has none.
-        framework_version: str | None = None
-        if self._repo_slug == _FRAMEWORK_REPO:
-            tag, commits_ahead = describe_framework_checkout(clone_dir)
-            framework_version = tag if commits_ahead == 0 else None
-        versions: dict[Path, str | None] = {}
+        versions = PipecatVersions(
+            self._repo_slug,
+            clone_dir,
+            errors,
+            framework_checkout_version=framework_checkout_version,
+            api_source=True,
+        )
 
         def add(new_records: list[ChunkedRecord], file: Path) -> None:
             """Collect the records of ``file``, each with the Pipecat version it is for."""
-            directory = file.parent
-            if directory not in versions:
-                versions[directory] = framework_version
-                if self._repo_slug != _FRAMEWORK_REPO:
-                    try:
-                        versions[directory] = _extract_pipecat_version(
-                            directory, clone_dir, client_js=False
-                        )
-                    except OSError as exc:
-                        error = f"Error reading the Pipecat version of {self._repo_slug}: {exc}"
-                        if error not in errors:  # a file further up is read for each directory
-                            errors.append(error)
-            if (version := versions[directory]) is not None:
+            if (version := versions.of(file.parent)) is not None:
                 for record in new_records:
                     record.metadata["pipecat_version_pin"] = version
             records.extend(new_records)
