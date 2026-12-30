@@ -1,6 +1,6 @@
 # Task: `get_example` returns the whole file
 
-**Status**: Not Started
+**Status**: In Progress
 **Component**: services/retrieval
 **Plan format**: 2
 **Assigned to**: vr000m
@@ -341,7 +341,8 @@ sequenceDiagram
   `docs/tools.md`, and they name `scope` and `line_start`.
 - `ruff`, `mypy` and the full suite pass, with the Postgres tests.
 
-<!-- reviewed: YYYY-MM-DD @ <hash> -->
+<!-- reviewed: 2026-12-30 @ e94a54b3c7064d8308f171e75a60653345a63e91 -->
+
 <!-- Everything below the marker line is the workspace. -->
 
 ## Progress
