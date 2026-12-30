@@ -126,7 +126,17 @@ class TestIndexQuery:
         with pytest.raises(Exception):
             IndexQuery(query_text="x", limit=0)
         with pytest.raises(Exception):
-            IndexQuery(query_text="x", limit=501)
+            IndexQuery(query_text="x", limit=2001)
+        assert IndexQuery(query_text="x", limit=2000).limit == 2000
+
+    def test_source_url_filter_needs_filter_only(self):
+        """The vector half does not know the filter, so a search would ignore it."""
+        import pytest
+
+        filters = {"source_url": "https://github.com/o/r/blob/sha/a.py"}
+        with pytest.raises(ValueError, match="filter_only"):
+            IndexQuery(query_text="x", filters=filters)
+        assert IndexQuery(query_text="x", filters=filters, filter_only=True).filters == filters
 
 
 class TestIndexResult:

@@ -46,13 +46,22 @@ class IndexQuery(BaseModel):
     )
     filters: dict[str, Any] = Field(
         default_factory=dict,
-        description="Metadata filters (repo, content_type, path prefix, capability_tags).",
+        description="Metadata filters (repo, content_type, path prefix, capability_tags; source_url with filter_only).",
     )
     filter_only: bool = Field(
         default=False,
         description="When True, bypass text search (FTS MATCH) and return results by metadata filters only.",
     )
-    limit: int = Field(default=10, ge=1, le=500, description="Max results to return.")
+    # Enough for every chunk of the largest file that is indexed (512,000 bytes, about
+    # 1,110 chunks). The tools have their own, lower limits.
+    limit: int = Field(default=10, ge=1, le=2000, description="Max results to return.")
+
+    @model_validator(mode="after")
+    def source_url_needs_filter_only(self) -> IndexQuery:
+        """The vector half does not know this filter, and would ignore it."""
+        if "source_url" in self.filters and not self.filter_only:
+            raise ValueError("the filter source_url works only with filter_only")
+        return self
 
 
 class IndexResult(BaseModel):

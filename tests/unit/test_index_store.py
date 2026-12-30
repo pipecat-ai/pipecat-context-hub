@@ -786,6 +786,20 @@ class TestFTSIndex:
         paths = {r.chunk.path for r in results}
         assert paths == {"/docs/guides/setup.md", "/docs/api/ref.md"}
 
+    def test_filter_by_source_url_is_exact(self, fts_index: FTSIndex):
+        fts_index.upsert(
+            [
+                _make_record(chunk_id=name, source_url=f"https://github.com/o/r/blob/sha/{name}")
+                for name in ("a.ts", "a.tsx", "A.ts")
+            ]
+        )
+        query = IndexQuery(
+            query_text="",
+            filters={"source_url": "https://github.com/o/r/blob/sha/a.ts"},
+            filter_only=True,
+        )
+        assert [r.chunk.chunk_id for r in fts_index.search(query)] == ["a.ts"]
+
     def test_filter_by_capability_tags(self, fts_index: FTSIndex):
         records = [
             _make_record(

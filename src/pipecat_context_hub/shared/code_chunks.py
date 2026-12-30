@@ -1,4 +1,8 @@
-"""How example code is cut into chunks (leaf: ingest and retrieval both use it)."""
+"""How example code is cut into chunks, and how a file is put together again from them.
+
+A leaf: ingest cuts with :func:`chunk_code`, retrieval rebuilds with :func:`join_chunks`.
+The two change together, or files in an index that was built before are not rebuilt.
+"""
 
 from __future__ import annotations
 
@@ -133,3 +137,67 @@ def _chunk_by_lines(
         chunks.append("".join(buf))
 
     return chunks
+
+
+def _overlap_by_boundaries(piece: str, overlap_chars: int) -> str:
+    """What :func:`_chunk_by_boundaries` repeats of *piece* in the next chunk."""
+    return piece[-overlap_chars:] if overlap_chars > 0 else ""
+
+
+def _overlap_by_lines(chunk: str, overlap_chars: int) -> str:
+    """What :func:`_chunk_by_lines` repeats of *chunk* in the next one: whole last lines."""
+    start = len(chunk)
+    for line in reversed(chunk.splitlines(keepends=True)):
+        if len(chunk) - start + len(line) > overlap_chars:
+            break
+        start -= len(line)
+    return chunk[start:]
+
+
+def join_chunks(
+    chunks: list[str],
+    *,
+    max_tokens: int,
+    overlap_tokens: int,
+    prefer_boundaries: bool,
+) -> list[str] | None:
+    """The pieces of the source that *chunks* were cut from, one for each, without overlap.
+
+    Joined, they are the source. The chunks do not say how they were cut, so the overlap is
+    removed in both ways that the chunker adds it. A result counts only if cutting it again
+    gives exactly *chunks*. None if no result does, or two different ones do.
+
+    Chunks missing at the start or the end can go unnoticed, because what is left can be a
+    whole shorter file. The caller has to know that it has them all.
+    """
+
+    def cut_again(text: str) -> list[str]:
+        return chunk_code(
+            text,
+            max_tokens=max_tokens,
+            overlap_tokens=overlap_tokens,
+            prefer_boundaries=prefer_boundaries,
+        )
+
+    if len(chunks) < 2:
+        return list(chunks) if chunks and cut_again(chunks[0]) == chunks else None
+
+    overlap_chars = overlap_tokens * 4
+    found: list[list[str]] = []
+    for at_boundaries in (True, False):
+        pieces = [chunks[0]]
+        for previous, chunk in zip(chunks, chunks[1:], strict=False):
+            overlap = (
+                _overlap_by_boundaries(pieces[-1], overlap_chars)
+                if at_boundaries
+                else _overlap_by_lines(previous, overlap_chars)
+            )
+            if not chunk.startswith(overlap):
+                break
+            pieces.append(chunk[len(overlap) :])
+        else:
+            text = "".join(pieces)
+            has_boundary = any(map(_BOUNDARY_RE.match, text.splitlines()))
+            if at_boundaries == (prefer_boundaries and has_boundary) and cut_again(text) == chunks:
+                found.append(pieces)
+    return found[0] if len(found) == 1 else None

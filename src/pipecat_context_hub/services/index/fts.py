@@ -677,6 +677,9 @@ class FTSIndex:
         if "content_type" in filters:
             clauses.append("c.content_type = ?")
             params.append(filters["content_type"])
+        if "source_url" in filters:  # one file at one commit; "path" is only a prefix
+            clauses.append("c.source_url = ?")
+            params.append(filters["source_url"])
         if "path" in filters:
             clauses.append("c.path LIKE ? ESCAPE '\\'")
             params.append(f"{esc(filters['path'])}%")

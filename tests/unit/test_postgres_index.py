@@ -323,6 +323,15 @@ class TestSameAnswersAsEmbedded:
             *POST_FILTER_KEYS,
         }
 
+    def test_all_records_of_one_source(self, pair: tuple[IndexStore, Any]) -> None:
+        """``source_url`` is not in the table above: it works only without a search."""
+        embedded, store = pair
+        for url, count in (("https://example.com/1", 6), ("https://example.com/", 0)):
+            options = {"filters": {"source_url": url}, "filter_only": True, "limit": 2000}
+            expected = _keyword(embedded, "", **options)
+            assert len(expected) == count
+            self._assert_same(expected, _keyword(store, "", **options))
+
     def test_many_repeated_words(self, storage: StorageConfig) -> None:
         """Each repeat was one more join of the same rows: a minute for one short query.
 
