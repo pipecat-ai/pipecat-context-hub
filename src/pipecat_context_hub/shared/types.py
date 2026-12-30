@@ -481,7 +481,11 @@ class ExampleFile(BaseModel):
     )
     line_truncated: bool = Field(
         default=False,
-        description="True when content is only a part of one line, which alone is too long.",
+        description=(
+            "True when content has only a part of a line, which alone is too long. In an excerpt "
+            "that is line line_start: content begins inside it, where the indexed chunk begins, "
+            "or ends inside it, or both. In a chunk it is the last line of content."
+        ),
     )
 
 

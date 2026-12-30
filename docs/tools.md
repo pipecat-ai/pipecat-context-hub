@@ -21,7 +21,8 @@ example. `files[0].scope` says what `content` holds:
   characters, so a long file comes as the lines around the match. To read on, call again with
   `line_start` (CLI `--line-start`) set to `line_end + 1`, until `line_end` equals `total_lines`;
   start with 1 to read all of it. Above 1 the README is left out. If `line_truncated` is true,
-  `content` is only a part of one line that is too long.
+  line `line_start` alone is too long, and `content` has only a part of it: from the indexed chunk on, or
+  from its start if you asked for that line. The next lines follow if the rest of it fits.
 - `chunk`: only the indexed chunk. The file could not be rebuilt from the index, or the ID is not
   one of example code. `evidence.unknown` says why.
 

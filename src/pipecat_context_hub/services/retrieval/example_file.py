@@ -91,10 +91,8 @@ def fit_example(
         file = _cut_chunk(chunk, space - reserved)
     else:
         lines = _line_range(pieces, matched)
-        before = "".join(pieces[:matched])
-        column = len(before) - (before.rfind("\n") + 1)
-        text = _split_lines("".join(pieces))
-        file = _cut_file(text, lines[0], column, line_start, space - reserved)
+        start = len("".join(pieces[:matched]))
+        file = _cut_file("".join(pieces), start, pieces[matched], line_start, space - reserved)
     readme_truncated = False
     if readme:
         readme, readme_truncated = _cut_readme(readme, space - escaped_size(file.content))
@@ -129,47 +127,73 @@ def _cut_line(line: str, space: int) -> str:
     return line[: bisect_right(lengths, space, key=lambda n: escaped_size(line[:n])) - 1]
 
 
-def _cut_file(
-    lines: list[str], matched: int, column: int, line_start: int | None, space: int
-) -> Excerpt:
-    """All *lines* if they fit, else those around line *matched* or from *line_start* on.
+def _cut_file(text: str, start: int, match: str, line_start: int | None, space: int) -> Excerpt:
+    """All of *text* if it fits, else what is around *match*, which begins at *start*, or from
+    line *line_start* on.
 
-    The match begins *column* characters into its line, and is shown from there if that line
-    is too long to reach it.
+    Without *line_start* the excerpt holds the start of the match, up to its first character
+    that ends no line, and as many whole lines after it as fit. Only a first line that alone is
+    too long is not whole: the excerpt then begins at the match inside it, or at *line_start*,
+    and goes on with the next lines if the rest of that line fits.
     """
-    total = len(lines)
+    lines = _split_lines(text)
     sizes = [escaped_size(line) for line in lines]
-    anchor = min(line_start or matched, total) - 1
+    total = len(lines)
+    if line_start is None:
+        anchor = text.count("\n", 0, start)
+        column = start - (text.rfind("\n", 0, start) + 1)
+        blank = len(match) - len(match.lstrip("\n")) if match.strip("\n") else 0
+    else:
+        anchor, column, blank = min(line_start, total) - 1, 0, 0
+    truncated = sizes[anchor] > space
+    if truncated:
+        lines[anchor] = lines[anchor][column:]
+        sizes[anchor] = escaped_size(lines[anchor])
+    if blank and sum(sizes[anchor : anchor + blank + 1]) > space:
+        # The line ends that the match begins with would leave no room for its text.
+        anchor, blank = anchor + blank, 0
+        truncated = sizes[anchor] > space
     if sizes[anchor] > space:
         content = _cut_line(lines[anchor], space)
-        if line_start is None and column >= len(content):
-            content = _cut_line(lines[anchor][column:], space)
         return Excerpt(content, "excerpt", anchor + 1, anchor + 1, total, line_truncated=True)
 
+    around = line_start is None and not truncated
     first = anchor
-    if line_start is None:
+    if around:
         # A quarter for what comes before, more if the lines after leave it unused.
         before = max(space // 4, space - sum(sizes[anchor:]))
-        before = min(before, space - sizes[anchor])
+        before = min(before, space - sum(sizes[anchor : anchor + blank + 1]))
         first -= _count_fitting(sizes[:anchor][::-1], before)
     end = first + _count_fitting(sizes[first:], space)
-    if line_start is None:  # what was too short for one more line after may do before
+    if around:  # what was too short for one more line after may do before
         rest = space - sum(sizes[first:end])
         first -= _count_fitting(sizes[:first][::-1], rest)
-    scope: Literal["full_file", "excerpt"] = (
-        "full_file" if first == 0 and end == total else "excerpt"
+    whole = first == 0 and end == total and not truncated
+    return Excerpt(
+        "".join(lines[first:end]),
+        "full_file" if whole else "excerpt",
+        first + 1,
+        end,
+        total,
+        line_truncated=truncated,
     )
-    return Excerpt("".join(lines[first:end]), scope, first + 1, end, total)
 
 
 def _cut_chunk(chunk: str, space: int) -> Excerpt:
+    """The start of *chunk*: whole lines, and a part of a line that alone is too long.
+
+    The rest cannot be asked for, so such a line is not left out as it is in an excerpt.
+    """
     lines = _split_lines(chunk)
-    count = _count_fitting([escaped_size(line) for line in lines], space)
+    sizes = [escaped_size(line) for line in lines]
+    count = _count_fitting(sizes, space)
     if count == len(lines):
         return Excerpt(chunk, "chunk")
-    if count == 0:
-        return Excerpt(_cut_line(lines[0], space), "chunk", line_truncated=True, chunk_cut=True)
-    return Excerpt("".join(lines[:count]), "chunk", chunk_cut=True)
+    content = "".join(lines[:count])
+    truncated = sizes[count] > space
+    if truncated:
+        content += _cut_line(lines[count], space - sum(sizes[:count]))
+    return Excerpt(content, "chunk", line_truncated=truncated, chunk_cut=True)
 
 
 def _cut_readme(readme: str, space: int) -> tuple[str, bool]:

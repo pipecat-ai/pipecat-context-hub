@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import random
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -333,6 +334,15 @@ async def test_a_chunk_that_begins_far_into_a_long_line_is_shown(reader: _Reader
     assert file.content.startswith("#aaa") and file.line_truncated
 
 
+async def test_a_chunk_that_begins_with_the_end_of_a_long_line_is_shown(reader: _Reader) -> None:
+    records = file_records("#" + "a" * 50_000 + "\x0c\nMATCH\n")
+    reader.index.upsert(records)
+    output = await _get(reader, records[1].chunk_id)
+    (file,) = output.files
+    assert (file.content, file.line_truncated) == ("\nMATCH\n", True)
+    assert output.citation.line_range == (file.line_start, file.line_end) == (1, 2)
+
+
 _WORST = {
     "plain": "x = 1\n",
     "quotes": '"\\"\\\\"\n',
@@ -430,8 +440,8 @@ _LONG = "é" * 40 + "MATCH" + "b" * 200 + "\n"  # the match is 40 characters int
     ("pieces", "line_start", "space", "content"),
     [
         (["é" * 40, _LONG[40:]], None, 120, _LONG[40:160]),  # beyond the 20 that fit
-        (["é" * 40, _LONG[40:]], None, 240, _LONG[40:-1] + "\n"),  # just beyond, to the end
-        (["é" * 40, _LONG[40:]], None, 241, "é" * 40 + "M"),  # the start of it fits
+        (["é" * 40, _LONG[40:]], None, 240, _LONG[40:]),  # to the end of the line
+        (["é" * 40, _LONG[40:]], None, 241, _LONG[40:]),  # not only its first character
         (["é" * 40, _LONG[40:]], 1, 120, "é" * 20),  # asked for the line, not for the match
         (["a\n", "é" * 40, _LONG[40:] + "c\n"], None, 120, _LONG[40:160]),
         (["a\n", "é" * 40, _LONG[40:] + "c\n"], 2, 120, "é" * 20),
@@ -451,24 +461,120 @@ def test_a_match_inside_a_line_that_is_too_long_is_shown(
     assert fitted.matched_lines is not None and fitted.matched_lines[0] == line
 
 
-def test_every_excerpt_shows_the_start_of_its_match() -> None:
+_A = "a" * 100  # does not fit in the 50 characters below
+
+
+@pytest.mark.parametrize(
+    ("pieces", "content", "lines", "truncated"),
+    [
+        ([_A, "\nMATCH\n"], "\nMATCH\n", (1, 2), True),  # once only the newline
+        ([_A, "MATCH\n", "b\n" * 30], "MATCH\n" + "b\n" * 14, (1, 15), True),
+        ([_A, "MATCH\n" + _A], "MATCH\n", (1, 1), True),  # the next one can be read whole
+        ([_A, "\n" + _A], "a" * 50, (2, 2), True),  # no text of the match beside its newline
+        ([_A, "\n\n" + "b" * 47], "\n" + "b" * 47, (2, 3), False),
+        (["a" * 40, "\n" + "b" * 20], "b" * 20, (2, 2), False),
+        (["a" * 20, "\n" + "b" * 25, "\nccc"], "a" * 20 + "\n" + "b" * 25 + "\n", (1, 2), False),
+        ([_A, "\n", "b\n"], "\nb\n", (1, 2), True),  # the match is only a newline
+        ([_A, "\n"], "\n", (1, 1), True),
+        ([_A, "MATCH"], "MATCH", (1, 1), True),
+    ],
+)
+def test_what_follows_a_match_inside_a_long_line_is_shown(
+    pieces: list[str], content: str, lines: tuple[int, int], truncated: bool
+) -> None:
+    file = fit_example(pieces, 1, "", line_start=None, readme=None, space=50).file
+    assert (file.content, file.line_truncated, file.scope) == (content, truncated, "excerpt")
+    assert (file.line_start, file.line_end) == lines
+
+
+def _check_excerpt(
+    text: str, start: int, match: str, line_start: int | None, space: int, file: Any
+) -> None:
+    """The contract of an excerpt, from offsets into *text* alone."""
+
+    def size(part: str) -> int:
+        return len(json.dumps(part)) - 2
+
+    begins = [0, *(i + 1 for i, char in enumerate(text[:-1]) if char == "\n")]
+    ends = [*begins[1:], len(text)]
+
+    def line_of(place: int) -> int:
+        return sum(begin <= place for begin in begins)
+
+    def span(first: int, last: int) -> str:
+        return text[begins[first - 1] : ends[last - 1]]
+
+    first, last, total = file.line_start, file.line_end, len(begins)
+    shown = next((start + i for i, char in enumerate(match) if char != "\n"), start)
+    assert file.total_lines == total and size(file.content) <= space
+    # It begins at the start of a line; at the match in it only if the line is too long.
+    begin = begins[first - 1]
+    assert file.line_truncated == (size(span(first, first)) > space)
+    if line_start is not None:
+        assert first == min(line_start, total)
+    elif file.line_truncated:
+        begin = max(begin, start)
+    assert file.content and text.startswith(file.content, begin)
+    # It ends with a line, and the next one does not fit. Or that first line does not.
+    end = begin + len(file.content)
+    if end == ends[last - 1]:
+        assert last == total or size(file.content + span(last + 1, last + 1)) > space
+    else:
+        assert file.line_truncated and first == last and size(text[begin : end + 1]) > space
+    assert file.scope == ("full_file" if file.content == text else "excerpt")
+    if line_start is not None:
+        return
+    # The match is there, with the line ends before its text unless they leave no room for it.
+    assert begin <= shown < end
+    match_line = line_of(start)
+    if begin > start:
+        head = span(match_line, line_of(shown))
+        if size(span(match_line, match_line)) > space:
+            head = head[start - begins[match_line - 1] :]
+        assert size(head) > space
+        match_line = line_of(shown)
+    if not file.line_truncated:  # no space is left over, and three quarters are for the match on
+        assert first == 1 or size(span(first - 1, last)) > space
+        assert last == total or size(span(match_line, last + 1)) > space - space // 4
+
+
+def test_every_excerpt_keeps_the_contract() -> None:
     rng = random.Random(3)
-    truncated = 0
-    for _ in range(3000):
-        # Every character is there once, so that its place is known.
+    cells: Counter[tuple[bool, ...]] = Counter()
+    left_out = 0
+    for _ in range(20_000):
+        # Every other character is there once, so that its place is known.
         text = "".join(chr(0x4E00 + i) for i in range(rng.randint(2, 60)))
-        for _ in range(rng.randint(0, 6)):
-            text = text.replace(rng.choice(text), "\n")
+        for _ in range(rng.randint(0, 12)):
+            i = rng.randrange(len(text))
+            text = text[:i] + "\n" * rng.randint(1, 3) + text[i + 1 :]
         cuts = sorted(rng.sample(range(1, len(text)), rng.randint(0, min(5, len(text) - 1))))
         pieces = [text[a:b] for a, b in zip([0, *cuts], [*cuts, len(text)], strict=True)]
         matched = rng.randrange(len(pieces))
+        start = sum(map(len, pieces[:matched]))
         space = rng.randint(6, 400)
-        file = fit_example(pieces, matched, "", line_start=None, readme=None, space=space).file
-        assert escaped_size(file.content) <= space and file.content in text
-        first = pieces[matched][0]
-        assert first in file.content
-        truncated += file.line_truncated
-    assert 300 < truncated < 2700
+        line_start = rng.choice([None, None, rng.randint(1, 20)])
+        file = fit_example(
+            pieces, matched, "", line_start=line_start, readme=None, space=space
+        ).file
+        _check_excerpt(text, start, pieces[matched], line_start, space, file)
+
+        lines = _lines(text)
+        number = text.count("\n", 0, start) if line_start is None else line_start - 1
+        line = lines[min(number, len([line for line in lines if line]) - 1)]
+        column = 0 if line_start else start - (text.rfind("\n", 0, start) + 1)
+        cells[
+            line_start is None,
+            escaped_size(line) <= space,
+            column > 0,
+            escaped_size(line[column:]) <= space,
+            line_start is None and pieces[matched][0] == "\n",
+        ] += 1
+        left_out += line_start is None and number + 1 < file.line_start  # type: ignore[operator]
+    # Asked for: the line fits or not. The match: it fits, in all four ways; or not, and the
+    # match begins it, or is inside it and the rest fits (a newline or text), or does not.
+    assert len(cells) == 2 + 4 + 1 + 3 and min(cells.values()) > 20, cells
+    assert left_out > 50
 
 
 @pytest.mark.parametrize(
@@ -489,6 +595,22 @@ def test_only_a_newline_ends_a_line() -> None:
     )
     assert fitted.file.content == text and fitted.file.total_lines == 2
     assert fitted.matched_lines == (1, 2)
+
+
+@pytest.mark.parametrize(
+    ("chunk", "content", "line_truncated"),
+    [
+        ("a\n" * 20, "a\n" * 16, False),
+        ("a\n\n" + "é" * 60, "a\n\n" + "é" * 7, True),  # once only the lines before it
+        ("é" * 60, "é" * 8, True),
+        ("a\n" + "b" * 48, "a\n", False),  # fits alone, so it is not cut
+    ],
+)
+def test_a_chunk_is_cut_at_a_line_end_unless_a_line_is_too_long(
+    chunk: str, content: str, line_truncated: bool
+) -> None:
+    file = fit_example(None, 0, chunk, line_start=None, readme=None, space=50).file
+    assert (file.content, file.line_truncated, file.chunk_cut) == (content, line_truncated, True)
 
 
 def test_an_empty_file_has_one_line() -> None:
