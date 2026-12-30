@@ -474,7 +474,7 @@ class ExampleFile(BaseModel):
     )
     line_truncated: bool = Field(
         default=False,
-        description="True when the last line of content is cut, because it alone is too long.",
+        description="True when content is only a part of one line, which alone is too long.",
     )
 
 

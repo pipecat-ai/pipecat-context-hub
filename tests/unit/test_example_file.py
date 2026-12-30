@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -322,6 +323,15 @@ async def test_a_long_file_can_be_read_in_steps(reader: _Reader) -> None:
     assert (past.content, past.line_start, past.line_end) == ("end", 12_001, 12_001)
 
 
+async def test_a_chunk_that_begins_far_into_a_long_line_is_shown(reader: _Reader) -> None:
+    records = file_records("#" + "a" * 50_000 + "\x0cMATCH\n")  # a form feed ends a chunk only
+    reader.index.upsert(records)
+    (file,) = (await _get(reader, records[1].chunk_id)).files
+    assert (file.content, file.line_start, file.line_truncated) == ("MATCH\n", 1, True)
+    (file,) = (await _get(reader, records[1].chunk_id, line_start=1)).files
+    assert file.content.startswith("#aaa") and file.line_truncated
+
+
 _WORST = {
     "plain": "x = 1\n",
     "quotes": '"\\"\\\\"\n',
@@ -410,6 +420,54 @@ def test_a_line_that_is_too_long_is_cut(line_start: int | None) -> None:
     file = _fit(text, 100, match=51, line_start=line_start).file
     assert (file.content, file.line_truncated) == ("é" * 16, True)  # six characters each
     assert (file.line_start, file.line_end) == (51, 51)
+
+
+_LONG = "é" * 40 + "MATCH" + "b" * 200 + "\n"  # the match is 40 characters into its line
+
+
+@pytest.mark.parametrize(
+    ("pieces", "line_start", "space", "content"),
+    [
+        (["é" * 40, _LONG[40:]], None, 120, _LONG[40:160]),  # beyond the 20 that fit
+        (["é" * 40, _LONG[40:]], None, 240, _LONG[40:-1] + "\n"),  # just beyond, to the end
+        (["é" * 40, _LONG[40:]], None, 241, "é" * 40 + "M"),  # the start of it fits
+        (["é" * 40, _LONG[40:]], 1, 120, "é" * 20),  # asked for the line, not for the match
+        (["a\n", "é" * 40, _LONG[40:] + "c\n"], None, 120, _LONG[40:160]),
+        (["a\n", "é" * 40, _LONG[40:] + "c\n"], 2, 120, "é" * 20),
+        (["a\n" + "é" * 40, _LONG[40:]], None, 120, _LONG[40:160]),
+        (["é" * 40 + "a\n", _LONG], None, 120, "é" * 20),  # the match is the line
+    ],
+)
+def test_a_match_inside_a_line_that_is_too_long_is_shown(
+    pieces: list[str], line_start: int | None, space: int, content: str
+) -> None:
+    matched = next(i for i, piece in enumerate(pieces) if "MATCH" in piece)
+    fitted = fit_example(pieces, matched, "", line_start=line_start, readme=None, space=space)
+    file = fitted.file
+    assert (file.content, file.line_truncated, file.scope) == (content, True, "excerpt")
+    line = "".join(pieces).count("\n", 0, "".join(pieces).index("MATCH")) + 1
+    assert file.line_start == file.line_end == line
+    assert fitted.matched_lines is not None and fitted.matched_lines[0] == line
+
+
+def test_every_excerpt_shows_the_start_of_its_match() -> None:
+    rng = random.Random(3)
+    truncated = 0
+    for _ in range(3000):
+        # Every character is there once, so that its place is known.
+        text = "".join(chr(0x4E00 + i) for i in range(rng.randint(2, 60)))
+        for _ in range(rng.randint(0, 6)):
+            text = text.replace(rng.choice(text), "\n")
+        cuts = sorted(rng.sample(range(1, len(text)), rng.randint(0, min(5, len(text) - 1))))
+        pieces = [text[a:b] for a, b in zip([0, *cuts], [*cuts, len(text)], strict=True)]
+        matched = rng.randrange(len(pieces))
+        space = rng.randint(6, 400)
+        file = fit_example(pieces, matched, "", line_start=None, readme=None, space=space).file
+        assert escaped_size(file.content) <= space and file.content in text
+        first = pieces[matched][0]
+        assert first in file.content
+        truncated += file.line_truncated
+    assert 300 < truncated < 2700
 
 
 @pytest.mark.parametrize(

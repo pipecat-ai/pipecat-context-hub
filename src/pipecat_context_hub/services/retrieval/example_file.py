@@ -91,7 +91,10 @@ def fit_example(
         file = _cut_chunk(chunk, space - reserved)
     else:
         lines = _line_range(pieces, matched)
-        file = _cut_file(_split_lines("".join(pieces)), lines[0], line_start, space - reserved)
+        before = "".join(pieces[:matched])
+        column = len(before) - (before.rfind("\n") + 1)
+        text = _split_lines("".join(pieces))
+        file = _cut_file(text, lines[0], column, line_start, space - reserved)
     readme_truncated = False
     if readme:
         readme, readme_truncated = _cut_readme(readme, space - escaped_size(file.content))
@@ -126,13 +129,21 @@ def _cut_line(line: str, space: int) -> str:
     return line[: bisect_right(lengths, space, key=lambda n: escaped_size(line[:n])) - 1]
 
 
-def _cut_file(lines: list[str], matched: int, line_start: int | None, space: int) -> Excerpt:
-    """All *lines* if they fit, else those around line *matched* or from *line_start* on."""
+def _cut_file(
+    lines: list[str], matched: int, column: int, line_start: int | None, space: int
+) -> Excerpt:
+    """All *lines* if they fit, else those around line *matched* or from *line_start* on.
+
+    The match begins *column* characters into its line, and is shown from there if that line
+    is too long to reach it.
+    """
     total = len(lines)
     sizes = [escaped_size(line) for line in lines]
     anchor = min(line_start or matched, total) - 1
     if sizes[anchor] > space:
         content = _cut_line(lines[anchor], space)
+        if line_start is None and column >= len(content):
+            content = _cut_line(lines[anchor][column:], space)
         return Excerpt(content, "excerpt", anchor + 1, anchor + 1, total, line_truncated=True)
 
     first = anchor
