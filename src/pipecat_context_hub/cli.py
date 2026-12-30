@@ -2207,7 +2207,8 @@ def refresh(
             )
             total_upserted += source_result.records_upserted
             repo_upserted += source_result.records_upserted
-            all_errors.extend(source_result.errors)
+            # Both ingesters read the dependency files and list the same directories.
+            all_errors.extend(e for e in source_result.errors if e not in code_result.errors)
             if source_result.errors:
                 repo_has_errors = True
             if source_result.records_upserted > 0:

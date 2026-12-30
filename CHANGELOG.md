@@ -66,6 +66,7 @@ This changelog retains repository and Context Hub package history.
   because it does not hold for everyone. Run `refresh --force` once for the last two.
 - **`refresh` indexes the framework again when a release tag is added to the commit that it has.** The
   commit was unchanged, so the examples kept the version from before while `status` showed the new one.
+- **`refresh` reports an error once** if both the examples and the source of a repo meet it.
 - **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
   The file, or the Pipecat version that it names, was left out of the index without a word, and the
   repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes

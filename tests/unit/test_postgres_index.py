@@ -2632,6 +2632,33 @@ class TestRefreshOnEachStorage:
         assert counts[_REPO] > 0
         assert re.search(rf"^{_REPO} +skipped ", refresh()[0], re.M)
 
+    def test_a_dependency_file_that_cannot_be_read_is_reported_once(
+        self,
+        refresh: Callable[[], tuple[str, dict[str, int], dict[str, str]]],
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Both ingesters read it."""
+        if os.name == "nt" or os.geteuid() == 0:
+            pytest.skip("chmod does not lock this user out")
+        repo = tmp_path / "repos/org_repo"
+        for name in ("examples/bot/bot.py", "src/bot/__init__.py"):
+            (repo / name).parent.mkdir(parents=True)
+            (repo / name).write_text("def run():\n    return 1\n")
+        dependencies = repo / "requirements.txt"
+        dependencies.write_text("pipecat-ai>=1.0\n")
+        dependencies.chmod(0)
+        try:
+            output, counts, metadata = refresh()
+        finally:
+            dependencies.chmod(0o644)
+        assert re.search(rf"^{_REPO} +error ", output, re.M), output
+        assert _REPO not in counts
+        about = [m for m in caplog.messages if "Error reading the Pipecat version of" in m]
+        assert len(about) == 1, about
+        offline = len(HubConfig().sources.effective_repos)  # the docs, and every repo but this
+        assert metadata["last_refresh_error_count"] == str(offline + 1)
+
     @pytest.mark.parametrize("options", [(), ("--reset-index",)])
     @pytest.mark.parametrize("ends", ["well", "no such tag", "bug", "index lost", "stopped"])
     def test_every_way_out_closes_the_index(
