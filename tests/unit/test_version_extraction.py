@@ -115,6 +115,41 @@ class TestParsePackageJson:
         assert _parse_pipecat_version_from_package_json(pkg) is None
 
 
+class TestPythonRequirement:
+    """Both Python files are read by the same rule."""
+
+    @pytest.mark.parametrize(
+        ("requirements", "expected"),
+        [
+            # Each spelling of the name is the same package.
+            *(
+                ([f"{name}>=1.19"], ">=1.19")
+                for name in ("pipecat-ai", "Pipecat_AI", "pipecat.ai", "PIPECAT-ai", "pipecat--ai")
+            ),
+            (["Pipecat_AI[daily]>=1.19"], ">=1.19"),
+            (["pipecat-ai-flows>=1.19"], None),
+            (["pipecatai>=1.19"], None),
+            # One that holds for some environments says nothing about the reader's.
+            (["pipecat-ai>=1.19; python_version < '3.10'"], None),
+            (["pipecat-ai>=1.19; python_version >= '3.10'"], None),
+            (["pipecat-ai>=1.19; extra == 'voice'"], None),
+            (["pipecat-ai>=1.19; python_version < '3.10'", "pipecat_ai>=1.0"], ">=1.0"),
+            (["pipecat-ai>=1.0", "pipecat-ai>=1.19; sys_platform == 'win32'"], ">=1.0"),
+            (["pipecat-ai==1.19.*"], "==1.19.*"),
+            (["pipecat-ai"], None),
+        ],
+    )
+    def test_version(self, tmp_path: Path, requirements: list[str], expected: str | None) -> None:
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text(
+            f"[project]\nname = 'bot'\ndependencies = {json.dumps(requirements)}\n"
+        )
+        text = tmp_path / "requirements.txt"
+        text.write_text("\n".join(requirements))
+        assert _parse_pipecat_version_from_pyproject(pyproject) == expected
+        assert _parse_pipecat_version_from_requirements(text) == expected
+
+
 class TestUnusableFile:
     """A file that cannot be read is an error, because a retry can help. A malformed one
     has no version."""

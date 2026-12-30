@@ -14,6 +14,7 @@ import re
 import shutil
 import stat
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -21,6 +22,8 @@ from typing import TYPE_CHECKING, NamedTuple
 from git import Repo as GitRepo
 from git import TagReference
 from git.exc import BadObject, GitCommandError, InvalidGitRepositoryError, NoSuchPathError
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from pipecat_context_hub.services.ingest.ingest_filters import (
@@ -811,6 +814,22 @@ def _build_readme_chunk(
     )
 
 
+def _pipecat_pin(dependencies: Iterable[object]) -> str | None:
+    """The version constraint of the ``pipecat-ai`` requirement among *dependencies*.
+
+    One with an environment marker is left out. It holds for some environments only, and
+    the index does not know which one the reader has.
+    """
+    for dependency in dependencies:
+        try:
+            requirement = Requirement(dependency)  # type: ignore[arg-type]
+        except (InvalidRequirement, TypeError):
+            continue
+        if canonicalize_name(requirement.name) == "pipecat-ai" and requirement.marker is None:
+            return str(requirement.specifier) or None
+    return None
+
+
 # The three parsers below raise ``OSError`` if the file cannot be read: a retry can
 # help. One that is malformed has no version, because a retry finds the same.
 def _parse_pipecat_version_from_pyproject(path: Path) -> str | None:
@@ -822,33 +841,13 @@ def _parse_pipecat_version_from_pyproject(path: Path) -> str | None:
         deps = list(tomllib.loads(raw.decode("utf-8")).get("project", {}).get("dependencies", []))
     except Exception:
         return None
-    for dep_str in deps:
-        try:
-            from packaging.requirements import InvalidRequirement, Requirement
-
-            req = Requirement(dep_str)
-            if req.name == "pipecat-ai":
-                return str(req.specifier) or None
-        except (InvalidRequirement, TypeError):
-            continue
-    return None
+    return _pipecat_pin(deps)
 
 
 def _parse_pipecat_version_from_requirements(path: Path) -> str | None:
     """Extract pipecat-ai version constraint from requirements.txt."""
-    from packaging.requirements import InvalidRequirement, Requirement
-
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or line.startswith("-"):
-            continue
-        try:
-            req = Requirement(line)
-            if req.name == "pipecat-ai":
-                return str(req.specifier) or None
-        except (InvalidRequirement, TypeError):
-            continue
-    return None
+    lines = map(str.strip, path.read_text(encoding="utf-8", errors="replace").splitlines())
+    return _pipecat_pin(line for line in lines if line and not line.startswith(("#", "-")))
 
 
 def _parse_pipecat_version_from_package_json(path: Path) -> str | None:

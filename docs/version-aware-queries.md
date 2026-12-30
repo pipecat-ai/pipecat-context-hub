@@ -19,6 +19,13 @@ release or later. If yours is older, it is `"unknown"` and is not excluded, beca
 release and does not know when an API was added; `pipecat_version_pin` names that release. An index
 of the default branch (`head`) past the last release has no version for framework source.
 
+Code of any other repo has the version that the repo asks for: the `pipecat-ai` requirement in the
+nearest `pyproject.toml` or `requirements.txt`. An example without one can have that of
+`@pipecat-ai/client-js`. A requirement with an environment marker, such as
+`; python_version < '3.10'`, does not count, because the index does not know your environment. A
+result is `"newer_required"` if your version is below what the requirement allows, and
+`"older_targeted"` if it is above.
+
 The framework repo is indexed at its newest release tag (`latest`), which
 re-resolves on every refresh — a plain incremental `refresh` picks up a new
 release without `--force`. Prereleases are skipped unless the repo has nothing
