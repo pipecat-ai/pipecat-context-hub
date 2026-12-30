@@ -1489,7 +1489,8 @@ class _PinPreflightWriter:
 @click.option(
     "--reset-index",
     is_flag=True,
-    help="Delete local index state before rebuilding. Use this when the persisted Chroma index is unhealthy.",
+    help="Rebuild the index from nothing. Use this when the index is unhealthy. Local index "
+    "files are deleted first; an index in Postgres stays in use until the new one is ready.",
 )
 @click.option(
     "--framework-version",

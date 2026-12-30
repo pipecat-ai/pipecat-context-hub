@@ -6,7 +6,8 @@ Part of the [Pipecat Context Hub README](README.md).
 - **Stale results** — run `uvx pipecat-ai-context-hub refresh --force` to re-ingest from latest upstream
 - **Index corruption** — run `uvx pipecat-ai-context-hub refresh --force --reset-index` to wipe and rebuild.
   With Postgres storage no file is deleted: the new index is built beside the one in use and
-  then replaces it. Otherwise only the data directory is removed: your machine-global
+  then replaces it. Otherwise only the data directory is removed, except for the lists of
+  deprecated APIs that belong to indexes in Postgres (`deprecation_map_pg_*.json`): your machine-global
   `~/.config/pipecat-context-hub/config.toml` and any project `.env` are
   preserved, and the reset aborts with an error rather than deleting a
   `PIPECAT_HUB_DATA_DIR` that happens to contain either one — including the
@@ -58,7 +59,8 @@ Part of the [Pipecat Context Hub README](README.md).
   rebuilding when any index file (keyword database, vector directory or
   deprecation map) survives its delete (on Windows, a running
   `serve` holds them open: stop it, then retry).
-  **While a refresh runs, nothing reads the index:** `serve` answers every tool
+  **While a refresh runs, nothing reads an index in the data directory** (one in
+  Postgres stays readable): `serve` answers every tool
   call with an error saying "retry in 60-120 seconds" (a `serve` started
   mid-refresh still connects, with the index unopened), and one-shot CLI
   queries exit **75** (`EX_TEMPFAIL`) with the same message on stderr. Readers

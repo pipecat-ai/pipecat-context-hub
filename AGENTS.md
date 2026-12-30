@@ -82,7 +82,7 @@ beside vector records, saying to run `refresh --force --reset-index`; and,
 without `--force`, when the vector collection is missing or empty beside a populated
 keyword index: it leaves the vector half untouched and says to run `refresh --force`),
 75 a `refresh` is rewriting the index (stderr says to retry in 60-120 seconds;
-`refresh` itself also exits 75 when the refresh lock is busy). A parity test (`tests/unit/test_cli_query.py`) enforces that
+`refresh` itself also exits 75 when another `refresh` or a reader holds a lock that it needs). A parity test (`tests/unit/test_cli_query.py`) enforces that
 every MCP tool has a CLI command.
 
 A `justfile` is also available as a task runner:
