@@ -253,7 +253,7 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
     The docs have no marker from then until such an ingest. So only an error makes a source
     incomplete, never a count: a repo that has become empty is complete.
     """
-    from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+    from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
     counts, metadata = store.get_counts_by_repo(), store.get_all_metadata()
     live = store.fallback_metadata()
@@ -740,7 +740,7 @@ async def _delete_repo_index_data(
     delete (vector side gone, FTS rows left) can never sit behind an
     unchanged-skip marker. If the flag cannot be written, nothing is deleted.
     """
-    from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+    from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
     try:
         index_store.set_metadata(_repo_delete_pending_key(slug), "1")
@@ -1547,12 +1547,14 @@ def refresh(
     from pipecat_context_hub.services.index.fts import METADATA_CONTRACT_VERSION
     from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
     from pipecat_context_hub.services.ingest.github_ingest import (
-        _FRAMEWORK_REPO,
         CloneResult,
         GitHubRepoIngester,
         TagNotFoundError,
-        describe_framework_checkout,
         repo_ref_is_tainted,
+    )
+    from pipecat_context_hub.services.ingest.pipecat_versions import (
+        _FRAMEWORK_REPO,
+        describe_framework_checkout,
     )
     from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
 

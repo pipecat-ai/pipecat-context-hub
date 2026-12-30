@@ -135,7 +135,7 @@ no longer isolates a `refresh`.
   many commits it is past one. The tag that `clone_or_fetch` resolved counts before `git describe`.
   Both ingesters, `indexed_framework_version` and the skip check use that answer. The skip check
   compares it with `_repo_version_key`, because a tag can be added to a commit that is indexed already.
-- `PipecatVersions` in `github_ingest.py` labels the chunks, for both ingesters. Of a checkout past a
+- `PipecatVersions` in `pipecat_versions.py` labels the chunks, for both ingesters. Of a checkout past a
   release, examples get that release and API source gets none. In other repos, only a `pipecat-ai`
   requirement without an environment marker counts (`_pipecat_pin`), and for an example without one
   that of `@pipecat-ai/client-js`.
@@ -270,7 +270,7 @@ src/pipecat_context_hub/
 ├── services/
 │   ├── embedding.py          # EmbeddingService
 │   ├── onnx_backend.py       # ONNX Runtime inference (bi-encoder + cross-encoder); repo-id resolution, cache probe
-│   ├── ingest/               # Docs crawler, GitHub ingester, Python AST, TS tree-sitter, taxonomy, version extraction, deprecation map
+│   ├── ingest/               # Docs crawler, GitHub ingester, Python AST, TS tree-sitter, taxonomy, pipecat_versions (which Pipecat version the code of a repo is for: the one rule of both ingesters, and the release that `refresh` stamps), deprecation map
 │   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, postgres (both halves in Postgres, imported only when `PIPECAT_HUB_DATABASE_URL` is set: PostgresIndexStore writes a separate build and `publish()` makes it live, PostgresServingIndex reads the live build, one for each tool call; the build's metadata names its deprecation map, `StorageConfig.deprecation_map_for`), reopening (open_serving_index / open_index_for_reading: pick the storage for serve / for the CLI and dashboard scripts; open_ready_index_store: the one reader open for serve + CLI; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
 │   └── retrieval/            # HybridRetriever, decompose, rerank, rerank_window (best_window: the one choice of the text that the cross-encoder scores), evidence
 └── server/

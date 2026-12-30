@@ -26,7 +26,6 @@ from pipecat_context_hub.services.ingest.ast_extractor import (
     build_signature,
     extract_module_info,
 )
-from pipecat_context_hub.services.ingest.github_ingest import PipecatVersions
 from pipecat_context_hub.services.ingest.ingest_filters import (
     Unlisted,
     hash_source,
@@ -37,6 +36,7 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     unlisted_errors,
     walk,
 )
+from pipecat_context_hub.services.ingest.pipecat_versions import PipecatVersions
 from pipecat_context_hub.services.ingest.rst_type_parser import parse_rst_types
 from pipecat_context_hub.services.ingest.ts_tree_sitter_parser import (
     TsDeclaration,

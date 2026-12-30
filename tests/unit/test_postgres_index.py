@@ -47,7 +47,7 @@ from pipecat_context_hub.services.index import reopening
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.index.vector import EXACT_FILTER_KEYS, POST_FILTER_KEYS
-from pipecat_context_hub.services.ingest import github_ingest
+from pipecat_context_hub.services.ingest import github_ingest, pipecat_versions
 from pipecat_context_hub.services.ingest.deprecation_map import (
     REGISTRY_RELATIVE_PATH,
     REMOVALS_RELATIVE_PATH,
@@ -1885,7 +1885,7 @@ class _World:
         patch.setattr(GitHubRepoIngester, "ingest", ingest)
         patch.setattr(SourceIngester, "ingest", ingest_source)
         patch.setattr(
-            github_ingest,
+            pipecat_versions,
             "describe_framework_checkout",
             lambda path, commit: (_VERSIONS[commit], 0),
         )

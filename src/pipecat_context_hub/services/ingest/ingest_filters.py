@@ -26,7 +26,7 @@ and ``source_ingest.py`` all apply it to the entries they discover.
 That is a different question from containment, which is deliberately a separate,
 defense-in-depth rule: the per-file ``resolve()``-within-root checks still run at
 the code/TypeScript/RST/``.pyi`` read sites in ``github_ingest.py`` and
-``source_ingest.py`` and, for the version files, in ``github_ingest._is_safe_file``,
+``source_ingest.py`` and, for the version files, in ``pipecat_versions._is_safe_file``,
 so a path that slips past discovery (a linked parent, a race) still cannot leave
 the clone there. The ``taxonomy.py`` README and ``.py`` readers and the README
 fallback under the clone root have no ``resolve()`` check and rely on

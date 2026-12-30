@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from pipecat_context_hub.services.ingest.github_ingest import (
+from pipecat_context_hub.services.ingest.pipecat_versions import (
     _extract_pipecat_version,
     _get_framework_version,
     _parse_pipecat_version_from_package_json,
@@ -289,7 +289,7 @@ class TestGetFrameworkVersion:
         mock_repo = MagicMock()
         mock_repo.git.describe.return_value = "v0.0.108-0-gabc1234"
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.GitRepo",
+            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
             return_value=mock_repo,
         ):
             assert _get_framework_version(tmp_path) == "0.0.108"
@@ -298,7 +298,7 @@ class TestGetFrameworkVersion:
         mock_repo = MagicMock()
         mock_repo.git.describe.return_value = "v1.2.3-7-gdeadbee"
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.GitRepo",
+            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
             return_value=mock_repo,
         ):
             assert _get_framework_version(tmp_path) == "1.2.3"
@@ -308,7 +308,7 @@ class TestGetFrameworkVersion:
         mock_repo = MagicMock()
         mock_repo.git.describe.return_value = "v1.5.0-80-ge629f83c5"
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.GitRepo",
+            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
             return_value=mock_repo,
         ):
             assert _get_framework_version(tmp_path) == "1.5.0"
@@ -319,7 +319,7 @@ class TestGetFrameworkVersion:
         mock_repo = MagicMock()
         mock_repo.git.describe.side_effect = GitCommandError("describe", 128)
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.GitRepo",
+            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
             return_value=mock_repo,
         ):
             assert _get_framework_version(tmp_path) is None
@@ -335,7 +335,7 @@ class TestDescribeFrameworkCheckout:
         else:
             mock_repo.git.describe.return_value = describe_result
         return patch(
-            "pipecat_context_hub.services.ingest.github_ingest.GitRepo",
+            "pipecat_context_hub.services.ingest.pipecat_versions.GitRepo",
             return_value=mock_repo,
         )
 

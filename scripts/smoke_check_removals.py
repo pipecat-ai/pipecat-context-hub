@@ -60,7 +60,7 @@ from pipecat_context_hub.services.ingest.deprecation_map import (
     build_deprecation_map_from_registry,
     status_for,
 )
-from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.env_loading import load_env_layers
 

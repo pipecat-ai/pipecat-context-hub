@@ -13,7 +13,7 @@ import pytest
 from git import Repo as GitRepo
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
-from pipecat_context_hub.services.ingest import github_ingest
+from pipecat_context_hub.services.ingest import pipecat_versions
 from pipecat_context_hub.services.ingest.ast_extractor import extract_module_info
 from pipecat_context_hub.services.ingest.source_ingest import (
     _SKIP_DIRS,
@@ -654,7 +654,7 @@ class TestSourceIngester:
         def refuse(directory: Path, root: Path, **_: object) -> str | None:
             raise OSError("no access")
 
-        monkeypatch.setattr(github_ingest, "_extract_pipecat_version", refuse)
+        monkeypatch.setattr(pipecat_versions, "_extract_pipecat_version", refuse)
         writer = _make_mock_writer()
 
         result = await SourceIngester(self._make_config(tmp_path), writer, "acme/bot").ingest()

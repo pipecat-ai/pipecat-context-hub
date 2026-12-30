@@ -14,7 +14,6 @@ import pytest
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
 from pipecat_context_hub.services.ingest.github_ingest import (
-    _FRAMEWORK_REPO,
     _ROOT_FALLBACK_SKIP_ROOT_DIRS,
     CloneResult,
     GitHubRepoIngester,
@@ -33,6 +32,7 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     _resolve_origin_head_commit,
     repo_ref_is_tainted,
 )
+from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
 
@@ -933,7 +933,7 @@ class TestGitHubRepoIngester:
         ingester = GitHubRepoIngester(config, writer)
 
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest._get_framework_version",
+            "pipecat_context_hub.services.ingest.pipecat_versions._get_framework_version",
             side_effect=AssertionError("pinned ingestion must not use git describe"),
         ):
             result = await ingester.ingest(
@@ -1749,7 +1749,7 @@ class TestRootLevelFileCapture:
                 ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, commit_sha, None)
             ),
             patch(
-                "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
+                "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
                 return_value=("0.0.99", 3),
             ),
         ):
