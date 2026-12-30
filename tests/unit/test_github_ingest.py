@@ -19,9 +19,6 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     CloneResult,
     GitHubRepoIngester,
     TagNotFoundError,
-    _chunk_by_boundaries,
-    _chunk_by_lines,
-    _chunk_code,
     _discover_root_level_examples,
     _find_example_dirs,
     _force_rmtree,
@@ -32,6 +29,11 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     _make_chunk_id,
     _resolve_origin_head_commit,
     repo_ref_is_tainted,
+)
+from pipecat_context_hub.shared.code_chunks import (
+    _chunk_by_boundaries,
+    _chunk_by_lines,
+    chunk_code,
 )
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
@@ -118,17 +120,17 @@ def _commit_and_push(
 
 
 # ---------------------------------------------------------------------------
-# _chunk_code tests
+# chunk_code tests
 # ---------------------------------------------------------------------------
 
 
 class TestChunkCode:
-    """Tests for the _chunk_code function."""
+    """Tests for the chunk_code function."""
 
     def test_small_file_single_chunk(self):
         """A file smaller than max_tokens returns a single chunk."""
         source = "x = 1\ny = 2\n"
-        chunks = _chunk_code(source, max_tokens=256)
+        chunks = chunk_code(source, max_tokens=256)
         assert len(chunks) == 1
         assert chunks[0] == source
 
@@ -139,7 +141,7 @@ class TestChunkCode:
             body = "\n".join(f"    line_{i}_{j} = {j}" for j in range(20))
             funcs.append(f"def func_{i}():\n{body}\n\n")
         source = "\n".join(funcs)
-        chunks = _chunk_code(source, max_tokens=100, overlap_tokens=0, prefer_boundaries=True)
+        chunks = chunk_code(source, max_tokens=100, overlap_tokens=0, prefer_boundaries=True)
         assert len(chunks) > 1
         # Each chunk should contain at least one function definition.
         for chunk in chunks:
@@ -148,13 +150,13 @@ class TestChunkCode:
     def test_line_based_fallback(self):
         """When prefer_boundaries=False, falls back to line splitting."""
         source = "\n".join(f"line_{i} = {i}" for i in range(200))
-        chunks = _chunk_code(source, max_tokens=50, overlap_tokens=5, prefer_boundaries=False)
+        chunks = chunk_code(source, max_tokens=50, overlap_tokens=5, prefer_boundaries=False)
         assert len(chunks) > 1
 
     def test_no_boundaries_falls_back(self):
         """File with no function/class defs falls back to line-based."""
         source = "\n".join(f"x_{i} = {i}" for i in range(200))
-        chunks = _chunk_code(source, max_tokens=50, overlap_tokens=0, prefer_boundaries=True)
+        chunks = chunk_code(source, max_tokens=50, overlap_tokens=0, prefer_boundaries=True)
         assert len(chunks) > 1
 
     def test_overlap_present(self):
@@ -164,7 +166,7 @@ class TestChunkCode:
             body = "\n".join(f"    v_{i}_{j} = {j}" for j in range(30))
             funcs.append(f"def func_{i}():\n{body}\n\n")
         source = "\n".join(funcs)
-        chunks = _chunk_code(source, max_tokens=80, overlap_tokens=10, prefer_boundaries=True)
+        chunks = chunk_code(source, max_tokens=80, overlap_tokens=10, prefer_boundaries=True)
         if len(chunks) >= 2:
             # The end of chunk 0 should appear at the start of chunk 1.
             tail = chunks[0][-20:]
@@ -172,7 +174,7 @@ class TestChunkCode:
 
     def test_empty_source(self):
         """Empty string returns single empty chunk."""
-        chunks = _chunk_code("", max_tokens=256)
+        chunks = chunk_code("", max_tokens=256)
         assert chunks == [""]
 
 
