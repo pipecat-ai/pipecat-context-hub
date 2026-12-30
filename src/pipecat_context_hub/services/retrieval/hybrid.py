@@ -892,9 +892,12 @@ async def _file_pieces(
         limit=limit,
     )
     records = [result.chunk for result in await index.keyword_search(query)]
-    if len(records) < limit and all(record.chunk_id != chunk.chunk_id for record in records):
-        # These are all chunks of the file, and *chunk* was one a moment ago. The CLI reads
-        # SQLite without a snapshot that would notice the refresh.
+    again = next((record for record in records if record.chunk_id == chunk.chunk_id), None)
+    gone = again is None and len(records) < limit
+    if gone or (again is not None and _stored(again) != _stored(chunk)):
+        # The CLI reads SQLite without a snapshot that would notice a refresh. These records
+        # are of one state, and *chunk* must be one of them. Its ID is not enough: a refresh
+        # at the same commit gives it again. Its time of indexing is a new one.
         raise RefreshInProgressError()
     places = {record.metadata.get("chunk_index"): record for record in records}
     ordered = [places[i] for i in range(len(records)) if i in places]
@@ -918,6 +921,11 @@ async def _file_pieces(
             "chunk is returned. `pipecat-context-hub refresh --force` rebuilds the index.",
         )
     return pieces, matched, ""
+
+
+def _stored(record: ChunkedRecord) -> ChunkedRecord:
+    """*record* without its metadata, which the two reads of a file return differently."""
+    return record.model_copy(update={"metadata": {}})
 
 
 def _empty_citation() -> Citation:

@@ -8,6 +8,7 @@ import logging
 import random
 from collections import Counter
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -231,18 +232,31 @@ async def test_an_error_of_the_second_read_reaches_the_caller(
         await _get(reader, records[0].chunk_id)
 
 
+_LATER = {"indexed_at": datetime(2030, 1, 1, tzinfo=UTC)}
+
+
 @pytest.mark.parametrize(
-    ("kept", "limit", "scope"),
+    ("kept", "change", "limit", "scope"),
     [
-        ([], 2000, None),  # the refresh has deleted the file
-        ([0, 2], 2000, None),  # or holds another state of it
-        ([1], 2000, "chunk"),  # the record is there: not a refresh, but a damaged index
-        ([0, 1, 2], 2000, "full_file"),
-        ([0, 2], 2, "chunk"),  # not all chunks were read, so nothing follows from its absence
+        ([], {}, 2000, None),  # the refresh has deleted the file
+        ([0, 2], {}, 2000, None),  # or holds another state of it
+        ([1], {}, 2000, "chunk"),  # the same record is there: no refresh, but a damaged index
+        ([0, 1, 2], {}, 2000, "full_file"),
+        ([0, 2], {}, 2, "chunk"),  # not all were read, so nothing follows from its absence
+        ([0, 1], {}, 2, "chunk"),
+        # A forced refresh at the same commit gives the same IDs.
+        ([0, 1, 2], _LATER, 2000, None),
+        ([0, 1, 2], {"content": "y"}, 2000, None),
+        ([0, 1], _LATER, 2, None),
     ],
 )
 async def test_an_index_that_changes_between_the_reads_asks_to_retry(
-    reader: _Reader, monkeypatch: pytest.MonkeyPatch, kept: list[int], limit: int, scope: str | None
+    reader: _Reader,
+    monkeypatch: pytest.MonkeyPatch,
+    kept: list[int],
+    change: dict[str, Any],
+    limit: int,
+    scope: str | None,
 ) -> None:
     records = file_records("x = 1\n" * 400)
     monkeypatch.setattr(hybrid, "_MAX_FILE_CHUNKS", limit)
@@ -253,7 +267,7 @@ async def test_an_index_that_changes_between_the_reads_asks_to_retry(
         found = search(query)
         if not query.filter_only:
             reader.index.clear()
-            reader.index.upsert([records[i] for i in kept])
+            reader.index.upsert([records[i].model_copy(update=change) for i in kept])
         return found
 
     monkeypatch.setattr(reader.index, "search", overtaken)
