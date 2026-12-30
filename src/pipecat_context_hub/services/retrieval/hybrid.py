@@ -27,11 +27,21 @@ from pipecat_context_hub.services.retrieval.evidence import (
     build_single_item_evidence,
 )
 from pipecat_context_hub.services.retrieval.decompose import decompose_query
+from pipecat_context_hub.services.retrieval.example_file import (
+    Excerpt,
+    ExampleText,
+    fit_example,
+    fit_names,
+    text_space,
+)
 from pipecat_context_hub.services.retrieval.rerank import rerank
+from pipecat_context_hub.shared.code_chunks import join_chunks
+from pipecat_context_hub.shared.config import ChunkingConfig
 from pipecat_context_hub.shared.interfaces import IndexReader
 from pipecat_context_hub.shared.markdown import extract_section, heading_titles
 from pipecat_context_hub.shared.types import (
     ApiHit,
+    ChunkedRecord,
     Citation,
     CodeSnippet,
     DocHit,
@@ -52,6 +62,7 @@ from pipecat_context_hub.shared.types import (
     SearchExamplesInput,
     SearchExamplesOutput,
     TaxonomyEntry,
+    UnknownItem,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,6 +81,12 @@ _DEFAULT_SNIPPET_CANDIDATES = 5
 # files that merely mention the name (``PipecatClientProvider`` was absent at
 # limit<=15 and rank 1 at limit>=20).
 _MIN_CANDIDATES = 50
+
+# The most that ``IndexQuery`` allows. No indexed file has as many, so an answer with this
+# many records counts as incomplete.
+_MAX_FILE_CHUNKS = 2000
+# How the ingester cuts example code: no setting changes these defaults.
+_CHUNKING = ChunkingConfig()
 
 
 def _candidate_limit(limit: int) -> int:
@@ -484,74 +501,85 @@ class HybridRetriever:
     # -----------------------------------------------------------------
 
     async def get_example(self, input: GetExampleInput) -> GetExampleOutput:
-        """Get a specific example by ID (direct lookup)."""
-        filters: dict[str, Any] = {"chunk_id": input.example_id}
-        query = IndexQuery(
-            query_text=input.example_id,
-            filters=filters,
-            limit=1,
+        """Get the source file that an example ID belongs to (direct lookup).
+
+        The index holds chunks, so the file is rebuilt from them. An answer that does not
+        hold all of it says so in ``scope``.
+        """
+        index = self._index.snapshot()  # both reads must come from one index
+        results = await index.keyword_search(
+            IndexQuery(query_text=input.example_id, filters={"chunk_id": input.example_id}, limit=1)
         )
-
-        results = await self._index.keyword_search(query)
-        result = results[0] if results else None
-        evidence = build_single_item_evidence(result, input.example_id, "example")
-
-        if result is None:
+        if not results:
             logger.debug("get_example: example_id=%r not found", input.example_id)
             return GetExampleOutput(
                 example_id=input.example_id,
                 metadata=_empty_taxonomy(input.example_id),
                 files=[],
                 citation=_empty_citation(),
-                detected_symbols=[],
-                evidence=evidence,
+                evidence=build_single_item_evidence(None, input.example_id, "example"),
             )
 
+        result = results[0]
         chunk = result.chunk
-        citation = build_citation(result)
+        pieces, matched, problem = await _file_pieces(index, chunk)
+        gap = None
+        if pieces is None:
+            if input.line_start is not None:
+                problem += " So line_start was ignored."
+            gap = UnknownItem(question=f"The whole file {chunk.path}", reason=problem)
 
-        # Build taxonomy entry from chunk metadata
-        key_files: list[str] = chunk.metadata.get("key_files", [])
-        taxonomy = TaxonomyEntry(
-            example_id=chunk.chunk_id,
-            repo=chunk.repo or "",
-            path=chunk.path,
-            foundational_class=chunk.metadata.get("foundational_class"),
-            capabilities=[],  # Raw tag names are in capability_tags
-            key_files=key_files,
-            summary=chunk.content[:200],
-            readme_content=chunk.metadata.get("readme_content") if input.include_readme else None,
-            commit_sha=chunk.commit_sha,
-            indexed_at=chunk.indexed_at,
-        )
-
-        # Build file list — always use the chunk's actual path to avoid
-        # mislabelling content when input.path doesn't match the chunk.
-        files: list[ExampleFile] = []
-        files.append(
-            ExampleFile(
-                path=chunk.path,
-                content=chunk.content,
-                language=chunk.metadata.get("language"),
+        def answer(text: ExampleText) -> GetExampleOutput:
+            citation = build_citation(result).model_copy(update={"line_range": text.matched_lines})
+            return GetExampleOutput(
+                example_id=chunk.chunk_id,
+                metadata=TaxonomyEntry(
+                    example_id=chunk.chunk_id,
+                    repo=chunk.repo or "",
+                    path=chunk.path,
+                    foundational_class=chunk.metadata.get("foundational_class"),
+                    key_files=fit_names(chunk.metadata.get("key_files", [])),
+                    summary=chunk.content[:200],
+                    readme_content=text.readme,
+                    commit_sha=chunk.commit_sha,
+                    indexed_at=chunk.indexed_at,
+                ),
+                files=[
+                    # Always the chunk's own path, so that the text is never mislabelled.
+                    ExampleFile(
+                        path=chunk.path,
+                        content=text.file.content,
+                        language=chunk.metadata.get("language"),
+                        scope=text.file.scope,
+                        line_start=text.file.line_start,
+                        line_end=text.file.line_end,
+                        total_lines=text.file.total_lines,
+                        line_truncated=text.file.line_truncated,
+                    )
+                ],
+                citation=citation,
+                capability_tags=fit_names(chunk.metadata.get("capability_tags", [])),
+                readme_truncated=text.readme_truncated,
+                detected_symbols=fit_names(chunk.metadata.get("detected_symbols", [])),
+                evidence=build_single_item_evidence(
+                    result, input.example_id, "example", citation=citation, gap=gap
+                ),
             )
-        )
 
-        symbols: list[str] = chunk.metadata.get("detected_symbols", [])
-
-        logger.debug(
-            "get_example: example_id=%r found, files=%d symbols=%d",
-            input.example_id,
-            len(files),
-            len(symbols),
+        # Everything but the texts, to know how much is left for them.
+        frame = answer(ExampleText(Excerpt("", "chunk"), None, None, False))
+        text = fit_example(
+            pieces,
+            matched,
+            chunk.content,
+            line_start=input.line_start,
+            readme=chunk.metadata.get("readme_content") if input.include_readme else None,
+            space=text_space(len(json.dumps(frame.model_dump(mode="json")))),
         )
-        return GetExampleOutput(
-            example_id=chunk.chunk_id,
-            metadata=taxonomy,
-            files=files,
-            citation=citation,
-            detected_symbols=symbols,
-            evidence=evidence,
-        )
+        if gap is not None and text.file.chunk_cut:
+            gap.reason += " The chunk was cut to fit."
+        logger.debug("get_example: example_id=%r scope=%s", input.example_id, text.file.scope)
+        return answer(text)
 
     # -----------------------------------------------------------------
     # get_code_snippet
@@ -841,6 +869,48 @@ def _parse_metadata_list(metadata: dict[str, Any], key: str) -> list[str]:
 def _epoch() -> datetime:
     """Return UTC epoch datetime for placeholder values."""
     return datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+async def _file_pieces(
+    index: IndexReader, chunk: ChunkedRecord
+) -> tuple[list[str] | None, int, str]:
+    """The file of *chunk* in pieces without overlap, and which of them is *chunk*'s.
+
+    Without the pieces, why there are none. An index that was cut by another version of the
+    chunker is such a case, and it stays useful.
+    """
+    if chunk.content_type != "code":
+        return None, 0, "This record is not example code, so only its indexed chunk is returned."
+    limit = _MAX_FILE_CHUNKS
+    query = IndexQuery(
+        query_text="",
+        filters={"content_type": "code", "source_url": chunk.source_url},
+        filter_only=True,
+        limit=limit,
+    )
+    records = [result.chunk for result in await index.keyword_search(query)]
+    places = {record.metadata.get("chunk_index"): record for record in records}
+    ordered = [places[i] for i in range(len(records)) if i in places]
+    matched = next((i for i, r in enumerate(ordered) if r.chunk_id == chunk.chunk_id), None)
+    pieces = None
+    if len(records) < limit and len(ordered) == len(records) and matched is not None:
+        pieces = join_chunks(
+            [record.content for record in ordered],
+            max_tokens=_CHUNKING.code_max_tokens,
+            overlap_tokens=_CHUNKING.code_overlap_tokens,
+            prefer_boundaries=_CHUNKING.code_prefer_function_boundaries,
+        )
+    if pieces is None or matched is None:
+        logger.warning(
+            "get_example: could not rebuild %s from its %d chunks", chunk.source_url, len(records)
+        )
+        return (
+            None,
+            0,
+            "The file could not be rebuilt from its chunks in the index, so only the matched "
+            "chunk is returned. `pipecat-context-hub refresh --force` rebuilds the index.",
+        )
+    return pieces, matched, ""
 
 
 def _empty_citation() -> Citation:

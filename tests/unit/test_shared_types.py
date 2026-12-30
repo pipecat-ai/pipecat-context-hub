@@ -374,7 +374,11 @@ class TestGetExample:
         out = GetExampleOutput(
             example_id="ex-1",
             metadata=TaxonomyEntry(example_id="ex-1", repo="r/r", path="p"),
-            files=[ExampleFile(path="main.py", content="print('hi')", language="python")],
+            files=[
+                ExampleFile(
+                    path="main.py", content="print('hi')", language="python", scope="full_file"
+                )
+            ],
             citation=_make_citation(),
             detected_symbols=["main", "Pipeline"],
             evidence=_make_evidence(),

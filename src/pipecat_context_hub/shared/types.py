@@ -120,7 +120,11 @@ class TaxonomyEntry(BaseModel):
         ),
     )
     capabilities: list[CapabilityTag] = Field(
-        default_factory=list, description="Detected capability tags."
+        default_factory=list,
+        description=(
+            "Detected capability tags with confidence and source. Empty in a get_example "
+            "answer, because the index does not hold those: see its capability_tags."
+        ),
     )
     key_files: list[str] = Field(default_factory=list, description="Primary files in this example.")
     summary: str = Field(default="", description="Short auto-generated summary.")
@@ -420,14 +424,44 @@ class GetExampleInput(BaseModel):
 
     example_id: str = Field(max_length=256)
     include_readme: bool = True
+    line_start: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Return the file from this line on. To read on after an answer with scope "
+            "'excerpt', pass its line_end + 1. Above 1 the README is left out."
+        ),
+    )
 
 
 class ExampleFile(BaseModel):
-    """A single file from an example package."""
+    """The source file of an example, or a part of it: see ``scope``."""
 
     path: str
     content: str
     language: str | None = None
+    # No default, so that nobody can forget to say it.
+    scope: Literal["full_file", "excerpt", "chunk"] = Field(
+        description=(
+            "What content holds. 'full_file': the whole file. 'excerpt': lines line_start to "
+            "line_end of total_lines, because the file is too long or line_start was given. "
+            "'chunk': only the indexed chunk, because the file could not be rebuilt or the "
+            "record is not example code; evidence.unknown says why."
+        )
+    )
+    line_start: int | None = Field(
+        default=None, description="First line of content in the file, from 1. Null for a chunk."
+    )
+    line_end: int | None = Field(
+        default=None, description="Last line of content in the file. Null for a chunk."
+    )
+    total_lines: int | None = Field(
+        default=None, description="Number of lines of the whole file. Null for a chunk."
+    )
+    line_truncated: bool = Field(
+        default=False,
+        description="True when the last line of content is cut, because it alone is too long.",
+    )
 
 
 class GetExampleOutput(BaseModel):
@@ -435,10 +469,22 @@ class GetExampleOutput(BaseModel):
 
     example_id: str
     metadata: TaxonomyEntry
-    files: list[ExampleFile] = Field(default_factory=list)
-    citation: Citation
+    files: list[ExampleFile] = Field(
+        default_factory=list, description="The one file that the example_id belongs to."
+    )
+    citation: Citation = Field(
+        description="Its line_range is the part of the file that the search matched."
+    )
+    capability_tags: list[str] = Field(
+        default_factory=list, description="Capability tags, as in search_examples."
+    )
+    readme_truncated: bool = Field(
+        default=False,
+        description="True when metadata.readme_content is cut. This tool cannot return the rest.",
+    )
     detected_symbols: list[str] = Field(
-        default_factory=list, description="Top-level symbols found in code files."
+        default_factory=list,
+        description="Top-level symbols. Empty: the index does not hold them.",
     )
     evidence: EvidenceReport
 

@@ -1,0 +1,393 @@
+"""``get_example``: the whole file of a hit, or an answer that says what it holds instead."""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from pipecat_context_hub.services.index.fts import FTSIndex
+from pipecat_context_hub.services.retrieval import hybrid
+from pipecat_context_hub.services.retrieval.example_file import (
+    MAX_RESPONSE_CHARS,
+    escaped_size,
+    fit_example,
+    fit_names,
+)
+from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
+from pipecat_context_hub.shared.code_chunks import chunk_code
+from pipecat_context_hub.shared.response_finish import IndexNotes, finish_response
+from pipecat_context_hub.shared.types import (
+    ChunkedRecord,
+    ExampleFile,
+    GetExampleInput,
+    GetExampleOutput,
+    IndexQuery,
+    IndexResult,
+)
+from tests.unit.test_index_store import _make_record
+
+FIXTURE = (
+    Path(__file__).parents[1] / "fixtures/get_example/turn-management-detect-user-waiting.py.txt"
+)
+_NOTES = IndexNotes(
+    staleness={"last_refresh_at": "2026-01-01T00:00:00+00:00", "age_days": 300.0, "hint": "h" * 90},
+    hint={"matched_groups": ["g"] * 20, "repos_not_indexed": ["owner/repo"] * 60},
+)
+
+
+def file_records(text: str, path: str = "examples/bot.py", **metadata: Any) -> list[ChunkedRecord]:
+    """The records that the ingester makes of one example file; their ids are path#index."""
+    return [
+        _make_record(
+            chunk_id=f"{path}#{i}",
+            content=chunk,
+            content_type="code",
+            source_url=f"https://github.com/org/repo/blob/sha/{path}",
+            repo="org/repo",
+            path=path,
+            metadata={"chunk_index": i, "language": "python", **metadata},
+        )
+        for i, chunk in enumerate(chunk_code(text))
+    ]
+
+
+def _lines(text: str) -> list[str]:
+    return [line + "\n" for line in text.split("\n")[:-1]] + [text.split("\n")[-1]]
+
+
+def _shown(text: str, file: ExampleFile) -> str:
+    """What *file* has to hold, taken from the source by its line numbers."""
+    assert file.line_start is not None and file.line_end is not None
+    return "".join(_lines(text)[file.line_start - 1 : file.line_end])
+
+
+class _Reader:
+    """A ``FTSIndex`` as an ``IndexReader``, which counts its reads."""
+
+    def __init__(self, index: FTSIndex) -> None:
+        self.index = index
+        self.reads: list[IndexQuery] = []
+
+    def snapshot(self) -> _Reader:
+        return self
+
+    async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
+        self.reads.append(query)
+        return self.index.search(query)
+
+    async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
+        raise AssertionError("a lookup needs no vectors")
+
+
+@pytest.fixture
+def reader(tmp_path: Path) -> Iterator[_Reader]:
+    index = FTSIndex(tmp_path / "metadata.db", create=True)
+    yield _Reader(index)
+    index.close()
+
+
+async def _get(reader: _Reader, example_id: str, **options: Any) -> GetExampleOutput:
+    return await HybridRetriever(reader).get_example(
+        GetExampleInput(example_id=example_id, **options)
+    )
+
+
+# ---------------------------------------------------------------------------
+# From the index
+# ---------------------------------------------------------------------------
+
+
+async def test_every_chunk_of_the_file_gives_the_whole_file(reader: _Reader) -> None:
+    text = FIXTURE.read_text(encoding="utf-8")
+    records = file_records(text, capability_tags=["turn-management"], key_files=["bot.py"])
+    # Written out of order, and beside a file whose path starts the same.
+    reader.index.upsert([*records[::-1], *file_records(text + "\n# other\n", "examples/bot.pyi")])
+    ranges = []
+    for record in records:
+        output = await _get(reader, record.chunk_id)
+        (file,) = output.files
+        assert (file.content, file.scope) == (text, "full_file")
+        assert (file.line_start, file.line_end, file.total_lines) == (1, 185, 185)
+        assert not file.line_truncated and not output.evidence.unknown
+        assert output.capability_tags == ["turn-management"]
+        assert output.metadata.capabilities == [] and output.metadata.key_files == ["bot.py"]
+        assert output.evidence.known[0].citations == [output.citation]
+        assert output.citation.line_range is not None
+        first, last = output.citation.line_range
+        assert record.content.endswith("".join(_lines(text)[first - 1 : last]))
+        ranges.append((first, last))
+    # The matched ranges follow each other: the overlap belongs to the chunk before.
+    assert ranges[0][0] == 1 and ranges[-1][1] == 185
+    assert [first for first, _ in ranges[1:]] == [last + 1 for _, last in ranges[:-1]]
+    assert len(reader.reads) == 2 * len(records)
+
+
+@pytest.mark.parametrize("content_type", ["source", "doc"])
+async def test_a_record_that_is_not_example_code_stays_a_chunk(
+    reader: _Reader, content_type: Any
+) -> None:
+    reader.index.upsert([_make_record("a", "text", content_type, metadata={"line_range": [3, 4]})])
+    for options in ({}, {"line_start": 2}):
+        output = await _get(reader, "a", **options)
+        (file,) = output.files
+        assert (file.content, file.scope) == ("text", "chunk")
+        assert (file.line_start, file.line_end, file.total_lines) == (None, None, None)
+        assert output.citation.line_range is None
+        (gap,) = output.evidence.unknown
+        assert "not example code" in gap.reason
+        assert ("line_start was ignored" in gap.reason) == bool(options)
+
+
+def _without_middle(records: list[ChunkedRecord]) -> list[ChunkedRecord]:
+    return records[:2] + records[3:]
+
+
+def _renumbered(records: list[ChunkedRecord]) -> list[ChunkedRecord]:
+    """The middle one lost, and no gap in the numbers."""
+    kept = _without_middle(records)
+    return [r.model_copy(update={"metadata": {"chunk_index": i}}) for i, r in enumerate(kept)]
+
+
+def _same_number(records: list[ChunkedRecord]) -> list[ChunkedRecord]:
+    return [r.model_copy(update={"metadata": {"chunk_index": 0}}) for r in records]
+
+
+def _no_number(records: list[ChunkedRecord]) -> list[ChunkedRecord]:
+    return [r.model_copy(update={"metadata": {}}) for r in records]
+
+
+@pytest.mark.parametrize("damage", [_without_middle, _renumbered, _same_number, _no_number])
+async def test_a_file_that_cannot_be_proved_is_not_called_the_file(
+    reader: _Reader, damage: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    records = file_records(FIXTURE.read_text(encoding="utf-8"))
+    reader.index.upsert(damage(records))
+    with caplog.at_level(logging.WARNING):
+        output = await _get(reader, records[1].chunk_id, line_start=5)
+    (file,) = output.files
+    assert (file.content, file.scope, file.line_start) == (records[1].content, "chunk", None)
+    (gap,) = output.evidence.unknown
+    assert "could not be rebuilt" in gap.reason and "line_start was ignored" in gap.reason
+    assert "could not rebuild" in caplog.text
+
+
+async def test_a_read_that_fills_the_limit_is_incomplete(
+    reader: _Reader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What is missing at the end cannot be seen in the text: here the first two of three
+    chunks are themselves a whole file."""
+    records = file_records("x = 1\n" * 400)
+    assert len(records) == 3
+    reader.index.upsert(records)
+    for limit, scope in ((2, "chunk"), (3, "chunk"), (4, "full_file")):
+        monkeypatch.setattr(hybrid, "_MAX_FILE_CHUNKS", limit)
+        assert (await _get(reader, records[0].chunk_id)).files[0].scope == scope
+
+
+async def test_a_file_without_its_first_chunk_is_incomplete(reader: _Reader) -> None:
+    """The rest cuts into the same chunks, so only their numbers tell."""
+    records = file_records("x = 1\n" * 400)[1:]
+    reader.index.upsert(records)
+    assert (await _get(reader, records[0].chunk_id)).files[0].scope == "chunk"
+
+
+async def test_the_limit_is_the_largest_that_a_query_allows() -> None:
+    IndexQuery(query_text="", limit=hybrid._MAX_FILE_CHUNKS)
+    with pytest.raises(ValueError):
+        IndexQuery(query_text="", limit=hybrid._MAX_FILE_CHUNKS + 1)
+
+
+async def test_an_error_of_the_second_read_reaches_the_caller(
+    reader: _Reader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records = file_records("x = 1\n")
+    reader.index.upsert(records)
+    search = reader.index.search
+
+    def fail(query: IndexQuery) -> list[IndexResult]:
+        if query.filter_only:
+            raise RuntimeError("lost")
+        return search(query)
+
+    monkeypatch.setattr(reader.index, "search", fail)
+    with pytest.raises(RuntimeError, match="lost"):
+        await _get(reader, records[0].chunk_id)
+
+
+async def test_a_long_file_can_be_read_in_steps(reader: _Reader) -> None:
+    text = "".join(f"def function_{i}():\n    return {i}  # é\n\n\n" for i in range(3000)) + "end"
+    records = file_records(text, readme_content="# Read me\n")
+    reader.index.upsert(records)
+
+    around = await _get(reader, records[60].chunk_id)
+    (file,) = around.files
+    assert file.scope == "excerpt" and file.content == _shown(text, file)
+    assert around.citation.line_range is not None and file.line_start is not None
+    assert 1 < file.line_start < around.citation.line_range[0]
+    assert around.metadata.readme_content == "# Read me\n"
+
+    parts, line = [], 1
+    while line <= 12_001:
+        output = await _get(reader, records[60].chunk_id, line_start=line)
+        (file,) = output.files
+        assert (file.scope, file.line_start, file.total_lines) == ("excerpt", line, 12_001)
+        assert output.citation == around.citation  # still what the search matched
+        assert output.metadata.readme_content == ("# Read me\n" if line == 1 else None)
+        parts.append(file.content)
+        assert file.line_end is not None
+        line = file.line_end + 1
+    assert "".join(parts) == text and len(parts) > 2
+    past = (await _get(reader, records[0].chunk_id, line_start=10**9)).files[0]
+    assert (past.content, past.line_start, past.line_end) == ("end", 12_001, 12_001)
+
+
+_WORST = {
+    "plain": "x = 1\n",
+    "quotes": '"\\"\\\\"\n',
+    "CJK": "漢字かな\n",
+    "emoji": "😀😀\n",
+    "control characters": "\x01\x02\x0c\n",
+    "one line": "漢",
+}
+
+
+@pytest.mark.parametrize("line", _WORST.values(), ids=list(_WORST))
+@pytest.mark.parametrize("known", [True, False], ids=["file", "fallback"])
+async def test_no_answer_is_longer_than_the_limit(reader: _Reader, line: str, known: bool) -> None:
+    text = line * (120_000 // len(line))
+    records = file_records(
+        text,
+        "examples/" + "é" * 200 + "/bot.py",
+        key_files=[f"{'é' * 60}/{i}.py" for i in range(400)],
+        capability_tags=["tag"] * 300,
+        readme_content=("# " + line.strip() + "\n") * 9000,
+    )
+    if not known:  # a chunk of 100,000 characters that is no file
+        big = {"content": text[:100_000], "metadata": {**records[0].metadata, "chunk_index": 7}}
+        records = [records[0].model_copy(update=big)]
+    reader.index.upsert(records)
+    for options in ({}, {"line_start": 1}, {"line_start": 500}, {"include_readme": False}):
+        output = await _get(reader, records[len(records) // 2].chunk_id, **options)
+        finished = finish_response(output.model_dump_json(), _NOTES)
+        assert finished != output.model_dump_json()
+        assert len(finished) <= MAX_RESPONSE_CHARS
+        assert len(finished) > MAX_RESPONSE_CHARS * 0.6  # the space is used
+        (file,) = output.files
+        assert file.scope == ("excerpt" if known else "chunk")
+        assert file.content and file.line_truncated == (line == "漢")
+        readme = output.metadata.readme_content
+        assert output.readme_truncated == (readme is not None)
+        if not known:
+            assert "The chunk was cut to fit" in output.evidence.unknown[0].reason
+        assert len(output.metadata.key_files) < 100
+
+
+# ---------------------------------------------------------------------------
+# The parts of an answer
+# ---------------------------------------------------------------------------
+
+
+def _fit(text: str, space: int, **options: Any) -> Any:
+    """*text* with every line as a piece; ``match`` is the line that was matched."""
+    pieces = [line for line in _lines(text) if line]
+    match = options.pop("match", 1)
+    arguments = {"line_start": None, "readme": None, **options}
+    return fit_example(pieces, match - 1, "", space=space, **arguments)
+
+
+_TEN = "".join(f"line {i:03}\n" for i in range(1, 101))  # 10 characters a line when escaped
+
+
+@pytest.mark.parametrize(
+    ("match", "lines"),
+    [
+        (1, (1, 20)),
+        (3, (1, 20)),  # what the lines before do not use goes to those after
+        (50, (45, 64)),  # a quarter before
+        (95, (81, 100)),  # and the other way round
+        (100, (81, 100)),
+    ],
+)
+def test_an_excerpt_is_placed_around_the_match(match: int, lines: tuple[int, int]) -> None:
+    fitted = _fit(_TEN, 200, match=match)
+    file = fitted.file
+    assert (file.line_start, file.line_end) == lines and file.total_lines == 100
+    assert file.content == "".join(_lines(_TEN)[lines[0] - 1 : lines[1]])
+    assert file.scope == "excerpt" and fitted.matched_lines == (match, match)
+
+
+def test_the_match_is_shown_even_if_it_needs_the_space_of_the_lines_before() -> None:
+    text = "a\n" * 50 + "x" * 95 + "\n" + "b\n" * 50
+    file = _fit(text, 100, match=51).file
+    assert file.content == "a\n" + "x" * 95 + "\n"
+    assert (file.line_start, file.line_end, file.line_truncated) == (50, 51, False)
+
+
+@pytest.mark.parametrize("line_start", [None, 51])
+def test_a_line_that_is_too_long_is_cut(line_start: int | None) -> None:
+    text = "a\n" * 50 + "é" * 95 + "\n" + "b\n" * 50
+    file = _fit(text, 100, match=51, line_start=line_start).file
+    assert (file.content, file.line_truncated) == ("é" * 16, True)  # six characters each
+    assert (file.line_start, file.line_end) == (51, 51)
+
+
+@pytest.mark.parametrize(
+    ("line_start", "scope", "lines"),
+    [(1, "full_file", (1, 100)), (2, "excerpt", (2, 100)), (101, "excerpt", (100, 100))],
+)
+def test_line_start_in_a_file_that_fits(
+    line_start: int, scope: str, lines: tuple[int, int]
+) -> None:
+    file = _fit(_TEN, 1000, line_start=line_start, match=70).file
+    assert (file.scope, file.line_start, file.line_end) == (scope, *lines)
+
+
+def test_only_a_newline_ends_a_line() -> None:
+    text = "a\x0cb\u2028c\x85d\re\nlast"
+    fitted = fit_example(
+        ["a\x0c", "b\u2028c", "\x85d\re\nla", "st"], 2, "", line_start=None, readme=None, space=999
+    )
+    assert fitted.file.content == text and fitted.file.total_lines == 2
+    assert fitted.matched_lines == (1, 2)
+
+
+def test_an_empty_file_has_one_line() -> None:
+    file = fit_example([""], 0, "", line_start=None, readme=None, space=100).file
+    assert (file.content, file.scope, file.line_start, file.line_end) == ("", "full_file", 1, 1)
+
+
+def test_the_readme_gets_what_the_file_leaves() -> None:
+    readme = "123456789\n" * 2000  # 11 characters a line when escaped
+    small = _fit("x\n", 1003, readme=readme)
+    assert small.file.scope == "full_file"
+    assert (len(small.readme), small.readme_truncated) == (90 * 10, True)
+    # A long file leaves 8,000 for it.
+    long = _fit(_TEN * 100, 20_000, readme=readme)
+    assert len(long.file.content) == 12_000 // 10 * 9
+    assert long.readme_truncated and long.readme == "123456789\n" * (8_000 // 11)
+    short = _fit(_TEN * 100, 20_000, readme="short\n")
+    assert (short.readme, short.readme_truncated) == ("short\n", False)
+    assert len(short.file.content) == 19_990 // 10 * 9
+    step = _fit(_TEN * 100, 20_000, readme=readme, line_start=2)
+    assert (step.readme, step.readme_truncated) == (None, False)
+
+
+def test_sizes_are_those_of_an_escaped_response() -> None:
+    for text in _WORST.values():
+        assert escaped_size(text) == len(json.dumps({"a": text})) - len(json.dumps({"a": ""}))
+
+
+def test_names_are_limited_in_number_and_size() -> None:
+    assert fit_names(["a"] * 200) == ["a"] * 100
+    assert fit_names(["é" * 100] * 50, chars=1300) == ["é" * 100] * 2
+    assert fit_names([]) == []
+
+
+def test_a_file_has_to_say_what_it_holds() -> None:
+    with pytest.raises(ValueError, match="scope"):
+        ExampleFile.model_validate({"path": "a", "content": "b"})

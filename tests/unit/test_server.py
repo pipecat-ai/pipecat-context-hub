@@ -132,7 +132,7 @@ def mock_retriever():
     retriever.get_example.return_value = GetExampleOutput(
         example_id="e1",
         metadata=TaxonomyEntry(example_id="e1", repo="r", path="p"),
-        files=[ExampleFile(path="f.py", content="pass", language="python")],
+        files=[ExampleFile(path="f.py", content="pass", language="python", scope="full_file")],
         citation=_citation(),
         detected_symbols=[],
         evidence=_evidence(),

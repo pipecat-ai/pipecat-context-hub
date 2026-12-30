@@ -630,13 +630,21 @@ def search_examples_command(
 @click.command("get-example")
 @click.argument("example_id")
 @click.option("--no-readme", is_flag=True, help="Skip the example's README content.")
+@click.option(
+    "--line-start",
+    default=None,
+    type=click.IntRange(min=1),
+    help="Return the file from this line on (to read on: line_end + 1 of the last answer).",
+)
 @click.pass_context
-def get_example_command(ctx: click.Context, example_id: str, no_readme: bool) -> None:
+def get_example_command(
+    ctx: click.Context, example_id: str, no_readme: bool, line_start: int | None
+) -> None:
     """Fetch the full source files of an example (use after search-examples)."""
     _invoke(
         ctx,
         "get_example",
-        {"example_id": example_id, "include_readme": not no_readme},
+        {"example_id": example_id, "include_readme": not no_readme, "line_start": line_start},
         needs_embeddings=False,
     )
 

@@ -56,6 +56,7 @@ from pipecat_context_hub.services.ingest.deprecation_map import (
 from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
 from pipecat_context_hub.services.ingest.github_ingest import CloneResult, GitHubRepoIngester
 from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
+from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
 from pipecat_context_hub.shared.corpus_hint import corpus_hint
@@ -70,8 +71,15 @@ from pipecat_context_hub.shared.index_lock import (
     lock_path,
 )
 from pipecat_context_hub.shared.interfaces import FatalIndexError, IndexUnavailableError
-from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult, IngestResult
+from pipecat_context_hub.shared.types import (
+    ChunkedRecord,
+    GetExampleInput,
+    IndexQuery,
+    IndexResult,
+    IngestResult,
+)
 from tests.unit.test_config import _REPO_ROOT, _import_script
+from tests.unit.test_example_file import FIXTURE, file_records
 from tests.unit.test_index_store import _make_record, _random_embedding
 
 psycopg = pytest.importorskip("psycopg")
@@ -331,6 +339,40 @@ class TestSameAnswersAsEmbedded:
             expected = _keyword(embedded, "", **options)
             assert len(expected) == count
             self._assert_same(expected, _keyword(store, "", **options))
+
+    def test_get_example(self, storage: StorageConfig, tmp_path: Path) -> None:
+        text = FIXTURE.read_text(encoding="utf-8")
+        long = "".join(f"def f{i}():\n    return '漢 {i}'\n\n\n" for i in range(2500))
+        records = [
+            *file_records(text, "a.py", capability_tags=["tts"], readme_content="# A\n" * 9000),
+            *file_records(long, "a.pyi"),
+            *file_records("nul \0 here\n" + text, "nul.py"),
+            *file_records(text, "damaged.py")[1:],
+        ]
+        embedded = IndexStore(StorageConfig(data_dir=tmp_path / "embedded"), create=True)
+        asyncio.run(embedded.upsert(records))
+        _publish(storage, records)
+        index = pg.PostgresServingIndex(storage)
+        try:
+            scopes: Counter[str] = Counter()
+            for record in records[:: len(records) // 40]:
+                for line_start in (None, 1, 300):
+                    request = GetExampleInput(example_id=record.chunk_id, line_start=line_start)
+                    expected, got = (
+                        asyncio.run(HybridRetriever(reader).get_example(request))
+                        for reader in (embedded, index)
+                    )
+                    scopes[got.files[0].scope] += 1
+                    if record.path == "nul.py":  # Postgres cannot hold the character
+                        content = expected.files[0].content
+                        assert ("\0" in content) == (line_start != 300)
+                        expected.files[0].content = content.replace("\0", " ")
+                        expected.metadata.summary = expected.metadata.summary.replace("\0", " ")
+                    assert got == expected
+            assert set(scopes) == {"full_file", "excerpt", "chunk"}
+        finally:
+            index.close()
+            embedded.close()
 
     def test_many_repeated_words(self, storage: StorageConfig) -> None:
         """Each repeat was one more join of the same rows: a minute for one short query.
@@ -910,6 +952,29 @@ class TestBuilds:
         """The pool's own retries wait ever longer, and block every other attempt."""
         index = serving()
         assert index._pool.reconnect_timeout <= pg._CONNECT_TIMEOUT_SECS
+
+    def test_get_example_reads_one_build(
+        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A refresh ends between its two reads, and the file has the same address in both."""
+        old, new = "x = 'old'\n" * 300, "x = 'new'\n" * 300
+        records = file_records(old)
+        _publish(storage, records)
+        search = pg._Snapshot.keyword_search
+        reads: list[IndexQuery] = []
+
+        async def overtaken(self: Any, query: IndexQuery) -> list[IndexResult]:
+            found = await search(self, query)
+            if not reads:
+                await asyncio.to_thread(_publish, storage, file_records(new), reset=True)
+            reads.append(query)
+            return found
+
+        monkeypatch.setattr(pg._Snapshot, "keyword_search", overtaken)
+        retriever = HybridRetriever(serving())
+        request = GetExampleInput(example_id=records[1].chunk_id)
+        contents = [asyncio.run(retriever.get_example(request)).files[0].content for _ in "ab"]
+        assert contents == [old, new] and len(reads) == 4
 
     @pytest.mark.parametrize("read", sorted(_READS))
     def test_every_read_of_a_dropped_build_fails(
