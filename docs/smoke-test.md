@@ -672,7 +672,8 @@ the indexed pipecat version; re-verify against the current registry if they drif
 
     The first two failed before e58aa05. The third failed only with a fix that
     was rejected, so check it when you change how the label counts. The ranks
-    are for pipecat at 8ffe5512. If upstream changed a target, take another query
+    are for pipecat at 8ffe5512 (1.18.0); at 1.19.0 `TTSService.stop` comes before the
+    first target, with either storage. If upstream changed a target, take another query
     whose words are in the target's label or past character 1,000, but not all
     in its first 1,000 characters. Unit counterpart:
     `test_frozen_live_queries_smoke_item_68`, with the text of all three chunks.

@@ -43,7 +43,7 @@ By default the index is a set of Chroma and SQLite files in the data directory, 
 nothing needs setting up. To keep it in Postgres instead, set
 `PIPECAT_HUB_DATABASE_URL`. You need Postgres with the
 [pgvector](https://github.com/pgvector/pgvector) extension; the hub is tested on
-Postgres 18 with pgvector 0.8.
+Postgres 18 with pgvector 0.8 and 1.0.
 
 ```bash
 # 1. A local database, if you don't have one

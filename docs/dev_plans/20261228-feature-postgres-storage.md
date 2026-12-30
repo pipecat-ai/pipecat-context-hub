@@ -142,6 +142,19 @@ machine, with the default corpus (28,392 records). The reranker was not availabl
 | The same with three clients that send queries of 1,000 characters, 28,000 made-up records | On: all 295 long queries and 4 of 60 short ones of another client failed for lack of shared memory. Off: the 12 long ones ran into the time limit, and all short ones were answered |
 | Database stopped and started under a running `serve` | A tool error after 10 s, then answers again without a restart |
 
+Measured again on 2026-12-29 on the final code, with Postgres 18.7 and pgvector 1.0.0 in a container
+on a Mac with 16 cores, pipecat 1.19.0 (28,421 records) and the reranker on:
+
+| Check | Result |
+|---|---|
+| Full `refresh` into each storage at the same time | Same 28,421 records, text and metadata; 478 s, and 475 s into Chroma and SQLite |
+| Vector search, 48 queries with each of 6 filters, against an exact calculation in numpy | The nearest 50 in all 288 |
+| Keyword search, same queries | Same records, order and scores as SQLite in all 288 |
+| Median and slowest vector search | 11 ms and 20 ms (Chroma: 21 ms and 37 ms) |
+| 60 comments past character 1,100 of a chunk, right result first / in the top 5 | 44 / 56 with either storage; 4 / 20 if the reranker reads only the first 1,000 characters |
+| 2,813 calls to `serve --transport http` during a `refresh --force` | No errors; slowest 1.2 s |
+| Storage tests on Postgres 18.7 from Homebrew, on macOS | 306 passed |
+
 ## Known limits
 
 - `refresh` has to run on each machine that serves, because of the deprecation map file. After a
