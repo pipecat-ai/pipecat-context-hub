@@ -705,8 +705,11 @@ the indexed pipecat version; re-verify against the current registry if they drif
     expect ``**timeout** `float` *required*`` under `UserIdleTimeoutUpdateFrame`. The page once had
     only "New idle timeout in seconds", without the name of the field. Then run it with
     `--path /api-reference/server/services/transport/daily.md` and expect
-    ``**api_key** `str` (default: `""`)``: an empty default was once left out. Unit-side
-    counterpart: `test_a_field_keeps_its_name_type_and_default`.
+    ``**api_key** `str` (default: `""`)``: an empty default was once left out. With
+    `--path /pipecat/learn/pipeline-termination.md`, expect two blank lines before
+    `async def end_conversation`: one of them was once removed from the code. Unit-side
+    counterparts: `test_a_field_keeps_its_name_type_and_default` and
+    `test_the_index_has_code_as_it_is`.
 
 72. **Version of framework source.** Run `uv run pipecat-context-hub search-api "PipelineWorker"
     --pipecat-version <version>` with the `indexed_framework_version` that `status` shows, and

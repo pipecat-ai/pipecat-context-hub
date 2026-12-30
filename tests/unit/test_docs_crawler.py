@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,6 +21,7 @@ from pipecat_context_hub.services.ingest.docs_crawler import (
     chunk_markdown,
 )
 from pipecat_context_hub.shared.config import ChunkingConfig, SourceConfig
+from pipecat_context_hub.shared.markdown import fenced_ranges
 from pipecat_context_hub.shared.types import ChunkedRecord, IngestResult
 
 
@@ -252,7 +254,7 @@ class TestCleanMintlifyTags:
             ),
             (
                 """<ParamField path="o" default={{a: "}", b: '{', c: `>`, d: "\\"}"}}>""",
-                """**o** (default: `{a: "}", b: '{', c: `>`, d: "\\"}"}`)""",
+                """**o** (default: ``{a: "}", b: '{', c: `>`, d: "\\"}"}``)""",
             ),
             ('<ParamField {...{path: "x"}} path="id" data-x:y="1">', "**id**"),
             ('<ParamField query="page" type="int">', "**page** `int`"),
@@ -287,6 +289,73 @@ class TestCleanMintlifyTags:
             "<Card>Text</Card>", "Text"
         )
 
+    # What stands before the first line of a block and before the others.
+    _CONTAINERS = [
+        ("", ""),
+        ("    ", "    "),
+        ("\t", "\t"),
+        ("> ", "> "),
+        (">", ">"),
+        ("- ", "  "),
+        ("* ", "  "),
+        ("+   ", "    "),
+        ("-\t", "\t"),
+        ("1. ", "   "),
+        ("10) ", "    "),
+        ("- - ", "    "),
+        ("> 1. ", ">    "),
+        ("- > ", "  > "),
+    ]
+    # Each has a tag, and one thing that something in the cleanup could take for its own.
+    _CODE = {
+        "blank lines": "a\n\n\n\n<Note>\n\n\nb",
+        "spaces": "a  \n   \n\t\n<Card>  ",
+        "backticks": "`<Card>\n``<Note>\n``` x\n~~~ x",
+        "a field": '<ParamField\n  path="a"\n>\nText\n</ParamField>',
+        "markdown": "# <Card>\n- <Tip>x</Tip>\n> <Note>\n1. x",
+    }
+
+    @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+    @pytest.mark.parametrize("fence", ["```", "~~~", "`````mdx theme={null}", "~~~~ `x`"])
+    @pytest.mark.parametrize(
+        ("first", "others", "closed_by"),
+        [(*lines, by) for lines in _CONTAINERS for by in ("fence", "longer fence")]
+        # Without a container, only the end of the page closes it otherwise.
+        + [(*lines, "container") for lines in _CONTAINERS if lines[0].strip()],
+    )
+    def test_every_code_block_is_kept(
+        self, first: str, others: str, fence: str, closed_by: str, line_ending: str
+    ):
+        """And what is around it is cleaned."""
+        ticks = fence[: len(fence) - len(fence.lstrip(fence[0]))]
+        end = {"fence": [ticks], "longer fence": [f"{ticks}{ticks[0]}  "], "container": []}
+        for what, code in self._CODE.items():
+            lines = [fence, *code.split("\n"), *end[closed_by]]
+            block = first + "\n".join([lines[0], *(others + line for line in lines[1:])])
+            page = f"{self._FIELD}\n\n{block}\nx <Card>`<Tip>` Text</Card>\n<Info>y</Info>"
+            assert _clean_mintlify_tags(page.replace("\n", line_ending)) == (
+                f"**id** `str` *required*\n  The id.\n\n{block}\nx `<Tip>` Text\n> **Info:** y"
+            ), what
+
+    def test_the_index_has_code_as_it_is(self):
+        """Also of a section that is longer than a chunk."""
+        code = "```python\n" + "\n\n\n".join(f"def f{i}():\n    pass" for i in range(20)) + "\n```"
+        page = f"## Code\n\n{'Text. ' * 60}\n\n\n\n{code}\n\n\n\nEnd."
+        records = chunk_markdown(_clean_mintlify_tags(page), "https://x.org/a", 200, 0)
+        assert len(records) > 1
+        whole = "\n\n".join(record.content for record in records)
+        assert whole == f"## Code\n\n{('Text. ' * 60)}\n\n{code}\n\nEnd."
+
+    @pytest.mark.parametrize(
+        "block", ["```mdx\n<Card>\n\n\nx\n```", "    ~~~\n    x\n    ~~~", "1. ```\n   x\n   ```"]
+    )
+    def test_code_at_the_start_of_an_admonition(self, block: str):
+        """The label is not in front of the fence, where the fence would be text."""
+        cleaned = _clean_mintlify_tags(f"<Tip>\n{block}\n</Tip>\n\n# Title")
+        quoted = "\n".join(f"> {line}" if line else ">" for line in block.strip().split("\n"))
+        assert cleaned == f"> **Tip:**\n{quoted}\n\n# Title"
+        assert len(fenced_ranges(cleaned)) == 1
+
     def test_code_in_an_admonition_is_kept(self):
         code = '```mdx\n<Note>\n<ParamField path="a">\n</Note>\n```'
         quoted = code.replace("\n", "\n> ")
@@ -299,6 +368,73 @@ class TestCleanMintlifyTags:
         assert _clean_mintlify_tags(text) == text
         assert _clean_mintlify_tags("A ` and <Card>x</Card>") == "A ` and x"
         assert _clean_mintlify_tags("```a``` <Card>x</Card>\n<Card>y</Card>") == "```a``` x\ny"
+
+    @pytest.mark.parametrize("size", [1, 2, 3, 5])
+    @pytest.mark.parametrize("space", ["", " ", "\n", "\n  "])
+    @pytest.mark.parametrize(
+        "code", ["<Note>x</Note>", "<Card> {} <Card>", "<Note>Use the {} field.</Note>", "\\"]
+    )
+    def test_every_code_span_is_kept(self, size: int, space: str, code: str):
+        """Whatever its length, and with the backticks of other lengths that it holds."""
+        for inner in {1, 2, 3, 4} - {size}:
+            ticks = "`" * size
+            span = f"{ticks}a{space}{code.format('`' * inner)}{space}b{ticks}"
+            text = f"<Card>See {span} or {span}.</Card> <Tip>x</Tip>"
+            assert _clean_mintlify_tags(text) == f"See {span} or {span}. > **Tip:** x"
+
+    @pytest.mark.parametrize(
+        ("text", "cleaned"),
+        [
+            # A paragraph ends, and with it the text where a backtick can have its pair.
+            *(
+                (f"a ` b\n{line}<Card>x</Card> ` c", f"a ` b\n{line}x ` c")
+                for line in ("\n", "> \n> ", "# ", "- ", "2. ", "| ")
+            ),
+            ("a ` b\n<Card>\nx ` c\n</Card>", "a ` b\n\nx ` c"),
+            ("a ` b\n```\nx ` <Card>\n```", "a ` b\n```\nx ` <Card>\n```"),
+            # A backslash makes the character after it text.
+            (r"a \` <Card>x</Card> \` b", r"a \` x \` b"),
+            (r"a \\`<Card>` b", r"a \\`<Card>` b"),
+            (r"a \<Card> b", r"a \<Card> b"),
+            # The one that starts first counts.
+            ('<ParamField path="a`b"> ` <Card>', "**``a`b``** `"),
+            # Two spans stay two.
+            ("`a`<Icon />`b`", "`a` `b`"),
+        ],
+    )
+    def test_what_is_a_code_span(self, text: str, cleaned: str):
+        assert _clean_mintlify_tags(text) == cleaned
+
+    @pytest.mark.parametrize(
+        "name", ["a", "on_x", "f()", "--x", "**kw", "*a", "_a_", "a`b", "`a`", "a[b]"]
+    )
+    @pytest.mark.parametrize(
+        "value", ["str", "a`b", "`a`", "``", "a ``` b", "**x**", "a\n  b", '"x"']
+    )
+    @pytest.mark.parametrize(
+        ("before", "after"), [("", ""), ("x", "y"), ("`x`", "`y`"), ("\n", "\n")]
+    )
+    def test_a_field_is_valid_markdown(self, name: str, value: str, before: str, after: str):
+        """Each value can be read back, as CommonMark reads bold text and code spans."""
+        text = f"{before}<ParamField path={{{name}}} type='{value}' default='{value}'>{after}"
+        cleaned = _clean_mintlify_tags(text.replace(f"{{{name}}}", f'"{name}"'))
+        code = r"(?<!`)(`+)(?!`)(.+?)(?<!`)\{}(?!`)"
+        found = re.fullmatch(
+            rf"(.*(?:\s|^))?\*\*(?:([^*`]+)|{code.format(3)})\*\* {code.format(5)}"
+            rf" \(default: {code.format(7)}\)(\s.*)?",
+            cleaned,
+            re.DOTALL,
+        )
+        assert found, cleaned
+
+        def shown(span: str) -> str:
+            return span[1:-1] if span[0] == span[-1] == " " else span
+
+        assert (found[2] or shown(found[4])) == name
+        assert not (found[2] and re.search(r"[*`\[]|\b_|_\b", name))
+        assert shown(found[6]) == shown(found[8]) == value.replace("\n  ", " ")
+        assert (found[1] or "").strip() == before.strip()
+        assert (found[9] or "").strip() == after.strip()
 
     @pytest.mark.parametrize("outer", ["Note", "Warning", "Tip", "Info"])
     def test_a_field_in_an_admonition(self, outer: str):
@@ -318,11 +454,12 @@ class TestCleanMintlifyTags:
                 "> **Tip:** a\n> > **Warning:** b\n> c",
             ),
             ("<Card><Note>a</Note></Card>", "> **Note:** a"),
-            # What is not closed, or not a whole tag, stays.
-            ("<Note>a", "<Note>a"),
+            # Not closed.
+            ("<Note>a", "a"),
             ("a</Note>", "a"),
-            ("<Note>a<Note>b</Note>", "> **Note:** a<Note>b"),
-            ("<Note>a<Tip>b</Note>c</Tip>", "> **Note:** a<Tip>bc"),
+            ("<Note>a<Note>b</Note>", "> **Note:** ab"),
+            ("<Note>a<Tip>b</Note>c</Tip>", "> **Note:** ab c"),
+            # Not a whole tag, or not one of Mintlify's.
             ('<ParamField path="a" type="b\ntext', '<ParamField path="a" type="b\ntext'),
             ("<Cards>a</Cards>", "<Cards>a</Cards>"),
             ("<Note />a", "a"),
@@ -357,12 +494,21 @@ class TestCleanMintlifyTags:
             "{",
             "{}",
             "\\",
+            "\n<Card>",
+            "- ",
+            "> ",
+            "1. ```\n",
+            "a `b\n",
+            "a ``b `c\n\n",
+            "<Note>`</Note>``",
         ],
     )
     def test_the_time_is_linear(self, before: str, repeated: str):
         """The text comes from the network. A step that scans it again for each tag, brace
         or space takes minutes here, and this one a few hundredths of a second."""
         text = before + repeated * (400_000 // len(repeated))
+        if repeated == "- ":
+            text += "\n" * 400_000
         started = time.process_time()
         _clean_mintlify_tags(text)
         assert time.process_time() - started < 5
