@@ -264,7 +264,7 @@ src/pipecat_context_hub/
     ├── main.py               # MCP server setup (_SERVER_VERSION here; INSTRUCTIONS_CLIENT_WINDOW / INSTRUCTIONS_TRUST_PHRASES guard the 4096-char instructions window)
     ├── transport.py          # stdio transport + parent-death / grandparent-death watchdogs (idle = fallback)
     ├── http_transport.py     # stateless HTTP transport: `bind` (sockets plus the bind and Host/Origin rules that follow from their addresses, as one `HttpBinding`; one canonical host form for `--allowed-host` and both headers, and a header that does not parse is refused), _HubProtocol (header and trailing-byte limit; keeps reading so that a disconnect is noticed), cancel on disconnect, ShutdownSignals (the one shutdown deadline), log redaction
-    ├── search_limit.py       # SearchLimit: cap on concurrent searches and get_example calls (`ToolDefinition.is_search`; HTTP only)
+    ├── search_limit.py       # SearchLimit: cap on concurrent searches and get_example calls (`ToolDefinition.takes_slot`; HTTP only)
     └── tools/                # Per-tool handler modules
 
 scripts/                      # Not packaged; scripts run by `just` recipes and workflows (partial list)

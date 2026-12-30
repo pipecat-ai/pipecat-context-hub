@@ -1582,14 +1582,14 @@ class TestServerInstructions:
         assert "`indexed_repos` and `configured_no_records` out of a public bug report" in flat
         assert "private" in flat
 
-    def test_the_registry_says_which_tools_are_searches(self):
+    def test_the_registry_says_which_tools_take_a_slot(self):
         """The search limit reads it. The session audit's own list must agree, but for
         ``get_example``, which takes a slot because it reads a whole file."""
         from pipecat_context_hub.audit.shell import SEARCH_TOOLS
         from pipecat_context_hub.server.dispatch import iter_tool_definitions
 
-        tools = {t.name: t.is_search for t in iter_tool_definitions(include_hub_status=True)}
-        assert {name for name, is_search in tools.items() if is_search} == SEARCH_TOOLS | {
+        tools = {t.name: t.takes_slot for t in iter_tool_definitions(include_hub_status=True)}
+        assert {name for name, takes_slot in tools.items() if takes_slot} == SEARCH_TOOLS | {
             "get_example"
         }
 
