@@ -1,6 +1,6 @@
 # Task: `get_example` returns the whole file
 
-**Status**: In Progress
+**Status**: In Review
 **Component**: services/retrieval
 **Plan format**: 2
 **Assigned to**: vr000m

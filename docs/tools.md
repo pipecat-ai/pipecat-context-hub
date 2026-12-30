@@ -24,7 +24,8 @@ example. `files[0].scope` says what `content` holds:
 - `chunk`: only the indexed chunk. The file could not be rebuilt from the index, or the ID is not
   one of example code. `evidence.unknown` says why.
 
-`citation.line_range` is the part that the search matched. `readme_truncated` says that the README
+`citation.line_range` is the part that the search matched. `capability_tags` has the same tags as in
+`search_examples`; `metadata.capabilities` is always empty here. `readme_truncated` says that the README
 was cut to leave room for the file; `include_readme=false` (CLI `--no-readme`) leaves it out. For
 more lines of an example use `line_start` here, not `get_code_snippet` with a `path`: the line
 numbers that it has for example code can be wrong in files with more than one chunk.
