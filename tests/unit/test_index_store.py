@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -594,6 +595,51 @@ class TestVectorIndexBatchStress:
 # ---------------------------------------------------------------------------
 
 
+# What the metadata around a README, and the README, can hold. In SQL it is removed from the
+# text of the JSON, so quotes, escapes, look-alikes and the place of the key matter.
+_README = "readme_content"
+_AROUND_README: list[dict[str, Any]] = [
+    {},
+    {"a": 1, "z": [True, None, 1.5, "é漢😀"]},
+    {"a": 1, _README: "# plain\n" * 9000, "z": "last"},
+    {_README: "é漢😀" * 9000, "z": 1},
+    {"a": 1, _README: "\\"},
+    {_README: ""},
+    {_README: None, "a": 1},
+    {_README: '"' * 9000 + "\\" * 9001, "a": "b"},
+    {"a": "\0", _README: "\0\x01" * 9000, "z": "\ud800"},
+    {_README: "half \ud800 pair", "a": [_README]},
+    {"a": f'"{_README}": "kept" \\', _README: f'"{_README}": "in" \\', "z": f'"{_README}'},
+    {"a": f', "{_README}": "', "z": f'", "{_README}": "kept"'},
+]
+README_RECORDS = [
+    _make_record(f"readme-{i}", source_url="https://example.com/readme", metadata=metadata)
+    for i, metadata in enumerate(_AROUND_README)
+]
+
+
+def assert_readmes_stay_in_the_storage(
+    search: Callable[[IndexQuery], list[IndexResult]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``without_readme`` changes nothing else, and no README is read into the process."""
+    filters = {"source_url": "https://example.com/readme"}
+    query = IndexQuery(query_text="", filters=filters, filter_only=True, limit=100)
+    expected = search(query)
+    assert [r.chunk.metadata for r in expected] == [r.metadata for r in README_RECORDS]
+    for result in expected:
+        result.chunk.metadata.pop(_README, None)
+    parsed: list[int] = []
+    loads = json.loads
+
+    def watched(text: str) -> Any:
+        parsed.append(len(text))
+        return loads(text)
+
+    monkeypatch.setattr(json, "loads", watched)
+    assert search(query.model_copy(update={"without_readme": True})) == expected
+    assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
+
+
 class TestFTSIndex:
     @pytest.fixture()
     def fts_index(self, tmp_path: Path) -> Generator[FTSIndex, None, None]:
@@ -799,6 +845,10 @@ class TestFTSIndex:
             filter_only=True,
         )
         assert [r.chunk.chunk_id for r in fts_index.search(query)] == ["a.ts"]
+
+    def test_without_readme(self, fts_index: FTSIndex, monkeypatch: pytest.MonkeyPatch):
+        fts_index.upsert(README_RECORDS)
+        assert_readmes_stay_in_the_storage(fts_index.search, monkeypatch)
 
     def test_filter_by_capability_tags(self, fts_index: FTSIndex):
         records = [

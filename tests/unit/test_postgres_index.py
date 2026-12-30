@@ -80,7 +80,12 @@ from pipecat_context_hub.shared.types import (
 )
 from tests.unit.test_config import _REPO_ROOT, _import_script
 from tests.unit.test_example_file import FIXTURE, file_records
-from tests.unit.test_index_store import _make_record, _random_embedding
+from tests.unit.test_index_store import (
+    README_RECORDS,
+    _make_record,
+    _random_embedding,
+    assert_readmes_stay_in_the_storage,
+)
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -346,6 +351,19 @@ class TestSameAnswersAsEmbedded:
             expected = _keyword(embedded, "", **options)
             assert len(expected) == count
             self._assert_same(expected, _keyword(store, "", **options))
+
+    def test_without_readme(
+        self, storage: StorageConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """With the same records and the same answer as in ``test_index_store``."""
+        _publish(storage, README_RECORDS)
+        index = pg.PostgresServingIndex(storage)
+        try:
+            assert_readmes_stay_in_the_storage(
+                lambda query: asyncio.run(index.keyword_search(query)), monkeypatch
+            )
+        finally:
+            index.close()
 
     def test_get_example(self, storage: StorageConfig, tmp_path: Path) -> None:
         text = FIXTURE.read_text(encoding="utf-8")

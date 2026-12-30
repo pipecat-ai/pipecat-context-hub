@@ -886,6 +886,7 @@ async def _file_pieces(
         query_text="",
         filters={"content_type": "code", "source_url": chunk.source_url},
         filter_only=True,
+        without_readme=True,
         limit=limit,
     )
     records = [result.chunk for result in await index.keyword_search(query)]

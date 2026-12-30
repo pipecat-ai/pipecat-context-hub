@@ -487,10 +487,13 @@ class FTSIndex:
         if not filter_clauses:
             return []
 
+        metadata = "c.metadata_json"
+        if query.without_readme:
+            metadata = "json_remove(c.metadata_json, '$.readme_content')"
         sql = "\n".join(
             [
                 "SELECT c.chunk_id, c.content, c.content_type, c.source_url,",
-                "       c.repo, c.path, c.commit_sha, c.indexed_at, c.metadata_json",
+                f"       c.repo, c.path, c.commit_sha, c.indexed_at, {metadata}",
                 "FROM chunks c",
                 "WHERE " + " AND ".join(filter_clauses),
                 "ORDER BY c.rowid",

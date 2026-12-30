@@ -138,6 +138,15 @@ class TestIndexQuery:
             IndexQuery(query_text="x", filters=filters)
         assert IndexQuery(query_text="x", filters=filters, filter_only=True).filters == filters
 
+    def test_without_readme_is_refused_where_it_would_be_ignored(self):
+        import pytest
+
+        query = {"query_text": "x", "without_readme": True}
+        for options in ({}, {"filters": {"chunk_id": "a"}, "filter_only": True}):
+            with pytest.raises(ValueError, match="filter_only"):
+                IndexQuery.model_validate(query | options)
+        assert IndexQuery.model_validate(query | {"filter_only": True}).without_readme
+
 
 class TestIndexResult:
     def test_round_trip(self, sample_index_result: IndexResult):

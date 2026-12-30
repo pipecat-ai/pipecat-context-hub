@@ -52,6 +52,13 @@ class IndexQuery(BaseModel):
         default=False,
         description="When True, bypass text search (FTS MATCH) and return results by metadata filters only.",
     )
+    without_readme: bool = Field(
+        default=False,
+        description=(
+            "With filter_only: leave readme_content out of the metadata. Every chunk of an "
+            "example holds a copy of it, up to 64 KB, and it is never read from the storage."
+        ),
+    )
     # Enough for every chunk of the largest file that is indexed (512,000 bytes, about
     # 1,110 chunks). The tools have their own, lower limits.
     limit: int = Field(default=10, ge=1, le=2000, description="Max results to return.")
@@ -61,6 +68,13 @@ class IndexQuery(BaseModel):
         """The vector half does not know this filter, and would ignore it."""
         if "source_url" in self.filters and not self.filter_only:
             raise ValueError("the filter source_url works only with filter_only")
+        return self
+
+    @model_validator(mode="after")
+    def without_readme_needs_filter_only(self) -> IndexQuery:
+        """The other reads, by chunk_id among them, would return it all the same."""
+        if self.without_readme and (not self.filter_only or "chunk_id" in self.filters):
+            raise ValueError("without_readme works only with filter_only and without chunk_id")
         return self
 
 
