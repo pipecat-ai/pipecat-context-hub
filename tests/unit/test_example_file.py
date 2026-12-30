@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import random
+import threading
 from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -310,6 +311,26 @@ def test_both_doors_ask_to_retry_when_a_refresh_overtakes_the_call(
         assert "Retry in 60-120 seconds" in result.stderr and not result.stdout
     finally:
         store.close()
+
+
+async def test_the_file_is_rebuilt_off_the_event_loop(
+    reader: _Reader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threads = []
+
+    def noting(function: Any) -> Any:
+        def call(*args: Any, **options: Any) -> Any:
+            threads.append(threading.get_ident())
+            return function(*args, **options)
+
+        return call
+
+    for name in ("join_chunks", "fit_example"):
+        monkeypatch.setattr(hybrid, name, noting(getattr(hybrid, name)))
+    (record,) = file_records("x = 1\n")
+    reader.index.upsert([record])
+    assert (await _get(reader, record.chunk_id)).files[0].scope == "full_file"
+    assert len(threads) == 2 and threading.get_ident() not in threads
 
 
 async def test_a_long_file_can_be_read_in_steps(reader: _Reader) -> None:

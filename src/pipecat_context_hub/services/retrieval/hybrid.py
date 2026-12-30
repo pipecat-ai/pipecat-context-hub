@@ -522,65 +522,9 @@ class HybridRetriever:
             )
 
         result = results[0]
-        chunk = result.chunk
-        pieces, matched, problem = await _file_pieces(index, chunk)
-        gap = None
-        if pieces is None:
-            if input.line_start is not None:
-                problem += " So line_start was ignored."
-            gap = UnknownItem(question=f"The whole file {chunk.path}", reason=problem)
-
-        def answer(text: ExampleText) -> GetExampleOutput:
-            citation = build_citation(result).model_copy(update={"line_range": text.matched_lines})
-            return GetExampleOutput(
-                example_id=chunk.chunk_id,
-                metadata=TaxonomyEntry(
-                    example_id=chunk.chunk_id,
-                    repo=chunk.repo or "",
-                    path=chunk.path,
-                    foundational_class=chunk.metadata.get("foundational_class"),
-                    key_files=fit_names(chunk.metadata.get("key_files", [])),
-                    summary=chunk.content[:200],
-                    readme_content=text.readme,
-                    commit_sha=chunk.commit_sha,
-                    indexed_at=chunk.indexed_at,
-                ),
-                files=[
-                    # Always the chunk's own path, so that the text is never mislabelled.
-                    ExampleFile(
-                        path=chunk.path,
-                        content=text.file.content,
-                        language=chunk.metadata.get("language"),
-                        scope=text.file.scope,
-                        line_start=text.file.line_start,
-                        line_end=text.file.line_end,
-                        total_lines=text.file.total_lines,
-                        line_truncated=text.file.line_truncated,
-                    )
-                ],
-                citation=citation,
-                capability_tags=fit_names(chunk.metadata.get("capability_tags", [])),
-                readme_truncated=text.readme_truncated,
-                detected_symbols=fit_names(chunk.metadata.get("detected_symbols", [])),
-                evidence=build_single_item_evidence(
-                    result, input.example_id, "example", citation=citation, gap=gap
-                ),
-            )
-
-        # Everything but the texts, to know how much is left for them.
-        frame = answer(ExampleText(Excerpt("", "chunk"), None, None, False))
-        text = fit_example(
-            pieces,
-            matched,
-            chunk.content,
-            line_start=input.line_start,
-            readme=chunk.metadata.get("readme_content") if input.include_readme else None,
-            space=text_space(len(json.dumps(frame.model_dump(mode="json")))),
-        )
-        if gap is not None and text.file.chunk_cut:
-            gap.reason += " The chunk was cut to fit."
-        logger.debug("get_example: example_id=%r scope=%s", input.example_id, text.file.scope)
-        return answer(text)
+        records = await _file_records(index, result.chunk)
+        # Rebuilding a large file takes up to half a second, which must not stop other calls.
+        return await asyncio.to_thread(_example_answer, input, result, records)
 
     # -----------------------------------------------------------------
     # get_code_snippet
@@ -872,17 +816,78 @@ def _epoch() -> datetime:
     return datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
-async def _file_pieces(
-    index: IndexReader, chunk: ChunkedRecord
-) -> tuple[list[str] | None, int, str]:
-    """The file of *chunk* in pieces without overlap, and which of them is *chunk*'s.
+def _example_answer(
+    input: GetExampleInput, result: IndexResult, records: list[ChunkedRecord] | None
+) -> GetExampleOutput:
+    """The answer for *result*, whose file has the chunks *records*. Reads no index."""
+    chunk = result.chunk
+    pieces, matched, problem = _file_pieces(chunk, records)
+    gap = None
+    if pieces is None:
+        if input.line_start is not None:
+            problem += " So line_start was ignored."
+        gap = UnknownItem(question=f"The whole file {chunk.path}", reason=problem)
 
-    Without the pieces, why there are none. An index that was cut by another version of the
-    chunker is such a case, and it stays useful. Raises ``RefreshInProgressError`` if the
-    index has changed since *chunk* was read.
+    def answer(text: ExampleText) -> GetExampleOutput:
+        citation = build_citation(result).model_copy(update={"line_range": text.matched_lines})
+        return GetExampleOutput(
+            example_id=chunk.chunk_id,
+            metadata=TaxonomyEntry(
+                example_id=chunk.chunk_id,
+                repo=chunk.repo or "",
+                path=chunk.path,
+                foundational_class=chunk.metadata.get("foundational_class"),
+                key_files=fit_names(chunk.metadata.get("key_files", [])),
+                summary=chunk.content[:200],
+                readme_content=text.readme,
+                commit_sha=chunk.commit_sha,
+                indexed_at=chunk.indexed_at,
+            ),
+            files=[
+                # Always the chunk's own path, so that the text is never mislabelled.
+                ExampleFile(
+                    path=chunk.path,
+                    content=text.file.content,
+                    language=chunk.metadata.get("language"),
+                    scope=text.file.scope,
+                    line_start=text.file.line_start,
+                    line_end=text.file.line_end,
+                    total_lines=text.file.total_lines,
+                    line_truncated=text.file.line_truncated,
+                )
+            ],
+            citation=citation,
+            capability_tags=fit_names(chunk.metadata.get("capability_tags", [])),
+            readme_truncated=text.readme_truncated,
+            detected_symbols=fit_names(chunk.metadata.get("detected_symbols", [])),
+            evidence=build_single_item_evidence(
+                result, input.example_id, "example", citation=citation, gap=gap
+            ),
+        )
+
+    # Everything but the texts, to know how much is left for them.
+    frame = answer(ExampleText(Excerpt("", "chunk"), None, None, False))
+    text = fit_example(
+        pieces,
+        matched,
+        chunk.content,
+        line_start=input.line_start,
+        readme=chunk.metadata.get("readme_content") if input.include_readme else None,
+        space=text_space(len(json.dumps(frame.model_dump(mode="json")))),
+    )
+    if gap is not None and text.file.chunk_cut:
+        gap.reason += " The chunk was cut to fit."
+    logger.debug("get_example: example_id=%r scope=%s", input.example_id, text.file.scope)
+    return answer(text)
+
+
+async def _file_records(index: IndexReader, chunk: ChunkedRecord) -> list[ChunkedRecord] | None:
+    """All records of the file of *chunk*, or None if it is not example code.
+
+    Raises ``RefreshInProgressError`` if the index has changed since *chunk* was read.
     """
     if chunk.content_type != "code":
-        return None, 0, "This record is not example code, so only its indexed chunk is returned."
+        return None
     limit = _MAX_FILE_CHUNKS
     query = IndexQuery(
         query_text="",
@@ -899,11 +904,29 @@ async def _file_pieces(
         # are of one state, and *chunk* must be one of them. Its ID is not enough: a refresh
         # at the same commit gives it again. Its time of indexing is a new one.
         raise RefreshInProgressError()
+    return records
+
+
+def _stored(record: ChunkedRecord) -> ChunkedRecord:
+    """*record* without its metadata, which the two reads of a file return differently."""
+    return record.model_copy(update={"metadata": {}})
+
+
+def _file_pieces(
+    chunk: ChunkedRecord, records: list[ChunkedRecord] | None
+) -> tuple[list[str] | None, int, str]:
+    """The file of *chunk* in pieces without overlap, and which of them is *chunk*'s.
+
+    Without the pieces, why there are none. An index that was cut by another version of the
+    chunker is such a case, and it stays useful.
+    """
+    if records is None:
+        return None, 0, "This record is not example code, so only its indexed chunk is returned."
     places = {record.metadata.get("chunk_index"): record for record in records}
     ordered = [places[i] for i in range(len(records)) if i in places]
     matched = next((i for i, r in enumerate(ordered) if r.chunk_id == chunk.chunk_id), None)
     pieces = None
-    if len(records) < limit and len(ordered) == len(records) and matched is not None:
+    if len(records) < _MAX_FILE_CHUNKS and len(ordered) == len(records) and matched is not None:
         pieces = join_chunks(
             [record.content for record in ordered],
             max_tokens=_CHUNKING.code_max_tokens,
@@ -921,11 +944,6 @@ async def _file_pieces(
             "chunk is returned. `pipecat-context-hub refresh --force` rebuilds the index.",
         )
     return pieces, matched, ""
-
-
-def _stored(record: ChunkedRecord) -> ChunkedRecord:
-    """*record* without its metadata, which the two reads of a file return differently."""
-    return record.model_copy(update={"metadata": {}})
 
 
 def _empty_citation() -> Citation:
