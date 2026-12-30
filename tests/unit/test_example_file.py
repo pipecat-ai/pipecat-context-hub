@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterator
@@ -9,8 +10,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
+from mcp.types import CallToolRequestParams
 
+from pipecat_context_hub.cli import main
+from pipecat_context_hub.server.main import create_server
 from pipecat_context_hub.services.index.fts import FTSIndex
+from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.ingest.github_ingest import _cut_code
 from pipecat_context_hub.services.retrieval import hybrid
 from pipecat_context_hub.services.retrieval.example_file import (
@@ -20,7 +26,9 @@ from pipecat_context_hub.services.retrieval.example_file import (
     fit_names,
 )
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
-from pipecat_context_hub.shared.config import ChunkingConfig
+from pipecat_context_hub.shared.config import ChunkingConfig, StorageConfig
+from pipecat_context_hub.shared.exit_codes import EXIT_REFRESH_IN_PROGRESS
+from pipecat_context_hub.shared.index_lock import RefreshInProgressError
 from pipecat_context_hub.shared.response_finish import IndexNotes, finish_response
 from pipecat_context_hub.shared.types import (
     ChunkedRecord,
@@ -218,6 +226,73 @@ async def test_an_error_of_the_second_read_reaches_the_caller(
     monkeypatch.setattr(reader.index, "search", fail)
     with pytest.raises(RuntimeError, match="lost"):
         await _get(reader, records[0].chunk_id)
+
+
+@pytest.mark.parametrize(
+    ("kept", "limit", "scope"),
+    [
+        ([], 2000, None),  # the refresh has deleted the file
+        ([0, 2], 2000, None),  # or holds another state of it
+        ([1], 2000, "chunk"),  # the record is there: not a refresh, but a damaged index
+        ([0, 1, 2], 2000, "full_file"),
+        ([0, 2], 2, "chunk"),  # not all chunks were read, so nothing follows from its absence
+    ],
+)
+async def test_an_index_that_changes_between_the_reads_asks_to_retry(
+    reader: _Reader, monkeypatch: pytest.MonkeyPatch, kept: list[int], limit: int, scope: str | None
+) -> None:
+    records = file_records("x = 1\n" * 400)
+    monkeypatch.setattr(hybrid, "_MAX_FILE_CHUNKS", limit)
+    reader.index.upsert(records)
+    search = reader.index.search
+
+    def overtaken(query: IndexQuery) -> list[IndexResult]:
+        found = search(query)
+        if not query.filter_only:
+            reader.index.clear()
+            reader.index.upsert([records[i] for i in kept])
+        return found
+
+    monkeypatch.setattr(reader.index, "search", overtaken)
+    if scope is None:
+        with pytest.raises(RefreshInProgressError, match="Retry in 60-120 seconds"):
+            await _get(reader, records[1].chunk_id)
+    else:
+        assert (await _get(reader, records[1].chunk_id)).files[0].scope == scope
+
+
+def test_both_doors_ask_to_retry_when_a_refresh_overtakes_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (record,) = file_records("x = 1\n")
+    store = IndexStore(StorageConfig(data_dir=tmp_path), create=True)
+    search = FTSIndex.search
+
+    def overtaken(self: FTSIndex, query: IndexQuery) -> list[IndexResult]:
+        found = search(self, query)
+        if "chunk_id" in query.filters:
+            store._fts.delete_by_repo("org/repo")
+        return found
+
+    monkeypatch.setattr(FTSIndex, "search", overtaken)
+    arguments = {"example_id": record.chunk_id}
+    try:
+        asyncio.run(store.upsert([record]))
+        server = create_server(
+            HybridRetriever(store), configured_repos=frozenset(), tainted_repos=frozenset()
+        )
+        call: Any = server.get_request_handler("tools/call")
+        params = CallToolRequestParams(name="get_example", arguments=arguments)
+        answer = asyncio.run(call.handler(None, params))
+        assert answer.is_error and "Retry in 60-120 seconds" in answer.content[0].text
+
+        asyncio.run(store.upsert([record]))
+        monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(tmp_path))
+        result = CliRunner().invoke(main, ["get-example", record.chunk_id])
+        assert result.exit_code == EXIT_REFRESH_IN_PROGRESS, result.output
+        assert "Retry in 60-120 seconds" in result.stderr and not result.stdout
+    finally:
+        store.close()
 
 
 async def test_a_long_file_can_be_read_in_steps(reader: _Reader) -> None:

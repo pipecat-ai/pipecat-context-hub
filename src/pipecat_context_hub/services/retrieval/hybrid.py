@@ -37,6 +37,7 @@ from pipecat_context_hub.services.retrieval.example_file import (
 from pipecat_context_hub.services.retrieval.rerank import rerank
 from pipecat_context_hub.shared.code_chunks import join_chunks
 from pipecat_context_hub.shared.config import ChunkingConfig
+from pipecat_context_hub.shared.index_lock import RefreshInProgressError
 from pipecat_context_hub.shared.interfaces import IndexReader
 from pipecat_context_hub.shared.markdown import extract_section, heading_titles
 from pipecat_context_hub.shared.types import (
@@ -877,7 +878,8 @@ async def _file_pieces(
     """The file of *chunk* in pieces without overlap, and which of them is *chunk*'s.
 
     Without the pieces, why there are none. An index that was cut by another version of the
-    chunker is such a case, and it stays useful.
+    chunker is such a case, and it stays useful. Raises ``RefreshInProgressError`` if the
+    index has changed since *chunk* was read.
     """
     if chunk.content_type != "code":
         return None, 0, "This record is not example code, so only its indexed chunk is returned."
@@ -890,6 +892,10 @@ async def _file_pieces(
         limit=limit,
     )
     records = [result.chunk for result in await index.keyword_search(query)]
+    if len(records) < limit and all(record.chunk_id != chunk.chunk_id for record in records):
+        # These are all chunks of the file, and *chunk* was one a moment ago. The CLI reads
+        # SQLite without a snapshot that would notice the refresh.
+        raise RefreshInProgressError()
     places = {record.metadata.get("chunk_index"): record for record in records}
     ordered = [places[i] for i in range(len(records)) if i in places]
     matched = next((i for i, r in enumerate(ordered) if r.chunk_id == chunk.chunk_id), None)
