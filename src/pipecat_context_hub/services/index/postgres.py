@@ -775,6 +775,7 @@ _UNSAFE_OBJECTS = (
     " WHERE n.nspname = 'pipecat_hub' AND c.relname IN ('build', 'metadata', 'live')"
     ") o LEFT JOIN pg_roles r ON r.oid = o.owner"
     " WHERE NOT o.usable OR (r.rolsuper OR r.rolname = current_user) IS NOT TRUE"
+    " ORDER BY o.name DESC"  # only the first is named: the schema, if it is one of them
 )
 
 
