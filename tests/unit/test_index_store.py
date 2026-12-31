@@ -643,6 +643,23 @@ def assert_readmes_stay_in_the_storage(
     assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
 
 
+def _without_json(connection: sqlite3.Connection) -> sqlite3.Connection:
+    """*connection* with the JSON functions neither listed nor usable.
+
+    The error is "not authorized to use function", not "no such function".
+    """
+
+    def authorize(action: int, first: str | None, second: str | None, *_: str | None) -> int:
+        if action == sqlite3.SQLITE_PRAGMA and first == "function_list":
+            return sqlite3.SQLITE_IGNORE  # no rows
+        if action == sqlite3.SQLITE_FUNCTION and (second or "").startswith("json"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    connection.set_authorizer(authorize)
+    return connection
+
+
 def _fts_row(chunk_id: str, content: str = "old") -> ChunkedRecord:
     return _make_record(
         chunk_id=chunk_id, content=content, content_type="code", source_url="s", repo="r"
@@ -954,6 +971,39 @@ class TestFTSIndex:
     def test_without_readme(self, fts_index: FTSIndex, monkeypatch: pytest.MonkeyPatch):
         fts_index.upsert(README_RECORDS)
         assert_readmes_stay_in_the_storage(fts_index.search, monkeypatch)
+
+    @pytest.mark.parametrize("without_readme", [True, False])
+    @pytest.mark.parametrize("json_functions", [True, False])
+    def test_without_readme_needs_no_json_functions(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        json_functions: bool,
+        without_readme: bool,
+    ):
+        """SQLite can be built with FTS5 but without JSON (``SQLITE_OMIT_JSON``)."""
+        if not json_functions:
+            connect = sqlite3.connect
+            monkeypatch.setattr(
+                sqlite3, "connect", lambda *args, **kw: _without_json(connect(*args, **kw))
+            )
+        index = FTSIndex(tmp_path / "metadata.db", create=True)
+        try:
+            index.upsert(README_RECORDS)
+            query = IndexQuery(
+                query_text="",
+                filters={"source_url": "https://example.com/readme"},
+                filter_only=True,
+                without_readme=without_readme,
+                limit=100,
+            )
+            got = [result.chunk.metadata for result in index.search(query)]
+        finally:
+            index.close()
+        assert got == [
+            {k: v for k, v in metadata.items() if not (without_readme and k == _README)}
+            for metadata in _AROUND_README
+        ]
 
     def test_filter_by_capability_tags(self, fts_index: FTSIndex):
         records = [

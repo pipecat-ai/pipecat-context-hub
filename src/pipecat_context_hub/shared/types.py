@@ -57,7 +57,8 @@ class IndexQuery(BaseModel):
         description=(
             "With filter_only: leave readme_content out of the metadata. Every chunk of an "
             "example holds a copy of it, up to 64 KB. The SQL query cuts the copies "
-            "from its result, so that Python never sees them."
+            "from its result, so that Python never sees them, except with an SQLite that "
+            "has no JSON functions."
         ),
     )
     # Enough for every chunk of the largest file that is indexed (512,000 bytes, about

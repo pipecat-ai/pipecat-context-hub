@@ -187,6 +187,9 @@ class FTSIndex:
                     )
                     rebuild = "INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');"
                 self._conn.executescript(f"BEGIN;\n{_SCHEMA_SQL}\n{rebuild}\nCOMMIT;")
+            # SQLite can be built without JSON. One too old for this pragma returns no rows.
+            functions = {row[0] for row in self._conn.execute("PRAGMA function_list")}
+            self._has_json_remove = "json_remove" in functions
         except BaseException as exc:
             self._conn.close()
             if _is_unreadable(exc):
@@ -480,7 +483,7 @@ class FTSIndex:
             return []
 
         metadata = "c.metadata_json"
-        if query.without_readme:
+        if query.without_readme and self._has_json_remove:
             metadata = "json_remove(c.metadata_json, '$.readme_content')"
         sql = "\n".join(
             [
@@ -511,6 +514,8 @@ class FTSIndex:
                 metadata_json,
             ) = row
             extra_meta: dict[str, Any] = json.loads(metadata_json) if metadata_json else {}
+            if query.without_readme:
+                extra_meta.pop("readme_content", None)
             record = ChunkedRecord(
                 chunk_id=cid,
                 content=content,
