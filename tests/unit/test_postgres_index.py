@@ -2939,6 +2939,9 @@ class TestIndexesThatShareADataDir:
             example.write_text("def bot():\n    return 1\n")
             origin.git.add("-A")
             origin.index.commit("an example")
+            with origin.config_writer() as config:  # an annotated tag names its author
+                config.set_value("user", "name", "Test User")
+                config.set_value("user", "email", "test@example.com")
 
         def tag(*args: str) -> Callable[[], None]:
             def add() -> None:

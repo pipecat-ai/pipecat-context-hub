@@ -478,6 +478,9 @@ class TestDescribeFrameworkCheckout:
         expected: tuple[str | None, int | None],
     ) -> None:
         with GitRepo.init(tmp_path) as repo:
+            with repo.config_writer() as config:  # an annotated tag names its author
+                config.set_value("user", "name", "Test User")
+                config.set_value("user", "email", "test@example.com")
             for number, tags in enumerate(commits):
                 repo.index.commit(str(number))
                 for tag in tags:
