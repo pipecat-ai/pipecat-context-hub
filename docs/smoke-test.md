@@ -717,11 +717,11 @@ the indexed pipecat version; re-verify against the current registry if they drif
     --pipecat-version <version>` with the `indexed_framework_version` that `status` shows, and
     expect `version_compatibility` `"compatible"` for the hits from `pipecat-ai/pipecat`. This needs
     an index exactly at a release (`indexed_framework_commits_ahead` `0`, as with the default pin
-    `latest`): past one, as after a `head` refresh, they are `"unknown"`. With
-    `0.0.95` they are `"unknown"`, also with `--compatible-only`: they are not left
-    out. Every hit was once `"unknown"`. Unit-side counterparts:
-    `test_records_name_the_pipecat_version`, and for a tag that is added to an indexed commit
-    `test_every_record_names_the_release_that_status_shows`.
+    `latest`): past one, as after a `head` refresh, they are `"unknown"`. On the same index at a
+    release, an older user version such as `0.0.95` gives `"unknown"`, also with
+    `--compatible-only`: those hits are not left out. Every hit was once `"unknown"`. Unit-side
+    counterparts: `test_records_name_the_pipecat_version`, and for a tag that is added to an indexed
+    commit `test_every_record_names_the_release_that_status_shows`.
 
 73. **Version of a file in a part of an example.** After a `refresh --force`, run
     `uv run pipecat-context-hub search-examples "PhoneLLM bot" --repo pipecat-ai/pipecat-examples

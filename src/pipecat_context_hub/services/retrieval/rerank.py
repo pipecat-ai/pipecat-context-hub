@@ -116,9 +116,11 @@ def compute_version_compatibility(
 
     Returns:
         A tuple of (compatibility_label, penalty):
-        - ``("unknown", 0.0)`` if no version pin or unparseable, or if ``is_source``,
-          the pin is a plain version and the user's version is older
-        - ``("compatible", 0.0)`` if user version satisfies the constraint
+        - ``("unknown", 0.0)`` if there is no pin, the pin or the user version cannot be
+          parsed, only ``!=`` clauses fail, or ``is_source`` and the user version is older
+          than a plain pin
+        - ``("compatible", 0.0)`` if user version satisfies the constraint, or is not
+          older than a plain version
         - ``("newer_required", VERSION_PENALTY)`` if user needs to upgrade
           (chunk's minimum version is above the user's)
         - ``("older_targeted", 0.0)`` if the chunk targets an older version
