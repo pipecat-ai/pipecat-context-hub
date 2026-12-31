@@ -59,7 +59,8 @@ This changelog retains repository and Context Hub package history.
     the README of the example, even a part of a word there, such as "storage" for `rag`. It still
     matches the other metadata of a chunk. To search for a word, put it in the query.
   - An older version of the hub can read a converted index, but its `get_example` shows no README
-    for it. To go back to an older version for good, run its `refresh --force`.
+    for it. To go back to an older version for good, run its `refresh --force`, with settings that
+    name every repo in the index: it does not index the others again.
   - An index in Postgres that an unreleased version filled is not read any more: see "Upgrading" under
     "Keeping the index in Postgres" in `docs/configuration.md`.
 

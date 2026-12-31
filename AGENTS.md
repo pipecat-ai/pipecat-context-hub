@@ -167,8 +167,10 @@ into `readme_content` of every chunk's metadata, and the storage takes it out: `
 decides the key and the stored form. Only a lookup by `chunk_id` returns it. At every commit, each
 `readme_id` has its README, and each README has a chunk that refers to it (in Postgres the second
 holds once a build is published). So a new write writes the README first, and a new delete in
-`fts.py` runs `_SWEEP_READMES_SQL` in its transaction. `convert_readmes` is for indexes that a hub
-before 0.11.0 wrote, and `refresh` calls it at every open.
+`fts.py` runs `_SWEEP_READMES_SQL` in its transaction; `upsert` does so only if a row lost its README.
+The one exception: a hub before 0.11.0 that writes to a converted file can leave a README that no
+chunk refers to, until the next delete or `convert_readmes`. That method is for indexes that such a
+hub wrote, and `refresh` calls it at every open.
 
 Four rules, each enforced in one place:
 
