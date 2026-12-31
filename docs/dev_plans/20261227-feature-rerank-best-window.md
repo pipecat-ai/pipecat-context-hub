@@ -331,3 +331,7 @@ Measured on be73636, with pipecat 8ffe5512 indexed. The full table is under Find
 - Paraphrases: top 5 went from 26% to 33% of 27 questions; top 10 stayed at 41%.
 - Cost: 1.5 ms per search at p95; rerank time did not change, and the server used the same CPU time per search within 2%.
 - Every acceptance limit passed on be73636. The two sets added later passed too; one timing limit failed in that run, on a busy machine (Issues & Solutions).
+
+## Promoted Decisions
+
+- `docs/decisions/20261231-rerank-one-window.md`: Rerank one window of each chunk, chosen by word overlap
