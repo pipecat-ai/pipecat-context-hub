@@ -14,7 +14,6 @@ import pytest
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
 from pipecat_context_hub.services.ingest.github_ingest import (
-    _FRAMEWORK_REPO,
     _ROOT_FALLBACK_SKIP_ROOT_DIRS,
     CloneResult,
     GitHubRepoIngester,
@@ -33,6 +32,7 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     _resolve_origin_head_commit,
     repo_ref_is_tainted,
 )
+from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO, FrameworkVersion
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
 
@@ -907,10 +907,8 @@ class TestGitHubRepoIngester:
     async def test_pinned_framework_ingest_uses_resolved_tag_for_chunks(self, tmp_path: Path):
         """A same-commit tag alias must retain the selected release identity.
 
-        ``framework_version`` is documented as an already-normalized value —
-        its sole real-world caller (cli.py's refresh) always passes the output
-        of ``exact_release_version()`` — so this test passes that same
-        normalized form rather than the raw resolved tag.
+        ``refresh`` passes the output of ``exact_release_version()``, so this
+        test does too, rather than the raw resolved tag.
         """
         from pipecat_context_hub.shared.versioning import exact_release_version
 
@@ -933,13 +931,13 @@ class TestGitHubRepoIngester:
         ingester = GitHubRepoIngester(config, writer)
 
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest._get_framework_version",
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
             side_effect=AssertionError("pinned ingestion must not use git describe"),
         ):
             result = await ingester.ingest(
                 repos=[_FRAMEWORK_REPO],
                 prefetched={_FRAMEWORK_REPO: (repo_dir, commit_sha)},
-                framework_checkout_version=exact_release_version(selected_tag),
+                framework_version=FrameworkVersion(exact_release_version(selected_tag), 0),
             )
 
         assert result.errors == []
@@ -1124,8 +1122,8 @@ class TestGitHubRepoIngester:
         ):
             result = await ingester.ingest()
 
-        about = [error for error in result.errors if "Pipecat version" in error]
-        assert about == ["Error reading the Pipecat version of test-org/test-repo: disk error"]
+        assert result.errors == [f"Error reading {name}: disk error"]
+        assert result.unread == {repo_dir / name: result.errors[0]}
 
     async def test_ingest_upsert_failure_is_reported_as_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1713,11 +1711,10 @@ class TestRootLevelFileCapture:
 
     async def test_framework_root_files_use_chunk_version_fallback(self, tmp_path: Path):
         """Regression (Round 4 Finding #3): for the framework repo's Layout-B
-        root-file fallback, when ``framework_checkout_version`` is None,
-        ``root_version`` must fall back through ``chunk_version`` (which uses
-        ``_get_framework_version``/git-describe) rather than staying None.
+        root-file fallback, when ``framework_version`` is None,
+        ``root_version`` must fall back through ``chunk_version`` (git-describe) rather than staying None.
 
-        Before the fix, ``root_version`` used ``framework_checkout_version``
+        Before the fix, ``root_version`` used ``framework_version``
         directly, so root-level framework files ended up with no
         ``pipecat_version_pin`` metadata whenever the checkout wasn't
         explicitly pinned (the common unpinned-refresh case).
@@ -1749,11 +1746,11 @@ class TestRootLevelFileCapture:
                 ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, commit_sha, None)
             ),
             patch(
-                "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-                return_value=("0.0.99", 3),
+                "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+                return_value=FrameworkVersion("0.0.99", 3),
             ),
         ):
-            # framework_checkout_version omitted (None) — the unpinned
+            # framework_version omitted (None) — the unpinned
             # default-branch refresh case.
             result = await ingester.ingest(repos=["pipecat-ai/pipecat"])
 
@@ -1765,7 +1762,7 @@ class TestRootLevelFileCapture:
         root_rec = by_path["setup.py"]
         assert root_rec.metadata.get("pipecat_version_pin") is not None, (
             "root-level framework file should fall back to chunk_version "
-            "(git-describe) when framework_checkout_version is None"
+            "(git-describe) when framework_version is None"
         )
 
     async def test_root_files_not_captured_for_examples_layout(self, tmp_path: Path):

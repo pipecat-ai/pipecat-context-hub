@@ -40,6 +40,6 @@ there's no recall gap to fill.
 - Removed `beautifulsoup4` and `markdownify` dependencies
 - Removed `deepwiki_enabled` and `deepwiki_urls` config fields
 - DocsCrawler now fetches one file instead of crawling hundreds of pages
-- Mintlify XML-like tags (`<Note>`, `<ParamField>`, etc.) cleaned to markdown
+- Mintlify XML-like tags (`<Note>`, `<ParamField>`, etc.) cleaned to markdown; a field keeps its name (`path`, `name`, `query`, `body` or `header`), type, default, `required` and `deprecated`, and code stays as it is
 - If Pipecat ever removes `llms-full.txt`, we'd need to revisit (unlikely — it's
   part of the Mintlify platform standard for LLM consumption)

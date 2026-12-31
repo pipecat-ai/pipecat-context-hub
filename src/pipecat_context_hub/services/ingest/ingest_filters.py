@@ -26,7 +26,7 @@ and ``source_ingest.py`` all apply it to the entries they discover.
 That is a different question from containment, which is deliberately a separate,
 defense-in-depth rule: the per-file ``resolve()``-within-root checks still run at
 the code/TypeScript/RST/``.pyi`` read sites in ``github_ingest.py`` and
-``source_ingest.py`` and, for the version files, in ``github_ingest._is_safe_file``,
+``source_ingest.py`` and, for the version files, in ``pipecat_versions._is_safe_file``,
 so a path that slips past discovery (a linked parent, a race) still cannot leave
 the clone there. The ``taxonomy.py`` README and ``.py`` readers and the README
 fallback under the clone root have no ``resolve()`` check and rely on
@@ -92,9 +92,10 @@ def is_plain_dir(path: Path) -> bool:
         return False
 
 
-#: Directories that could not be listed and entries that could not be looked at, with the
-#: reason.
-Unlisted = dict[Path, OSError]
+#: What the ingest of a clone misses, with the reason: directories that could not be listed,
+#: entries that could not be looked at, and files that could not be read. By path, so that
+#: each is one error, however many readers it has.
+Unlisted = dict[Path, Exception]
 
 
 def list_dir(directory: Path, unlisted: Unlisted | None = None) -> list[Path]:
@@ -157,12 +158,23 @@ def walk(
     return sorted(found)
 
 
-def unlisted_errors(unlisted: Unlisted, root: Path) -> list[str]:
-    """One ingest error for each path of the clone *root* that is in *unlisted*."""
-    return [
-        f"Error listing {path.relative_to(root).as_posix()}: {exc}"
-        for path, exc in sorted(unlisted.items())
-    ]
+def read_file(path: Path, unlisted: Unlisted | None = None) -> str | None:
+    """The text of *path*, or None if it cannot be read. See ``list_dir`` for *unlisted*."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        if unlisted is None:
+            raise
+        unlisted[path] = exc
+        return None
+
+
+def unlisted_errors(unlisted: Unlisted, root: Path) -> dict[Path, str]:
+    """The ingest error for each path of the clone *root* that is in *unlisted*."""
+    return {
+        path: f"Error reading {path.relative_to(root).as_posix()}: {unlisted[path]}"
+        for path in sorted(unlisted)
+    }
 
 
 def is_storybook_file(path: Path) -> bool:

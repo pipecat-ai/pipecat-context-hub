@@ -36,6 +36,7 @@ from pipecat_context_hub.cli import (
 )
 from pipecat_context_hub.services.index.fts import METADATA_CONTRACT_VERSION
 from pipecat_context_hub.services.ingest.github_ingest import CloneResult, TagNotFoundError
+from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
 from pipecat_context_hub.shared import env_loading
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.env_loading import load_global_config
@@ -1586,7 +1587,7 @@ class TestRefreshCommand:
 
     def _run_with_framework_failure(self, exc, argv, tmp_path, monkeypatch):
         """Invoke `refresh` with the framework repo's clone raising *exc*."""
-        from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
         with ExitStack() as stack:
             mocks = [stack.enter_context(p) for p in self._PIN_PATCHES]
@@ -1756,7 +1757,7 @@ class TestRefreshCommand:
         Guards the cost of the fail-fast check: the default path (every plain
         `refresh`) must still fetch the framework repo exactly once.
         """
-        from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
         with ExitStack() as stack:
             mocks = [stack.enter_context(p) for p in self._PIN_PATCHES]
@@ -1784,7 +1785,7 @@ class TestRefreshCommand:
         ``None`` for a pin that resolves fine). Returns the result and the
         patched ``_delete_local_index_storage`` mock.
         """
-        from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
         with ExitStack() as stack:
             mocks = [stack.enter_context(p) for p in self._PIN_PATCHES]
@@ -1850,7 +1851,7 @@ class TestRefreshCommand:
 
         Returns ``(written, deleted)`` from the final ``set_metadata_batch``.
         """
-        from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
         with ExitStack() as stack:
             mocks = [stack.enter_context(p) for p in self._PIN_PATCHES]
@@ -1872,7 +1873,7 @@ class TestRefreshCommand:
                 )
             if fail_framework_ingest:
 
-                async def _ingest(repos=None, prefetched=None, framework_checkout_version=None):
+                async def _ingest(repos=None, prefetched=None, framework_version=None):
                     if repos == [_FRAMEWORK_REPO]:
                         return MagicMock(records_upserted=0, errors=["framework ingest exploded"])
                     return MagicMock(records_upserted=20, errors=[])
@@ -1964,7 +1965,7 @@ class TestRefreshCommand:
 
         Returns ``(result, main_github)``.
         """
-        from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
         with ExitStack() as stack:
             mocks = [stack.enter_context(p) for p in self._PIN_PATCHES]
@@ -2020,7 +2021,7 @@ class TestRefreshCommand:
         force, and (b) the summary's "Recovered N corrupt clone(s)" line —
         the documented Windows corrupt-clone remedy — never printed.
         """
-        from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
         result, main_github = self._run_preflight_recovery(tmp_path, monkeypatch)
 
@@ -2050,7 +2051,7 @@ class TestRefreshCommand:
         pre-flight's `clone_or_fetch` result for the framework repo instead
         of calling it again — the pre-flight already cloned/fetched and
         resolved that exact tag."""
-        from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
         with ExitStack() as stack:
             mocks = [stack.enter_context(p) for p in self._PIN_PATCHES]
@@ -3144,8 +3145,8 @@ class TestRefreshProvenanceMetadata:
 
         monkeypatch.chdir(tmp_path)
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=describe_result,
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion(*describe_result),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -3278,8 +3279,8 @@ class TestRefreshProvenanceMetadata:
         monkeypatch.chdir(tmp_path)
         monkeypatch.setenv("PIPECAT_HUB_TAINTED_REFS", "pipecat-ai/pipecat@badcafe")
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -3425,8 +3426,8 @@ class TestRefreshProvenanceMetadata:
         # when a `latest`-resolved tag is available; give it a distinct value
         # so a regression back to `git describe` would be caught.
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=("9.9.9", 42),
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion("9.9.9", 42),
         ):
             result = CliRunner().invoke(main, ["refresh", "--framework-version", "  LATEST  "])
 
@@ -3445,7 +3446,7 @@ class TestRefreshProvenanceMetadata:
         ]
         # Already normalised to a release version by `exact_release_version`, so
         # the chunk pin and the metadata stamp are literally the same value.
-        assert framework_calls[0].kwargs["framework_checkout_version"] == "1.10.0"
+        assert framework_calls[0].kwargs["framework_version"] == ("1.10.0", 0)
 
     @patch("pipecat_context_hub.services.index.store.IndexStore")
     @patch("pipecat_context_hub.services.embedding.EmbeddingService")
@@ -3491,8 +3492,8 @@ class TestRefreshProvenanceMetadata:
 
         monkeypatch.chdir(tmp_path)
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=("1.6.0", 42),
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion("1.6.0", 42),
         ) as mock_describe:
             result = CliRunner().invoke(
                 main, ["refresh", "--framework-version", "some-feature-tag"]
@@ -3516,8 +3517,8 @@ class TestRefreshProvenanceMetadata:
             for call in mock_github.ingest.call_args_list
             if call.kwargs.get("repos") == ["pipecat-ai/pipecat"]
         ]
-        # None routes _ingest_repo to its existing unpinned version extraction.
-        assert framework_calls[0].kwargs["framework_checkout_version"] is None
+        # …and the ingesters are told the same, so that they need not decide it again.
+        assert framework_calls[0].kwargs["framework_version"] == ("1.6.0", 42)
 
     @patch("pipecat_context_hub.services.index.store.IndexStore")
     @patch("pipecat_context_hub.services.embedding.EmbeddingService")
@@ -3576,8 +3577,8 @@ class TestRefreshProvenanceMetadata:
 
         monkeypatch.chdir(tmp_path)
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=(None, None),
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion(None, None),
         ) as mock_describe:
             result = CliRunner().invoke(
                 main, ["refresh", "--framework-version", "some-feature-tag"]
@@ -3654,20 +3655,20 @@ class TestRefreshProvenanceMetadata:
 
         monkeypatch.chdir(tmp_path)
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=("1.6.0", 55),
-        ) as mock_describe:
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion("1.6.0", 55),
+        ):
             result = CliRunner().invoke(main, ["refresh"])
 
         assert result.exit_code == 0, result.output
         # The framework's records were never deleted, so nothing about it is
         # restamped.
         mock_store.delete_by_repo.assert_not_awaited()
-        mock_describe.assert_not_called()
 
         written = {call.args[0]: call.args[1] for call in mock_store.set_metadata.call_args_list}
         for batch_call in mock_store.set_metadata_batch.call_args_list:
             written.update(batch_call.args[0])
+        assert "repo:pipecat-ai/pipecat:pipecat_version" not in written
         assert "indexed_framework_version" not in written
         assert "indexed_framework_commits_ahead" not in written
 
@@ -3940,8 +3941,8 @@ class TestRefreshRecordReplacementGate:
         prior_bytes = dep_map_path.read_bytes()
 
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -4001,8 +4002,8 @@ class TestRefreshRecordReplacementGate:
 
         with (
             patch(
-                "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+                return_value=FrameworkVersion("1.6.0", 0),
             ),
             patch.object(DeprecationMap, "save", side_effect=OSError("disk full")),
         ):
@@ -4058,8 +4059,8 @@ class TestRefreshRecordReplacementGate:
         prior_bytes = dep_map_path.read_bytes()
 
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -4113,8 +4114,8 @@ class TestRefreshRecordReplacementGate:
         )
 
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -4167,8 +4168,8 @@ class TestRefreshRecordReplacementGate:
         )
 
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=("1.6.0", 0),
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion("1.6.0", 0),
         ):
             result = CliRunner().invoke(main, ["refresh"])
 
@@ -4223,18 +4224,18 @@ class TestRefreshRecordReplacementGate:
         mock_github.checkout_commit = MagicMock(side_effect=_checkout_side_effect)
 
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-            return_value=("1.6.0", 0),
-        ) as mock_describe:
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+            return_value=FrameworkVersion("1.6.0", 0),
+        ):
             result = CliRunner().invoke(main, ["refresh"])
 
         assert result.exit_code == 0, result.output
         assert dep_map_path.read_bytes() == prior_bytes
         deleted_repos = [call.args[0] for call in mock_store.delete_by_repo.call_args_list]
         assert self.FRAMEWORK_SLUG not in deleted_repos
-        mock_describe.assert_not_called()
 
         written = self._written(mock_store)
+        assert f"repo:{self.FRAMEWORK_SLUG}:pipecat_version" not in written
         assert "indexed_framework_version" not in written
         assert "indexed_framework_commits_ahead" not in written
 
@@ -4290,8 +4291,8 @@ class TestRefreshRecordReplacementGate:
                 mock_github.checkout_commit = MagicMock(side_effect=_boom)
 
             with patch(
-                "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+                return_value=FrameworkVersion("1.6.0", 0),
             ):
                 result = CliRunner().invoke(main, ["refresh"])
 
@@ -4353,8 +4354,8 @@ class TestRefreshRecordReplacementGate:
 
         with (
             patch(
-                "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+                return_value=FrameworkVersion("1.6.0", 0),
             ),
             caplog.at_level(logging.WARNING),
         ):
@@ -4420,8 +4421,8 @@ class TestRefreshRecordReplacementGate:
 
         with (
             patch(
-                "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+                return_value=FrameworkVersion("1.6.0", 0),
             ),
             caplog.at_level(logging.WARNING),
         ):
@@ -4489,8 +4490,8 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
 
         with (
             patch(
-                "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-                return_value=("1.6.0", 0),
+                "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+                return_value=FrameworkVersion("1.6.0", 0),
             ),
             patch.object(DeprecationMap, "save", side_effect=OSError("disk full")),
         ):
@@ -4587,6 +4588,7 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
             "docs:content_hash": hashlib.sha256(content.encode()).hexdigest(),
             **_sha_metadata("abc123"),
             f"repo:{self.FRAMEWORK_SLUG}:commit_sha": "same-framework-sha",
+            f"repo:{self.FRAMEWORK_SLUG}:pipecat_version": "1.5.0+0",
             "indexed_framework_version": "1.5.0",
             "indexed_framework_commits_ahead": "0",
             "deprecation_map_commit_sha": "same-framework-sha",
@@ -4603,8 +4605,8 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
 
         with (
             patch(
-                "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-                return_value=("1.5.0", 0),
+                "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+                return_value=FrameworkVersion("1.5.0", 0),
             ),
             patch.object(DeprecationMap, "save", side_effect=OSError("disk full")),
         ):
@@ -7173,7 +7175,7 @@ class TestDeleteRepoIndexDataBookkeepingGuard:
         still return ``False`` and leave the marker available for a retry
         scan (the batch never partially applied)."""
         from pipecat_context_hub.cli import _delete_repo_index_data
-        from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
         store = MagicMock()
         store.delete_by_repo = AsyncMock(return_value=None)
@@ -7187,7 +7189,7 @@ class TestDeleteRepoIndexDataBookkeepingGuard:
 
     async def test_framework_repo_clears_provenance_and_commit_marker_atomically(self):
         from pipecat_context_hub.cli import _delete_repo_index_data
-        from pipecat_context_hub.services.ingest.github_ingest import _FRAMEWORK_REPO
+        from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 
         store = MagicMock()
         store.delete_by_repo = AsyncMock(return_value=None)
@@ -7209,6 +7211,7 @@ class TestDeleteRepoIndexDataBookkeepingGuard:
             "indexed_framework_commits_ahead",
             "deprecation_map_commit_sha",
             f"repo:{_FRAMEWORK_REPO}:commit_sha",
+            f"repo:{_FRAMEWORK_REPO}:pipecat_version",
             f"repo:{_FRAMEWORK_REPO}:cleanup_failed",
             f"repo:{_FRAMEWORK_REPO}:vector_empty",
         }

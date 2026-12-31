@@ -99,6 +99,8 @@ def _extract_query_symbols(query: str) -> list[str]:
 def compute_version_compatibility(
     user_version: str,
     chunk_version_pin: str | None,
+    *,
+    is_source: bool = False,
 ) -> tuple[str, float]:
     """Compute version compatibility and score penalty.
 
@@ -107,11 +109,18 @@ def compute_version_compatibility(
         chunk_version_pin: The chunk's version constraint (e.g., ">=0.0.105")
             or None if unknown. For framework-derived versions (plain "0.0.108"),
             the chunk targets that exact version.
+        is_source: The chunk is API source of any repo, not an example. Only the
+            framework's has a plain version, because the others have the specifier of a
+            dependency. It says which release was indexed, not when the API was added,
+            so an older user version is "unknown", not "newer_required".
 
     Returns:
         A tuple of (compatibility_label, penalty):
-        - ``("unknown", 0.0)`` if no version pin or unparseable
-        - ``("compatible", 0.0)`` if user version satisfies the constraint
+        - ``("unknown", 0.0)`` if there is no pin, the pin or the user version cannot be
+          parsed, only ``!=`` clauses fail, or ``is_source`` and the user version is older
+          than a plain pin
+        - ``("compatible", 0.0)`` if user version satisfies the constraint, or is not
+          older than a plain version
         - ``("newer_required", VERSION_PENALTY)`` if user needs to upgrade
           (chunk's minimum version is above the user's)
         - ``("older_targeted", 0.0)`` if the chunk targets an older version
@@ -122,8 +131,8 @@ def compute_version_compatibility(
         return ("unknown", 0.0)
 
     try:
-        from packaging.specifiers import InvalidSpecifier, SpecifierSet
-        from packaging.version import InvalidVersion, Version
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
 
         user_v = Version(user_version)
         pin = chunk_version_pin.strip()
@@ -139,63 +148,30 @@ def compute_version_compatibility(
             chunk_v = Version(pin)
             if user_v >= chunk_v:
                 return ("compatible", 0.0)
-            else:
-                return ("newer_required", VERSION_PENALTY)
+            if is_source:
+                return ("unknown", 0.0)
+            return ("newer_required", VERSION_PENALTY)
 
-        spec = SpecifierSet(pin)
-
-        if user_v in spec:
+        # Prereleases count: the user has that version, so whether to offer one is moot.
+        failed = [s for s in SpecifierSet(pin) if not s.contains(user_v, prereleases=True)]
+        if not failed:
             return ("compatible", 0.0)
 
-        # User is outside the spec. Determine direction:
-        # - If user is ABOVE all version references in the spec, the chunk
-        #   targets an older release line → older_targeted (no penalty).
-        # - Otherwise, the chunk requires a newer version → newer_required.
-        #
-        # We collect all version numbers mentioned in the specifier set
-        # (excluding != which inverts meaning) and check if the user is
-        # above the highest one. This correctly handles upper-bounded
-        # ranges (>=0.0.95,<0.1 with user 0.1.0) and compatible-release
-        # (~=0.0.95 with user 0.1.0).
-        spec_versions = []
-        negated_versions: list[Version] = []
-        for s in spec:
-            if s.operator == "!=":
-                try:
-                    negated_versions.append(Version(s.version))
-                except InvalidVersion:
-                    pass
-                continue
-            try:
-                spec_versions.append(Version(s.version))
-            except InvalidVersion:
-                continue
-
-        # Negation-only specs (e.g., !=0.0.95) don't imply a direction
-        if not spec_versions and negated_versions:
-            return ("unknown", 0.0)
-
-        # If user's exact version is excluded by != in a mixed spec
-        # (e.g., >=0.0.95,!=0.0.100 with user 0.0.100), the exclusion
-        # is intentional — don't classify as older_targeted.
-        if negated_versions and user_v in negated_versions:
-            return ("unknown", 0.0)
-
-        if spec_versions and user_v >= max(spec_versions):
-            # Guard: if a strict lower bound (>) exists at the user's exact
-            # version, the user hasn't met the requirement.
-            # E.g., >0.0.95 with user 0.0.95 → newer_required, not older_targeted.
-            for s in spec:
-                try:
-                    sv = Version(s.version)
-                except InvalidVersion:
-                    continue
-                if s.operator == ">" and sv == user_v:
-                    return ("newer_required", VERSION_PENALTY)
-            return ("older_targeted", 0.0)
-        else:
+        # Each clause that the user fails says on which side of it they are. Below any of
+        # them, the chunk needs a newer version. An exclusion ("!=") has no side.
+        sides = set()
+        for s in failed:
+            if s.operator in (">", ">="):
+                sides.add("newer_required")
+            elif s.operator in ("<", "<="):
+                sides.add("older_targeted")
+            elif s.operator != "!=":  # "==", "===" or "~=", perhaps with a wildcard
+                below = user_v < Version(s.version.removesuffix(".*"))
+                sides.add("newer_required" if below else "older_targeted")
+        if "newer_required" in sides:
             return ("newer_required", VERSION_PENALTY)
-    except (InvalidVersion, InvalidSpecifier, TypeError):
+        return ("older_targeted" if sides else "unknown", 0.0)
+    except (ValueError, TypeError):  # also a number with too many digits for Python
         return ("unknown", 0.0)
 
 
@@ -277,7 +253,9 @@ def apply_code_intent_heuristics(
         if pipecat_version:
             chunk_pin = result.chunk.metadata.get("pipecat_version_pin")
             compat_label, version_penalty = compute_version_compatibility(
-                pipecat_version, chunk_pin
+                pipecat_version,
+                chunk_pin,
+                is_source=result.chunk.content_type == "source",
             )
             compat_map[chunk_id] = compat_label
 

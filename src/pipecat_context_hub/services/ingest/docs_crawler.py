@@ -12,7 +12,9 @@ import hashlib
 import logging
 import re
 import time
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timezone
+from itertools import groupby
 from urllib.parse import urlparse
 
 import httpx
@@ -53,19 +55,52 @@ _STRIP_TAGS: frozenset[str] = frozenset(
     }
 )
 
-# Pre-compiled patterns for tag cleaning
-# Admonition opening tags may have attributes: <Note type="warning">
-_ADMONITION_RE: dict[str, re.Pattern[str]] = {
-    tag: re.compile(rf"<{tag}(?:\s[^>]*)?>(.+?)</{tag}>", re.DOTALL) for tag in _ADMONITION_TAGS
-}
+_FIELD_TAGS: frozenset[str] = frozenset({"ParamField", "ResponseField"})
+_FIELD_NAME_ATTRIBUTES = ("path", "name", "query", "body", "header")
 
-_STRIP_TAG_ALT = "|".join(_STRIP_TAGS)
-_ALL_TAG_NAMES = "|".join(_STRIP_TAGS | _ADMONITION_TAGS)
-_OPEN_TAG_RE = re.compile(
-    rf"<(?:{_STRIP_TAG_ALT})(?:\s[^>]*)?\s*/?>",
+# The patterns below read text from the network, so they must take linear time on any of
+# it. Every quantifier is therefore possessive, and braces nest only so deep: each tag
+# that is cut off inside a brace adds a level for the ones before it, which bounds how many
+# of them can scan the same text.
+_MAX_BRACE_DEPTH = 8
+
+
+def _braced_pattern() -> str:
+    """The pattern of a JSX ``{expression}``, with the strings and braces inside it."""
+    quotes = "\"'`"
+    text = [rf"[^{{}}\\{quotes}]++", r"\\[\s\S]"]
+    text += [rf"{quote}(?:[^{quote}\\]++|\\[\s\S])*+{quote}" for quote in quotes]
+    braced = rf"\{{(?:{'|'.join(text)})*+\}}"
+    for _ in range(_MAX_BRACE_DEPTH - 1):
+        braced = rf"\{{(?:{'|'.join([*text, braced])})*+\}}"
+    return braced
+
+
+_BRACED = _braced_pattern()
+_ATTRIBUTE = rf"""([\w:-]++)(?:\s*+=\s*+("[^"]*+"|'[^']*+'|{_BRACED}))?+|{_BRACED}"""
+_ATTRIBUTE_RE = re.compile(_ATTRIBUTE)
+
+_TAG_NAMES = "|".join(sorted(_STRIP_TAGS | _ADMONITION_TAGS))
+_TAG = (
+    rf"<(?P<open>{_TAG_NAMES})(?![\w:.-])(?P<attributes>(?:\s*+(?:{_ATTRIBUTE}))*+)\s*+(?P<empty>/)?+>"
+    rf"|</(?P<close>{_TAG_NAMES})\s*+>"
 )
-_CLOSE_TAG_RE = re.compile(rf"</(?:{_ALL_TAG_NAMES})>")
+_BACKTICKS_RE = re.compile(r"`++")
+# What text can hold: a character that a backslash makes literal, backticks, or a tag.
+_MARK_RE = re.compile(rf"\\[\\`<]|(?P<ticks>`++)|{_TAG}")
+# Where a paragraph can end, and with it the text in which a code span can close: at a line
+# that is blank, or that starts a heading, list item or table row, or that has only tags. A
+# row of tags with ``text`` after it does not end one. It is matched all the same, because a
+# tag can have line breaks, and each would be a start to read the rest of the row from again.
+_PARAGRAPH_END_RE = re.compile(
+    r"\n[ \t>]*+(?:(?=$|#{1,6}\s|(?:[-*+]|\d{1,9}[.)])\s|\|)"
+    rf"|(?:(?:{_TAG})[ \t]*+)++(?:$|(?P<text>)))",
+    re.MULTILINE,
+)
+_LINE_ENDING_RE = re.compile(r"\r\n?")
 _COLLAPSE_BLANKS_RE = re.compile(r"\n{3,}")
+# What Markdown can read as syntax in the name of a field: an underscore inside a word is none.
+_SYNTAX_IN_NAME_RE = re.compile(r"[\\`*\[\]<>&~]|(?<![^\W_])_|_(?![^\W_])|^\s|\s$")
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +117,18 @@ def _make_chunk_id(source_url: str, section_path: str, chunk_index: int) -> str:
     """Deterministic chunk ID from source URL, section heading path, and index."""
     raw = f"{source_url}|{section_path}|{chunk_index}"
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _strip(text: str) -> str:
+    """Strip *text*, but keep the indentation of a line that opens a fenced code block.
+
+    The closing fence is indented as much, and closes only a fence near its own column.
+    """
+    stripped = text.strip()
+    if not fenced_ranges(stripped.split("\n", 1)[0]):
+        return stripped
+    before = text[: text.index(stripped)]
+    return before[before.rfind("\n") + 1 :] + stripped
 
 
 def _split_into_pages(full_text: str) -> list[tuple[str, str, str]]:
@@ -103,41 +150,169 @@ def _split_into_pages(full_text: str) -> list[tuple[str, str, str]]:
         source_url = lines[start + 1][len("Source: ") :].strip()
         body_start = start + 2
         body_end = boundary_indices[idx + 1] if idx + 1 < len(boundary_indices) else len(lines)
-        body = "\n".join(lines[body_start:body_end]).strip()
+        body = _strip("\n".join(lines[body_start:body_end]))
         pages.append((title, source_url, body))
 
     return pages
 
 
-def _make_admonition(match: re.Match[str], tag_name: str) -> str:
-    """Convert an admonition tag match to a blockquote."""
-    inner = match.group(1).strip()
-    bq_lines = [f"> {line}" if line.strip() else ">" for line in inner.split("\n")]
-    # Replace the first line prefix with the bold label
-    if bq_lines:
-        bq_lines[0] = f"> **{tag_name}:** {bq_lines[0][2:]}"
-    return "\n".join(bq_lines)
+class _Fenced(str):
+    """A fenced code block of a page."""
+
+
+def _make_admonition(tag_name: str, text: str) -> str:
+    """Write the text of an admonition as a blockquote."""
+    text = _strip(text)
+    fences = fenced_ranges(text)
+    # A fence opens only at the start of a line, so the label cannot stand before it.
+    fence_first = bool(fences) and "\n" not in text[: fences[0][0]]
+    separator = "\n" if fence_first else " "
+    lines = f"**{tag_name}:**{separator}{text}".split("\n")
+    return "\n".join(f"> {line}" if line else ">" for line in lines)
+
+
+def _code_span(value: str) -> str:
+    """Write *value* as code, whatever backticks it has."""
+    if "\n" in value:
+        value = " ".join(filter(None, map(str.strip, value.split("\n")))) or " "
+    ticks = "`" * (1 + max(map(len, _BACKTICKS_RE.findall(value)), default=0))
+    space = " " if value[:1] == "`" or value[-1:] == "`" else ""
+    return f"{ticks}{space}{value}{space}{ticks}"
+
+
+def _render_field_tag(tag_attributes: str) -> str:
+    """Write the opening tag of a field as text, much as the docs site's own .md pages do.
+
+    ``<ParamField path="timeout" type="float" required>`` becomes
+    ``**timeout** `float` *required*``.
+    """
+    attributes: dict[str, str] = {}
+    for match in _ATTRIBUTE_RE.finditer(tag_attributes):
+        key, value = match.groups()
+        if key is None:  # ``{...spread}``
+            continue
+        if value is None:  # a bare attribute, such as ``required``, is true
+            attributes[key] = "true"
+        else:
+            attributes[key] = value[1:-1].strip() if value.startswith("{") else value[1:-1]
+    # An API parameter has its name in the attribute that says where it is sent.
+    name = next(filter(None, map(attributes.get, _FIELD_NAME_ATTRIBUTES)), None)
+    if not name:
+        return ""
+    parts = [f"**{_code_span(name) if _SYNTAX_IN_NAME_RE.search(name) else name}**"]
+    if attributes.get("type"):
+        parts.append(_code_span(attributes["type"]))
+    parts += [f"*{flag}*" for flag in ("required", "deprecated") if attributes.get(flag) == "true"]
+    if "default" in attributes:
+        default = _code_span(attributes["default"] or '""')
+        parts.append(f"(default: {default})")
+    return " ".join(parts)
+
+
+class _Page:
+    """The cleaned text of a page, as it is written."""
+
+    def __init__(self) -> None:
+        self._pieces: list[str] = []
+        self._rendered_at = -1  # where in the pieces the last field or admonition is
+        # The admonitions that are open: the name, and the piece that it starts at. No name
+        # is open twice, so there are at most as many as there are kinds.
+        self._admonitions: dict[str, int] = {}
+
+    def write(self, piece: str, *, rendered: bool = False) -> None:
+        """Add *piece*, apart from what Markdown would otherwise read as one with it.
+
+        *rendered*: it stands for a tag, so nothing says that the text beside it has a space.
+        """
+        if not piece:
+            return
+        if self._pieces:
+            before, after = self._pieces[-1][-1], piece[0]
+            rendered_beside = rendered or self._rendered_at == len(self._pieces) - 1
+            touching = not before.isspace() and not after.isspace()
+            # A tag that is removed can leave two code spans side by side.
+            if (rendered_beside and touching) or before == after == "`":
+                self._pieces.append(" ")
+        self._pieces.append(piece)
+        if rendered:
+            self._rendered_at = len(self._pieces) - 1
+
+    def open_admonition(self, name: str) -> None:
+        self._admonitions.setdefault(name, len(self._pieces))
+
+    def close_admonition(self, name: str) -> None:
+        start = self._admonitions.get(name)
+        if start is None:
+            return
+        text = "".join(self._pieces[start:])
+        del self._pieces[start:]
+        self._admonitions = {name: at for name, at in self._admonitions.items() if at < start}
+        self._rendered_at = -1
+        self.write(_make_admonition(name, text), rendered=True)
+
+    def text(self) -> str:
+        """The page without the blank lines that the tags left, but with those of code."""
+        return _strip(
+            "".join(
+                "".join(pieces) if is_code else _COLLAPSE_BLANKS_RE.sub("\n\n", "".join(pieces))
+                for is_code, pieces in groupby(
+                    self._pieces, lambda piece: isinstance(piece, _Fenced)
+                )
+            )
+        )
 
 
 def _clean_mintlify_tags(text: str) -> str:
     """Convert Mintlify XML-like tags to clean markdown.
 
     - Admonition tags (Note, Warning, Tip, Info) become blockquotes.
+    - Field tags (ParamField, ResponseField) become a line with the name, type and default.
     - Structural/UI tags are stripped, preserving inner content.
+
+    Code stays as it is: fenced blocks, which are found first, and code spans, which are
+    found together with the tags, because the one that starts first counts. What is not a
+    whole tag is text.
     """
-    for tag_name, pattern in _ADMONITION_RE.items():
-        text = pattern.sub(
-            lambda m, t=tag_name: _make_admonition(m, t),  # type: ignore[misc]
-            text,
-        )
+    text = _LINE_ENDING_RE.sub("\n", text)
+    ticks_at: dict[int, list[int]] = {}
+    for run in _BACKTICKS_RE.finditer(text):
+        ticks_at.setdefault(len(run[0]), []).append(run.start())
+    paragraph_ends = [
+        match.start() for match in _PARAGRAPH_END_RE.finditer(text) if match["text"] is None
+    ]
 
-    # Strip remaining structural tags but keep inner content
-    text = _OPEN_TAG_RE.sub("", text)
-    text = _CLOSE_TAG_RE.sub("", text)
+    def span_end(opening: re.Match[str], limit: int) -> int | None:
+        """Where the code span ends that *opening* starts, if it does before *limit*."""
+        size = len(opening["ticks"])
+        closings = ticks_at.get(size, [])
+        closing = bisect_left(closings, opening.end())
+        paragraph = bisect_left(paragraph_ends, opening.end())
+        limit = min([limit, *paragraph_ends[paragraph : paragraph + 1]])
+        if closing < len(closings) and closings[closing] < limit:
+            return closings[closing] + size
+        return None
 
-    # Collapse resulting blank lines
-    text = _COLLAPSE_BLANKS_RE.sub("\n\n", text)
-    return text.strip()
+    page = _Page()
+    position = 0
+    for code_start, code_end in [*fenced_ranges(text), (len(text), len(text))]:
+        while mark := _MARK_RE.search(text, position, code_start):
+            page.write(text[position : mark.start()])
+            position = mark.end()
+            opened, closed = mark["open"], mark["close"]
+            if opened in _FIELD_TAGS:
+                page.write(_render_field_tag(mark["attributes"]), rendered=True)
+            elif opened in _ADMONITION_TAGS and not mark["empty"]:
+                page.open_admonition(opened)
+            elif closed in _ADMONITION_TAGS:
+                page.close_admonition(closed)
+            elif not opened and not closed:
+                if mark["ticks"]:
+                    position = span_end(mark, code_start) or position
+                page.write(text[mark.start() : position])
+        page.write(text[position:code_start])
+        page.write(_Fenced(text[code_start:code_end]))
+        position = code_end
+    return page.text()
 
 
 def _split_into_sections(markdown: str) -> list[tuple[str, str]]:
@@ -157,14 +332,14 @@ def _split_into_sections(markdown: str) -> list[tuple[str, str]]:
         if inside_fence(match.start(), fences):
             continue
         # Content before this heading belongs to the previous section
-        content_before = markdown[last_end : match.start()].strip()
+        content_before = _strip(markdown[last_end : match.start()])
         if content_before or last_heading:
             parts.append((last_heading, content_before))
         last_heading = match.group(2).strip()
         last_end = match.end()
 
     # Remaining content after the last heading
-    remaining = markdown[last_end:].strip()
+    remaining = _strip(markdown[last_end:])
     if remaining or last_heading:
         parts.append((last_heading, remaining))
 
@@ -183,6 +358,10 @@ def _chunk_section(
     """Split a section into chunks respecting token limits.
 
     Uses paragraph boundaries when possible, falls back to sentence splitting.
+
+    A chunk starts with the end of the one before it, unless that would repeat only one of
+    the two fences of a code block: ``get_doc`` joins the chunks, and in the page the fence
+    would open or close a block.
     """
     if _estimate_tokens(section_content) <= max_tokens:
         return [section_content] if section_content.strip() else []
@@ -190,11 +369,15 @@ def _chunk_section(
     max_chars = max_tokens * _CHARS_PER_TOKEN
     overlap_chars = overlap_tokens * _CHARS_PER_TOKEN
 
-    # Split by paragraphs first
-    paragraphs = re.split(r"\n\n+", section_content)
+    # Split by paragraphs first. Joined again, they are the same text: code can have more
+    # than one blank line in a row.
+    paragraphs = section_content.split("\n\n")
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
+    # Where code blocks start and end, in turn: after an odd number of these, text is code.
+    fence_edges = [edge for block in fenced_ranges(section_content) for edge in block]
+    para_start = 0
 
     for para in paragraphs:
         para_len = len(para)
@@ -211,11 +394,17 @@ def _chunk_section(
                     overlap_len += len(p) + 2
                 else:
                     break
+            # The overlap is the text up to the blank line before this paragraph.
+            edges_before = bisect_left(fence_edges, para_start - overlap_len)
+            edges_after = bisect_right(fence_edges, para_start - 2)
+            if edges_before != edges_after and (edges_before % 2 or edges_after % 2):
+                overlap_parts = []
             current = overlap_parts + [para]
             current_len = sum(len(p) for p in current) + 2 * (len(current) - 1)
         else:
             current.append(para)
             current_len += para_len + (2 if current_len > 0 else 0)
+        para_start += para_len + 2
 
     if current:
         chunk_text = "\n\n".join(current)

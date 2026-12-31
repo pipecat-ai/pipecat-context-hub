@@ -30,8 +30,13 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     is_plain_file,
     is_storybook_file,
     list_dir,
+    read_file,
     unlisted_errors,
     walk,
+)
+from pipecat_context_hub.services.ingest.pipecat_versions import (
+    FrameworkVersion,
+    PipecatVersions,
 )
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.interfaces import FatalIndexError
@@ -41,7 +46,6 @@ from pipecat_context_hub.shared.terminal import shown
 from pipecat_context_hub.shared.types import ChunkedRecord, IngestResult, TaxonomyEntry
 from pipecat_context_hub.shared.versioning import (
     LATEST_SENTINEL,
-    exact_release_version,
     is_head_sentinel,
     is_latest_sentinel,
     parse_release_version,
@@ -766,11 +770,12 @@ def _build_readme_chunk(
     repo_slug: str,
     commit_sha: str,
     now: datetime,
+    unlisted: Unlisted | None = None,
 ) -> ChunkedRecord | None:
     """Build a doc chunk from the repo README for zero-code-chunk repos.
 
-    Returns ``None`` if no README is found or if it is empty. Raises ``OSError``
-    if it cannot be read.
+    Returns ``None`` if no README is found or if it is empty. See ``list_dir`` for
+    *unlisted*.
     """
     for name in ("README.md", "readme.md", "README.rst", "README.txt", "README"):
         readme_path = repo_path / name
@@ -779,7 +784,7 @@ def _build_readme_chunk(
     else:
         return None
 
-    content = readme_path.read_text(encoding="utf-8", errors="replace").strip()
+    content = (read_file(readme_path, unlisted) or "").strip()
     if not content:
         return None
 
@@ -809,158 +814,6 @@ def _build_readme_chunk(
             "is_readme_fallback": True,
         },
     )
-
-
-# The three parsers below raise ``OSError`` if the file cannot be read: a retry can
-# help. One that is malformed has no version, because a retry finds the same.
-def _parse_pipecat_version_from_pyproject(path: Path) -> str | None:
-    """Extract pipecat-ai version constraint from pyproject.toml."""
-    import tomllib
-
-    raw = path.read_bytes()
-    try:
-        deps = list(tomllib.loads(raw.decode("utf-8")).get("project", {}).get("dependencies", []))
-    except Exception:
-        return None
-    for dep_str in deps:
-        try:
-            from packaging.requirements import InvalidRequirement, Requirement
-
-            req = Requirement(dep_str)
-            if req.name == "pipecat-ai":
-                return str(req.specifier) or None
-        except (InvalidRequirement, TypeError):
-            continue
-    return None
-
-
-def _parse_pipecat_version_from_requirements(path: Path) -> str | None:
-    """Extract pipecat-ai version constraint from requirements.txt."""
-    from packaging.requirements import InvalidRequirement, Requirement
-
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or line.startswith("-"):
-            continue
-        try:
-            req = Requirement(line)
-            if req.name == "pipecat-ai":
-                return str(req.specifier) or None
-        except (InvalidRequirement, TypeError):
-            continue
-    return None
-
-
-def _parse_pipecat_version_from_package_json(path: Path) -> str | None:
-    """Extract @pipecat-ai/client-js version from package.json."""
-    import json as _json
-
-    text = path.read_text(encoding="utf-8", errors="replace")
-    try:
-        data = _json.loads(text)
-        for section in ("dependencies", "devDependencies"):
-            version = data.get(section, {}).get("@pipecat-ai/client-js")
-            if version:
-                return str(version)
-    except Exception:
-        return None
-    return None
-
-
-def _is_safe_file(path: Path, repo_root_resolved: Path) -> bool:
-    """Check that a file is not a symlink and resolves within the repo root."""
-    if path.is_symlink():
-        return False
-    try:
-        path.resolve().relative_to(repo_root_resolved)
-        return True
-    except ValueError:
-        return False
-
-
-def _extract_pipecat_version(example_dir: Path, repo_root: Path) -> str | None:
-    """Walk upward from example_dir looking for pipecat-ai dependency.
-
-    Checks pyproject.toml, requirements.txt, and package.json at each level.
-    Returns the version constraint string or None. Raises ``OSError`` if one of
-    them cannot be read.
-    """
-    resolved_root = repo_root.resolve()
-    current = example_dir
-    while current != repo_root.parent:
-        pyproject = current / "pyproject.toml"
-        if is_plain_file(pyproject) and _is_safe_file(pyproject, resolved_root):
-            version = _parse_pipecat_version_from_pyproject(pyproject)
-            if version is not None:
-                return version
-        reqs = current / "requirements.txt"
-        if is_plain_file(reqs) and _is_safe_file(reqs, resolved_root):
-            version = _parse_pipecat_version_from_requirements(reqs)
-            if version is not None:
-                return version
-        pkg_json = current / "package.json"
-        if is_plain_file(pkg_json) and _is_safe_file(pkg_json, resolved_root):
-            version = _parse_pipecat_version_from_package_json(pkg_json)
-            if version is not None:
-                return version
-        current = current.parent
-    return None
-
-
-def describe_framework_checkout(repo_path: Path) -> tuple[str | None, int | None]:
-    """Describe a checkout as (nearest release tag, commits ahead of that tag).
-
-    A ``head`` refresh tracks the default branch, where the nearest tag is a
-    floor rather than an identity — a checkout eighty commits past ``v1.5.0``
-    still describes as ``v1.5.0``. Anything comparing the index against a
-    project's installed pipecat needs the distance to tell "this index *is*
-    1.5.0" from "this index is somewhere after 1.5.0".
-
-    Returns ``(None, None)`` when the version cannot be determined — no reachable
-    tags, an unreadable repository, or output this cannot parse. Callers stamp
-    provenance from this, so a wrong answer is worse than no answer; the reason
-    is logged rather than raised.
-    """
-    try:
-        repo = GitRepo(str(repo_path))
-        described = str(repo.git.describe("--tags", "--long")).strip()
-    except GitCommandError:
-        # The ordinary case: a tag-less clone. `git describe` exits non-zero
-        # with "no names found", which is expected often enough not to log.
-        return None, None
-    except Exception as exc:
-        # A broken git install or an unreadable checkout is not the routine
-        # no-tags case — surface it at warning so it doesn't look identical
-        # to "no tags" and go unnoticed at default log verbosity.
-        logger.warning("Unexpected error describing checkout at %s: %s", repo_path, exc)
-        return None, None
-    # --long always renders as <tag>-<commits>-g<sha>. Splitting from the right
-    # keeps tags that themselves contain hyphens (e.g. v1.0.0-rc1) intact.
-    try:
-        tag, commits_ahead_str, _sha = described.rsplit("-", 2)
-        commits_ahead = int(commits_ahead_str)
-    except ValueError:
-        logger.debug("Unexpected `git describe --long` output: %r", described)
-        return None, None
-    exact_version = exact_release_version(tag)
-    if exact_version is None:
-        logger.debug("Nearest tag %r does not parse as a release; not stamping provenance", tag)
-        return None, None
-    return exact_version, commits_ahead
-
-
-def _get_framework_version(repo_path: Path) -> str | None:
-    """Get pipecat version from git tag (setuptools_scm repos).
-
-    The nearest tag only — see :func:`describe_framework_checkout` when the
-    distance from that tag matters too.
-    """
-    tag, _commits_ahead = describe_framework_checkout(repo_path)
-    return tag  # "v0.0.108" → "0.0.108"
-
-
-# Framework repo slug — examples in this repo derive version from git tag.
-_FRAMEWORK_REPO = "pipecat-ai/pipecat"
 
 
 def _build_chunk_metadata(
@@ -1069,7 +922,7 @@ class GitHubRepoIngester:
         self,
         repos: list[str] | None = None,
         prefetched: dict[str, tuple[Path, str]] | None = None,
-        framework_checkout_version: str | None = None,
+        framework_version: FrameworkVersion | None = None,
     ) -> IngestResult:
         """Clone (or fetch) repos and ingest their examples.
 
@@ -1078,14 +931,13 @@ class GitHubRepoIngester:
                 configured repos from ``effective_repos``.
             prefetched: Optional mapping of ``{repo_slug: (repo_path, commit_sha)}``
                 from prior ``clone_or_fetch`` calls, avoiding redundant fetches.
-            framework_checkout_version: The concrete, already-normalized version
-                for a pinned framework checkout (e.g. from
-                ``exact_release_version``). When omitted, the framework version
-                is derived with git-describe floor semantics for an unpinned
-                default-branch refresh.
+            framework_version: The release that the framework checkout is or is
+                past, as ``refresh`` decided. When omitted, git describes the
+                checkout.
         """
         start = time.monotonic()
         all_errors: list[str] = []
+        unread: dict[Path, str] = {}
         total_upserted = 0
         prefetched = prefetched or {}
 
@@ -1094,15 +946,17 @@ class GitHubRepoIngester:
             result = await self._ingest_repo(
                 repo_slug,
                 prefetched=prefetched.get(repo_slug),
-                framework_checkout_version=framework_checkout_version,
+                framework_version=framework_version,
             )
             total_upserted += result.records_upserted
             all_errors.extend(result.errors)
+            unread |= result.unread
 
         return IngestResult(
             source="github",
             records_upserted=total_upserted,
             errors=all_errors,
+            unread=unread,
             duration_seconds=round(time.monotonic() - start, 3),
         )
 
@@ -1112,7 +966,7 @@ class GitHubRepoIngester:
         self,
         repo_slug: str,
         prefetched: tuple[Path, str] | None = None,
-        framework_checkout_version: str | None = None,
+        framework_version: FrameworkVersion | None = None,
     ) -> IngestResult:
         """Clone/fetch a single repo and ingest its example directories.
 
@@ -1120,10 +974,7 @@ class GitHubRepoIngester:
             repo_slug: GitHub repo slug (e.g. ``pipecat-ai/pipecat``).
             prefetched: Optional ``(repo_path, commit_sha)`` from a prior
                 ``clone_or_fetch`` call, avoiding a redundant fetch.
-            framework_checkout_version: Concrete, already-normalized version
-                supplied for a pinned framework checkout (e.g. from
-                ``exact_release_version``). ``None`` preserves git-describe
-                floor semantics for unpinned default-branch refreshes.
+            framework_version: See ``ingest``.
         """
         errors: list[str] = []
         records: list[ChunkedRecord] = []
@@ -1145,8 +996,8 @@ class GitHubRepoIngester:
                 logger.error(msg)
                 return IngestResult(source=repo_slug, errors=[msg])
 
-        # Every directory below is listed through this, so that one that cannot be is an
-        # error of this repo, never a repo with less in it.
+        # Every directory and file below is read through this, so that one that cannot be is
+        # an error of this repo, never a repo with less in it.
         unlisted: Unlisted = {}
 
         # Build taxonomy for this repo to enrich chunk metadata.
@@ -1173,33 +1024,13 @@ class GitHubRepoIngester:
         now = datetime.now(tz=UTC)
         chunking = self._config.chunking
 
-        # Extract pipecat version: framework repo uses git tag,
-        # other repos extract per-example-directory from dependency files.
-        is_framework = repo_slug == _FRAMEWORK_REPO
-        # Derived into its own name rather than rebound onto the parameter, so
-        # `framework_checkout_version` stays immutable and readable as the
-        # caller's input.
-        chunk_version: str | None = None
-        if is_framework:
-            if framework_checkout_version is not None:
-                # A caller-provided tag is an exact release identity, already
-                # normalized by the caller (e.g. `exact_release_version`).
-                # Unlike git-describe this must not turn a release checkout
-                # into its nearest reachable floor.
-                chunk_version = framework_checkout_version.strip()
-            else:
-                chunk_version = _get_framework_version(repo_path)
-            if chunk_version:
-                logger.debug("Framework version from git tag: %s", chunk_version)
-
-        def version_in(directory: Path) -> str | None:
-            try:
-                return _extract_pipecat_version(directory, repo_path)
-            except OSError as exc:
-                error = f"Error reading the Pipecat version of {repo_slug}: {exc}"
-                if error not in errors:  # a file further up is read for each example
-                    errors.append(error)
-                return None
+        versions = PipecatVersions(
+            repo_slug,
+            repo_path,
+            unlisted,
+            framework_version=framework_version,
+            api_source=False,
+        )
 
         is_root_fallback = repo_path in example_dirs
         duplicate_files_skipped = 0
@@ -1215,12 +1046,6 @@ class GitHubRepoIngester:
                     rel_ex_dir,
                     repo_slug,
                 )
-
-            # Version extraction: framework uses git tag, others walk-up.
-            if is_framework:
-                ex_version = chunk_version
-            else:
-                ex_version = version_in(ex_dir)
 
             # When the repo root IS the example, skip top-level non-source
             # dirs (tests/, docs/, .github/, …) to avoid polluting example
@@ -1262,7 +1087,7 @@ class GitHubRepoIngester:
                     code_file.resolve().relative_to(repo_path.resolve())
                     content = code_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    errors.append(f"Error reading {code_file.relative_to(repo_path)}: {exc}")
+                    unlisted[code_file] = exc
                     continue
 
                 # Skip files byte-identical to one already processed for this
@@ -1306,7 +1131,7 @@ class GitHubRepoIngester:
                         line_end=line_end,
                         rel_path=rel_path,
                         taxonomy_entry=taxonomy_entry,
-                        pipecat_version=ex_version,
+                        pipecat_version=versions.of(code_file.parent, ex_dir),
                     )
 
                     records.append(
@@ -1352,14 +1177,6 @@ class GitHubRepoIngester:
                 )
             root_taxonomy = taxonomy_lookup.get(".")
 
-            # Version for root-level files: use repo-root extraction. For the
-            # framework repo, reuse the already-derived `chunk_version` (which
-            # falls back to `_get_framework_version(repo_path)` when
-            # `framework_checkout_version` is None) rather than
-            # `framework_checkout_version` directly, so a None checkout
-            # version doesn't leave root-level framework files unversioned.
-            root_version = chunk_version if is_framework else version_in(repo_path)
-
             root_files = _iter_root_level_code_files(repo_path, unlisted)
             for code_file in root_files:
                 if code_file.is_symlink():
@@ -1369,7 +1186,7 @@ class GitHubRepoIngester:
                     code_file.resolve().relative_to(repo_path.resolve())
                     content = code_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    errors.append(f"Error reading {code_file.relative_to(repo_path)}: {exc}")
+                    unlisted[code_file] = exc
                     continue
 
                 rel_path = code_file.relative_to(repo_path).as_posix()
@@ -1396,7 +1213,7 @@ class GitHubRepoIngester:
                         line_end=line_end,
                         rel_path=rel_path,
                         taxonomy_entry=taxonomy_entry,
-                        pipecat_version=root_version,
+                        pipecat_version=versions.of(repo_path, repo_path),
                     )
                     records.append(
                         ChunkedRecord(
@@ -1416,11 +1233,7 @@ class GitHubRepoIngester:
         # This ensures repos like iOS/Android SDKs (no code files matching
         # _CODE_EXTENSIONS) are still discoverable via search_docs.
         if not records:
-            try:
-                readme_record = _build_readme_chunk(repo_path, repo_slug, commit_sha, now)
-            except OSError as exc:
-                errors.append(f"Error reading the README of {repo_slug}: {exc}")
-                readme_record = None
+            readme_record = _build_readme_chunk(repo_path, repo_slug, commit_sha, now, unlisted)
             if readme_record:
                 records.append(readme_record)
                 logger.info(
@@ -1428,7 +1241,8 @@ class GitHubRepoIngester:
                     repo_slug,
                 )
 
-        errors.extend(unlisted_errors(unlisted, repo_path))
+        unread = unlisted_errors(unlisted, repo_path)
+        errors.extend(unread.values())
 
         upserted = 0
         if records:
@@ -1445,6 +1259,7 @@ class GitHubRepoIngester:
             source=repo_slug,
             records_upserted=upserted,
             errors=errors,
+            unread=unread,
         )
 
     def clone_or_fetch(

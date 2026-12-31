@@ -205,11 +205,13 @@ the indexed pipecat version; re-verify against the current registry if they drif
 38b. `get_hub_status()` after `refresh --framework-version head` —
     `framework_version` is `"head"`, `indexed_framework_version` is a release
     number and `indexed_framework_commits_ahead` is an integer. Cross-check both
-    against `git describe --tags --long` in
+    against `git describe --tags --long --match 'v[0-9]*'` in
     `~/.pipecat-context-hub/repos/pipecat-ai_pipecat`: `v1.6.0-55-g1ad34dd98`
-    must yield `("1.6.0", 55)`. Confirms the index records the revision it was
-    actually built from, not just an operator's pin — a `null`
-    `indexed_framework_version` after a successful pipecat ingest is the regression.
+    must yield `("1.6.0", 55)`. The hub ignores tags that name no release, and
+    without `--match` git can answer with one of those. Confirms the index
+    records the revision it was actually built from, not just an operator's
+    pin — a `null` `indexed_framework_version` after a successful pipecat ingest
+    is the regression.
     Run it on a fresh copy of the index (`PIPECAT_HUB_DATA_DIR`, with
     `PIPECAT_HUB_DATABASE_URL=` and `PIPECAT_HUB_CONFIG_FILE=` blank) with no other
     hub process open. Exit 139 (SIGSEGV in `chromadb_rust_bindings`) is the
@@ -699,6 +701,34 @@ the indexed pipecat version; re-verify against the current registry if they drif
     and keep calling `search_api`: no call fails or asks for a retry. With the server still
     running, `search_api` for `0` repeated 100 times, with spaces between, answers within
     a few seconds (its keyword half once ran for over a minute).
+
+71. **Field names in docs pages.** After a `refresh --force`, run
+    `uv run pipecat-context-hub get-doc --path /api-reference/server/frames/system-frames.md` and
+    expect ``**timeout** `float` *required*`` under `UserIdleTimeoutUpdateFrame`. The page once had
+    only "New idle timeout in seconds", without the name of the field. Then run it with
+    `--path /api-reference/server/services/transport/daily.md` and expect
+    ``**api_key** `str` (default: `""`)``: an empty default was once left out. With
+    `--path /pipecat/learn/pipeline-termination.md`, expect two blank lines before
+    `async def end_conversation`: one of them was once removed from the code. Unit-side
+    counterparts: `test_a_field_keeps_its_name_type_and_default` and
+    `test_the_index_has_code_as_it_is`.
+
+72. **Version of framework source.** Run `uv run pipecat-context-hub search-api "PipelineWorker"
+    --pipecat-version <version>` with the `indexed_framework_version` that `status` shows, and
+    expect `version_compatibility` `"compatible"` for the hits from `pipecat-ai/pipecat`. This needs
+    an index exactly at a release (`indexed_framework_commits_ahead` `0`, as with the default pin
+    `latest`): past one, as after a `head` refresh, they are `"unknown"`. On the same index at a
+    release, an older user version such as `0.0.95` gives `"unknown"`, also with
+    `--compatible-only`: those hits are not left out. Every hit was once `"unknown"`. Unit-side
+    counterparts: `test_records_name_the_pipecat_version`, and for a tag that is added to an indexed
+    commit `test_every_record_names_the_release_that_status_shows`.
+
+73. **Version of a file in a part of an example.** After a `refresh --force`, run
+    `uv run pipecat-context-hub search-examples "PhoneLLM bot" --repo pipecat-ai/pipecat-examples
+    --pipecat-version 1.18.0` and expect `"newer_required"` for `phonellm/server/bot.py`, while
+    `phonellm/server/pyproject.toml` asks for `pipecat-ai>=1.19.0`. It was `"unknown"`, because only
+    the files of `phonellm/` and above were read. Unit-side counterpart:
+    `test_the_nearest_file_counts`.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.

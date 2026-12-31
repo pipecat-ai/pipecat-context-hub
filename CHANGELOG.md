@@ -17,8 +17,10 @@ This changelog retains repository and Context Hub package history.
   (tested on Postgres 18) and `refresh`, `serve` and every query command use it. Unset, nothing
   changes: Chroma and SQLite stay the default. A refresh fills a separate copy of the index and
   switches to it in one step, so searches keep working meanwhile. Needs the new `postgres` extra:
-  `pipecat-ai-context-hub[postgres]`. A project's `.env` cannot set this variable. See "Keeping the index in Postgres" in
-  `docs/configuration.md`.
+  `pipecat-ai-context-hub[postgres]`. A project's `.env` cannot set this variable. If another
+  database user, not a superuser, owns the schema or the tables that the hub needs, `refresh`
+  refuses to use them. It names the schema if that is one of them, and otherwise a table. See
+  "Keeping the index in Postgres" in `docs/configuration.md`.
 - **`serve --transport http`** serves MCP over stateless HTTP at `/mcp`, so one process can serve
   many clients, for both MCP 2026-07-28 and older handshake-based clients. It listens on
   `127.0.0.1:8000` by default, always checks `Host` and `Origin`, needs `--allowed-host` for a
@@ -42,6 +44,12 @@ This changelog retains repository and Context Hub package history.
   to 36%. About 1 in 70 queries whose match is near the start moved from first place to second or
   third. Paraphrased questions improved little, and previews still show the start of a result. No
   re-index is needed.
+- **`search_api` and `get_code_snippet` say which Pipecat version source code is for.** Every result
+  had `version_compatibility: "unknown"`. Framework source now carries the indexed release, and other
+  repos the version that they depend on, so `compatible_only` also leaves out source that needs a
+  newer Pipecat. With a version older than the indexed release, framework source stays `"unknown"`:
+  the index does not know when an API was added. The next `refresh` labels the framework in an
+  existing index; run `refresh --force` once to label the other repos.
 
 ### Security
 - **Ignore three `orjson` pip-audit advisories** (`CVE-2026-111182`, `CVE-2026-111189`,
@@ -50,11 +58,37 @@ This changelog retains repository and Context Hub package history.
   calls it only from its HTTP server and HTTP clients, which the hub never uses.
 
 ### Fixed
+- **Docs pages keep the names of parameters and fields.** Only the description of each was indexed,
+  without its name, type, default or whether it is required, for more than 4,600 of them. Code is
+  now unchanged. Before, tags in it were removed, and two or more blank lines in a row became one.
+  Run `refresh --force` once to correct an existing index.
+- **`get_doc` no longer takes a `#` comment in an indented code block for a section.** A block
+  counted as code only if its fence was in the first column. It also no longer misses a section after
+  a long one with code: the text that two chunks share could repeat only one of the block's fences.
+  An existing index needs one `refresh --force` for the second fix.
+- **`version_compatibility` is right for more dependency pins**, for examples too. With a pin such as
+  `==1.19.*`, a user on 1.20 got `"newer_required"`, and `compatible_only` left the result out. It is
+  now `"older_targeted"`. A user on a development version gets `"compatible"` if the pin allows it.
+  `Pipecat_AI` is read as `pipecat-ai`. A requirement with an environment marker no longer counts,
+  because it does not hold for everyone. A file in a subdirectory of an example, such as
+  `phonellm/server/`, now has the version that this subdirectory asks for. Run `refresh --force` once
+  for the last three.
+- **A malformed dependency file in an indexed repo no longer stops `refresh`**, for example with
+  thousands of nested brackets, and a version with thousands of digits no longer makes a search
+  fail. Both are read as no version.
+- **`refresh` indexes the framework again when a release tag is added to the commit that it has.** The
+  commit was unchanged, so the examples kept the version from before while `status` showed the new one.
+- **A tag that names no release no longer hides the release before it.** With a tag such as
+  `nightly-build` on the framework commit, or between it and the last release, neither `status` nor
+  the examples named a release. Of a release and its candidate on one commit, the release counts.
+- **`refresh` reports a file or directory that it cannot read once**, however often a repo's examples
+  and source need it.
 - **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
   The file, or the Pipecat version that it names, was left out of the index without a word, and the
   repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes
   again. The same goes for a directory that cannot be listed, which could also stop the `refresh`, and for
-  a file or directory that is listed but cannot be looked at. A dependency file with valid TOML or JSON of an unexpected shape no longer stops the
+  a file or directory that is listed but cannot be looked at. A README or Python file in an example
+  that cannot be read no longer stops the `refresh`. A dependency file with valid TOML or JSON of an unexpected shape no longer stops the
   `refresh`.
 - **`refresh` reports docs without a page as an error.** An error page that the docs site sends as a
   success counted as an update of the docs. The next `refresh` now tries again.
