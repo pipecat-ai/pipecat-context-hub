@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
 from pipecat_context_hub.shared.types import (
     CapabilityTag,
     ChunkedRecord,
@@ -129,23 +131,31 @@ class TestIndexQuery:
             IndexQuery(query_text="x", limit=2001)
         assert IndexQuery(query_text="x", limit=2000).limit == 2000
 
-    def test_source_url_filter_needs_filter_only(self):
-        """The vector half does not know the filter, so a search would ignore it."""
-        import pytest
-
-        filters = {"source_url": "https://github.com/o/r/blob/sha/a.py"}
-        with pytest.raises(ValueError, match="filter_only"):
-            IndexQuery(query_text="x", filters=filters)
-        assert IndexQuery(query_text="x", filters=filters, filter_only=True).filters == filters
-
-    def test_without_readme_is_refused_where_it_would_be_ignored(self):
-        import pytest
-
-        query = {"query_text": "x", "without_readme": True}
-        for options in ({}, {"filters": {"chunk_id": "a"}, "filter_only": True}):
-            with pytest.raises(ValueError, match="filter_only"):
-                IndexQuery.model_validate(query | options)
-        assert IndexQuery.model_validate(query | {"filter_only": True}).without_readme
+    @pytest.mark.parametrize("chunk_id", [{}, {"chunk_id": "a"}])
+    @pytest.mark.parametrize("filter_only", [False, True])
+    @pytest.mark.parametrize(
+        ("source_url", "without_readme"),
+        [({}, False), ({"source_url": "u"}, False), ({}, True), ({"source_url": "u"}, True)],
+    )
+    def test_an_option_that_would_be_ignored_is_refused(
+        self,
+        chunk_id: dict[str, str],
+        filter_only: bool,
+        source_url: dict[str, str],
+        without_readme: bool,
+    ):
+        """Only a read by metadata filters knows ``source_url`` and ``without_readme``."""
+        query = {
+            "query_text": "x",
+            "filters": chunk_id | source_url,
+            "filter_only": filter_only,
+            "without_readme": without_readme,
+        }
+        if (source_url or without_readme) and (chunk_id or not filter_only):
+            with pytest.raises(ValueError, match="only with filter_only and without chunk_id"):
+                IndexQuery.model_validate(query)
+        else:
+            assert IndexQuery.model_validate(query).model_dump(include=set(query)) == query
 
 
 class TestIndexResult:

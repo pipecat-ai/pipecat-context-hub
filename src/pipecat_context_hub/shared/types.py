@@ -46,7 +46,7 @@ class IndexQuery(BaseModel):
     )
     filters: dict[str, Any] = Field(
         default_factory=dict,
-        description="Metadata filters (repo, content_type, path prefix, capability_tags; source_url with filter_only).",
+        description="Metadata filters (repo, content_type, path prefix, capability_tags; source_url with filter_only and without chunk_id).",
     )
     filter_only: bool = Field(
         default=False,
@@ -55,9 +55,10 @@ class IndexQuery(BaseModel):
     without_readme: bool = Field(
         default=False,
         description=(
-            "With filter_only: leave readme_content out of the metadata. Every chunk of an "
-            "example holds a copy of it, up to 65,536 characters. The copies are never in "
-            "memory together: Postgres does not send them, and SQLite is read row by row."
+            "With filter_only and without chunk_id: leave readme_content out of the metadata. "
+            "Every chunk of an example holds a copy of it, up to 65,536 characters. The copies "
+            "are never in memory together: Postgres does not send them, and SQLite is read row "
+            "by row."
         ),
     )
     # Enough for every chunk of the largest file that is indexed (512,000 bytes, about
@@ -65,17 +66,15 @@ class IndexQuery(BaseModel):
     limit: int = Field(default=10, ge=1, le=2000, description="Max results to return.")
 
     @model_validator(mode="after")
-    def source_url_needs_filter_only(self) -> IndexQuery:
-        """The vector half does not know this filter, and would ignore it."""
-        if "source_url" in self.filters and not self.filter_only:
-            raise ValueError("the filter source_url works only with filter_only")
-        return self
-
-    @model_validator(mode="after")
-    def without_readme_needs_filter_only(self) -> IndexQuery:
-        """The other reads, by chunk_id among them, would return it all the same."""
-        if self.without_readme and (not self.filter_only or "chunk_id" in self.filters):
-            raise ValueError("without_readme works only with filter_only and without chunk_id")
+    def refuse_what_would_be_ignored(self) -> IndexQuery:
+        """A search and a lookup by chunk_id do not use source_url or without_readme."""
+        if ("source_url" in self.filters or self.without_readme) and (
+            not self.filter_only or "chunk_id" in self.filters
+        ):
+            raise ValueError(
+                "the filter source_url and without_readme work only with filter_only and "
+                "without chunk_id"
+            )
         return self
 
 
