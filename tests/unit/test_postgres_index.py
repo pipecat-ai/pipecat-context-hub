@@ -79,6 +79,7 @@ from pipecat_context_hub.shared.types import (
     IndexResult,
     IngestResult,
 )
+from tests.unit._readme_cases import README_CASE_RECORDS, assert_frozen_answers
 from tests.unit.test_config import _REPO_ROOT, _import_script
 from tests.unit.test_example_file import FIXTURE, cut_before_nul_was_replaced, file_records
 from tests.unit.test_index_store import (
@@ -417,6 +418,14 @@ class TestSameAnswersAsEmbedded:
         finally:
             index.close()
             embedded.close()
+
+    def test_get_example_answers_as_frozen(self, storage: StorageConfig) -> None:
+        _publish(storage, README_CASE_RECORDS)
+        index = pg.PostgresServingIndex(storage)
+        try:
+            assert_frozen_answers(index)
+        finally:
+            index.close()
 
     def test_many_repeated_words(self, storage: StorageConfig) -> None:
         """Each repeat was one more join of the same rows: a minute for one short query.
