@@ -60,8 +60,8 @@ This changelog retains repository and Context Hub package history.
 ### Fixed
 - **Docs pages keep the names of parameters and fields.** Only the description of each was indexed,
   without its name, type, default or whether it is required, for more than 4,600 of them. Code is
-  now kept as it is: tags in it were removed, and so were blank lines, if there were two or more
-  together. Run `refresh --force` once to correct an existing index.
+  now unchanged. Before, tags in it were removed, and two or more blank lines in a row became one.
+  Run `refresh --force` once to correct an existing index.
 - **`get_doc` no longer takes a `#` comment in an indented code block for a section.** A block
   counted as code only if its fence was in the first column. It also no longer misses a section after
   a long one with code: the text that two chunks share could repeat only one of the block's fences.
