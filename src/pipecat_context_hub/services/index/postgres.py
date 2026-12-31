@@ -938,6 +938,15 @@ class PostgresIndexStore:
         ).fetchone()
         #: Whether the live build is in a format that this version does not read.
         self.live_is_other_format = row is not None and row[0] != _FORMAT
+        if self.live_is_other_format:
+            # Else a repo that this run does not configure would vanish without a word: only a
+            # build that was copied from the live one names it.
+            logger.warning(
+                "The live index in %s is in the format of another version of the hub, so nothing "
+                "can be taken from it. This refresh indexes every configured source again. A repo "
+                "that is in the live index but not configured in this run will be missing",
+                self.location,
+            )
         self._live = (
             None if live is None else _BuildReader(live[0], pgvector, self._run, self._tokenizer)
         )

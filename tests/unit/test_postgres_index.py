@@ -2955,6 +2955,26 @@ class TestWhatARefreshPublishes:
         assert world.live() != old
         assert world.published() == {_DOCS: _NEW}
 
+    @pytest.mark.parametrize("format_3", [False, True])
+    def test_a_repo_that_is_not_configured_never_goes_without_a_word(
+        self, world: _World, format_3: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """It stays without `--prune`, but nothing can be copied from a build of format 3."""
+        other = "someone/else"
+        world.start(_REPO, other, _DOCS)
+        if format_3:
+            _make_format_3(world.admin, world.live())
+        world.configure(_REPO)
+        world.online = dict.fromkeys((_REPO, _DOCS), _NEW)
+        caplog.clear()
+        assert world.refresh().exit_code == 0
+        assert world.published() == world.online | ({} if format_3 else {other: _OLD})
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        about_format = [text for text in warnings if "in the format of another version" in text]
+        assert len(about_format) == format_3
+        assert all("not configured in this run will be missing" in text for text in about_format)
+        assert any(other in text for text in warnings) != format_3
+
     @pytest.mark.parametrize("reset", [False, True])
     @pytest.mark.parametrize("why", ["fetch", "ingest", "empty", "excluded"])
     def test_an_empty_build_never_replaces_format_3(
