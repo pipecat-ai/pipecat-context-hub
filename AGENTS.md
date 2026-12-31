@@ -14,7 +14,6 @@ Project conventions and decisions for AI coding agents working on this codebase.
 
 ```bash
 uv run pytest tests/ -v                             # full test suite
-uv run pytest tests/ -n 4 --dist worksteal          # same on 4 processes, as CI runs it (one per core)
 uv run ruff check src/ tests/                       # lint
 uv run mypy src/ tests/                             # type check
 uv run pipecat-context-hub refresh                  # incremental rebuild
@@ -90,7 +89,7 @@ A `justfile` is also available as a task runner:
 
 ```bash
 just check              # lint + format check + typecheck
-just test               # run tests
+just test               # run tests on 4 processes (`just test -n 0` for one)
 just audit              # pip-audit + bandit
 just sbom               # generate CycloneDX SBOM
 just benchmark-stability  # opt-in refresh/serve/search stability benchmark

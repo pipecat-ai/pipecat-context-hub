@@ -10,7 +10,6 @@ uv sync --extra dev --group dev
 
 # Run tests
 uv run pytest tests/ -v
-uv run pytest tests/ -n 4 --dist worksteal   # same on 4 processes, as CI runs it
 
 # Lint + typecheck
 uv run ruff check src/ tests/
@@ -22,7 +21,7 @@ A [`justfile`](https://github.com/casey/just) provides common tasks
 
 ```bash
 just check    # lint + format check + typecheck
-just test     # run tests
+just test     # run tests on 4 processes (`just test -n 0` for one)
 just ci       # run check, test and audit together
 just audit    # pip-audit + bandit
 just sbom     # generate CycloneDX SBOM
