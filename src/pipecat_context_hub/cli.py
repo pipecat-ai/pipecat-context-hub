@@ -295,16 +295,20 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
 
 
 def _only_failures_emptied(config: HubConfig, store: PostgresIndexStore) -> bool:
-    """Whether a settled build has no records because this run failed, so that the live
-    index must stay.
+    """Whether a settled build has no records and must not replace the live index.
 
-    That is so if the live index has records of a source that is still wanted, and that this
-    run did not complete. It happens only after ``--reset-index``, because otherwise such a
-    source went back to its live state. A source that failed but has no records there, or
-    that is excluded or no longer configured by now, keeps nothing alive.
+    An empty build never replaces a live one of another format, for whatever reason it is
+    empty: it could copy nothing from that one, which servers of its version still read.
+
+    Otherwise the live index stays only if it has records of a source that is still wanted,
+    and that this run did not complete. That happens only after ``--reset-index``, because
+    otherwise such a source went back to its live state. A source that failed but has no
+    records there, or that is excluded or no longer configured by now, keeps nothing alive.
     """
     if store.get_index_stats()["total"]:
         return False
+    if store.live_is_other_format:
+        return True
     counts, live = store.live_sources()
     metadata = store.get_all_metadata()
     for source in counts:

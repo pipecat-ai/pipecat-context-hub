@@ -1,9 +1,9 @@
 """Postgres index storage, used instead of Chroma and SQLite when
 ``PIPECAT_HUB_DATABASE_URL`` is set.
 
-Each ``refresh`` writes a *build*: a complete copy of the index in three tables
-of its own (``chunk_<n>``, ``vec_<n>``, ``post_<n>``). It starts from a copy of
-the live build, and becomes live in one transaction when the refresh succeeds
+Each ``refresh`` writes a *build*: a complete copy of the index in four tables
+of its own (``chunk_<n>``, ``vec_<n>``, ``post_<n>``, ``readme_<n>``). It starts
+from a copy of the live build, and becomes live in one transaction when the refresh succeeds
 (:meth:`PostgresIndexStore.publish`). Readers therefore keep answering from the
 old build during a refresh and never see a half-written one. A refresh that is
 interrupted leaves its build unpublished, and the next one drops it.
@@ -43,6 +43,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from pipecat_context_hub.services.index.fts import FTSIndex
+from pipecat_context_hub.services.index.readmes import restore_readme, split_readme
 from pipecat_context_hub.services.index.vector import (
     EXACT_FILTER_KEYS,
     POST_FILTER_KEYS,
@@ -67,7 +68,7 @@ _Conn = psycopg.Connection[tuple[Any, ...]]
 
 # Bump when the tables of a build change shape: a build with another number is
 # not read, and the next `refresh` replaces it.
-_FORMAT = 3
+_FORMAT = 4
 # The one address a local hub reads and writes. A column rather than an
 # assumption, so that one database can later hold several versions.
 _ADDRESS = "local"
@@ -127,7 +128,7 @@ _SETUP = (
 
 _CHUNK_COLUMNS = (
     "id, chunk_id, content, content_type, source_url, repo, path, commit_sha, "
-    "indexed_at, metadata_json, len"
+    "indexed_at, metadata_json, readme_id, len"
 )
 _BUILD_TABLES = (
     """CREATE TABLE {chunk} (
@@ -141,6 +142,7 @@ _BUILD_TABLES = (
         commit_sha text,
         indexed_at timestamptz NOT NULL,
         metadata_json text NOT NULL,
+        readme_id text,
         len int NOT NULL)""",
     """CREATE TABLE {vec} (
         id bigint PRIMARY KEY,
@@ -156,14 +158,18 @@ _BUILD_TABLES = (
         tf int NOT NULL,
         positions int[] NOT NULL,
         PRIMARY KEY (term, id) INCLUDE (tf))""",
+    """CREATE TABLE {readme} (
+        readme_id text PRIMARY KEY,
+        text_json text NOT NULL)""",
 )
-# What a copy of records takes from each table. The id comes first, because it is given anew.
+# What a copy of records takes from each numbered table. The id comes first, because it is given
+# anew. READMEs have no number: the chunks refer to them by `readme_id`.
 _COPIED = {
     "chunk": _CHUNK_COLUMNS,
     "vec": "id, filters, embedding",
     "post": "id, term, tf, positions",
 }
-_TABLES = tuple(_COPIED)
+_TABLES = (*_COPIED, "readme")
 # How the vector half's post-filters match (`_apply_post_filters`): these are prefixes,
 # the others are members of a list.
 _PREFIX_FILTER_KEYS = ("path", "class_name", "module_path")
@@ -171,13 +177,6 @@ _RECORD = sql.SQL(
     "c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path, c.commit_sha, "
     "c.indexed_at, c.metadata_json"
 )
-# The same with null for the README. Not with the JSON functions: they fail on an escaped NUL
-# or half of a surrogate pair anywhere in the text. As `json.dumps` writes it, a quote inside
-# a string is escaped, so only the key itself can match.
-_RECORD_WITHOUT_README = sql.SQL(
-    "c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path, c.commit_sha, "
-    "c.indexed_at, regexp_replace(c.metadata_json, {readme}, '\"readme_content\": null')"
-).format(readme=sql.Literal(r'"readme_content": "(?:[^"\\]|\\.)*"'))
 
 
 # An address as a URL. Stricter than libpq, which accepts a password that is not
@@ -500,7 +499,8 @@ class _BuildReader:
         return self._execute(query, [_text(p) if isinstance(p, str) else p for p in params])
 
     def rows(self, query: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
-        """Run *query*, in which ``{chunk}``, ``{vec}`` and ``{post}`` are this build's tables."""
+        """Run *query*, in which ``{chunk}``, ``{vec}``, ``{post}`` and ``{readme}`` are this
+        build's tables."""
         return self._run(sql.SQL(query).format(**self._tables), params)
 
     def shared_rows(self, query: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
@@ -550,36 +550,45 @@ class _BuildReader:
     # -- keyword half ------------------------------------------------------
 
     def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
-        by_id = "chunk_id" in query.filters
-        if by_id:
-            rows = self._select(sql.SQL("c.chunk_id = %s"), [query.filters["chunk_id"]], 1)
-        elif query.filter_only:
+        if "chunk_id" in query.filters:
+            return self._lookup(query.filters["chunk_id"])
+        if query.filter_only:
             clauses, params = _filter_sql(query.filters)
             where = sql.SQL(" AND ").join(clauses)
-            rows = (
-                self._select(where, params, query.limit, _RECORD_WITHOUT_README) if clauses else []
-            )
+            rows = self._select(where, params, query.limit) if clauses else []
         else:
             rows = self._ranked(query)
         return [
             IndexResult(
-                chunk=_record(row, keep_readme=by_id),
+                chunk=_record(row),
                 score=float(row[9]) if len(row) > 9 else 1.0,
                 match_type="keyword",
             )
             for row in rows
         ]
 
+    def _lookup(self, chunk_id: str) -> list[IndexResult]:
+        """The record *chunk_id* with its README, read in one statement."""
+        rows = self._run(
+            sql.SQL(
+                "SELECT {record}, r.text_json FROM {chunk} c"
+                " LEFT JOIN {readme} r USING (readme_id) WHERE c.chunk_id = %s"
+            ).format(record=_RECORD, **self._tables),
+            [chunk_id],
+        )
+        results = []
+        for row in rows:
+            record = _record(row, keep_readme=True)
+            restore_readme(record.metadata, row[9])
+            results.append(IndexResult(chunk=record, score=1.0, match_type="keyword"))
+        return results
+
     def _select(
-        self,
-        where: sql.SQL | sql.Composed,
-        params: list[Any],
-        limit: int,
-        columns: sql.SQL | sql.Composed = _RECORD,
+        self, where: sql.SQL | sql.Composed, params: list[Any], limit: int
     ) -> list[tuple[Any, ...]]:
         return self._run(
             sql.SQL("SELECT {} FROM {} c WHERE {} ORDER BY c.id LIMIT %s").format(
-                columns, self._tables["chunk"], where
+                _RECORD, self._tables["chunk"], where
             ),
             [*params, limit],
         )
@@ -918,6 +927,13 @@ class PostgresIndexStore:
         # Before the copy, which needs the space.
         self._drop_old_builds()
         live = _live_build(conn, self.location)
+        row = conn.execute(
+            "SELECT b.format FROM pipecat_hub.live l JOIN pipecat_hub.build b ON b.id = l.build"
+            " WHERE l.address = %s",
+            (_ADDRESS,),
+        ).fetchone()
+        #: Whether the live build is in a format that this version does not read.
+        self.live_is_other_format = row is not None and row[0] != _FORMAT
         self._live = (
             None if live is None else _BuildReader(live[0], pgvector, self._run, self._tokenizer)
         )
@@ -1035,6 +1051,15 @@ class PostgresIndexStore:
         refreshes came before.
         """
         old, new = _names(source), _names(build)
+        # First, so that no chunk is there without its README. Another source may have it already.
+        self._conn.execute(
+            sql.SQL(
+                "INSERT INTO {to} (readme_id, text_json) SELECT readme_id, text_json FROM {readme}"
+                " WHERE readme_id IN (SELECT readme_id FROM {chunk} WHERE {where})"
+                " ON CONFLICT DO NOTHING"
+            ).format(to=new["readme"], readme=old["readme"], chunk=old["chunk"], where=where),
+            params,
+        )
         for name, columns in _COPIED.items():
             self._conn.execute(
                 sql.SQL(
@@ -1135,11 +1160,23 @@ class PostgresIndexStore:
                 self._next_id += 1
         contents = [_text(record.content) for record in records]
         terms = self._tokenizer.positions(contents)
+        split = [split_readme(record.metadata) for record in records]
+        readmes = {key: stored for _, key, stored in split if key is not None}
+        # Before the chunks that refer to them.
+        with conn.cursor() as cursor:
+            cursor.executemany(
+                sql.SQL(
+                    "INSERT INTO {} (readme_id, text_json) VALUES (%s, %s) ON CONFLICT DO NOTHING"
+                ).format(tables["readme"]),
+                list(readmes.items()),
+            )
 
         copy_into = sql.SQL("COPY {} ({}) FROM STDIN")
         columns = sql.SQL(_CHUNK_COLUMNS)
         with conn.cursor().copy(copy_into.format(tables["chunk"], columns)) as out:
-            for record, content, found in zip(records, contents, terms, strict=True):
+            for record, content, found, (metadata_json, readme_id, _) in zip(
+                records, contents, terms, split, strict=True
+            ):
                 out.write_row(
                     (
                         ids[record.chunk_id],
@@ -1151,7 +1188,8 @@ class PostgresIndexStore:
                         record.path,
                         record.commit_sha,
                         record.indexed_at,
-                        json.dumps(record.metadata),
+                        metadata_json,
+                        readme_id,
                         sum(map(len, found.values())),
                     )
                 )
@@ -1176,8 +1214,9 @@ class PostgresIndexStore:
     def _delete_ids(self, conn: _Conn, ids: list[int]) -> None:
         if not ids:
             return
-        for table in _names(self._reader.build).values():
-            conn.execute(sql.SQL("DELETE FROM {} WHERE id = ANY (%s)").format(table), (ids,))
+        tables = _names(self._reader.build)
+        for name in _COPIED:  # the numbered tables; `publish` drops the READMEs left over
+            conn.execute(sql.SQL("DELETE FROM {} WHERE id = ANY (%s)").format(tables[name]), (ids,))
 
     async def _delete_found(self, query: str, value: str) -> int:
         """Delete the records whose ids *query* selects. Returns how many."""
@@ -1275,7 +1314,13 @@ class PostgresIndexStore:
         """Drop this build, so that the live one stays."""
         with self._using():
             self._drop(self._reader.build)
-        logger.warning("Nothing could be indexed, so the live index was not replaced")
+        logger.warning("The new index has no records, so the live one was not replaced")
+        if self.live_is_other_format:
+            logger.warning(
+                "The live index is in the format of another version of the hub. Servers of that "
+                "version still answer from it, also from repos that are excluded by now. This "
+                "version has no index until a `refresh` finds something to index"
+            )
 
     def publish(self) -> None:
         """Make this build the live one, in one transaction, also if it has no records.
@@ -1288,8 +1333,16 @@ class PostgresIndexStore:
             logger.warning(
                 "The new index has no records, so searches answer that there is no index"
             )
+        tables = _names(build)
         with self._using() as conn:
-            for table in _names(build).values():
+            # Here and not at each delete: nobody reads a build before it is published.
+            conn.execute(
+                sql.SQL(
+                    "DELETE FROM {readme} r WHERE NOT EXISTS"
+                    " (SELECT FROM {chunk} c WHERE c.readme_id = r.readme_id)"
+                ).format(**tables)
+            )
+            for table in tables.values():
                 conn.execute(sql.SQL("VACUUM (ANALYZE) {}").format(table))
         with self._going_live() as conn:
             conn.execute(
