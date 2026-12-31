@@ -482,7 +482,7 @@ class TestReopeningIndexStore:
         from pipecat_context_hub.services.index.store import IndexStore
         from pipecat_context_hub.shared.config import StorageConfig
         from pipecat_context_hub.shared.types import IndexQuery
-        from tests.unit.test_index_store import _make_record
+        from tests.unit._records import _make_record
 
         data_dir = tmp_path / "hub"
         storage = StorageConfig(data_dir=data_dir)
@@ -500,7 +500,7 @@ class TestReopeningIndexStore:
             f"""
             from pathlib import Path
             from pipecat_context_hub.services.index.vector import VectorIndex
-            from tests.unit.test_index_store import _make_record
+            from tests.unit._records import _make_record
             index = VectorIndex(Path({str(storage.chroma_path)!r}), create=True)
             index.upsert([_make_record("new", embedding=[0.0, 1.0])])
             index.close()

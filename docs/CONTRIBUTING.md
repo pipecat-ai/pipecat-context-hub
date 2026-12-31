@@ -143,6 +143,7 @@ src/pipecat_context_hub/
 │   ├── index/
 │   │   ├── vector.py               # ChromaDB vector index
 │   │   ├── fts.py                  # SQLite FTS5 keyword index
+│   │   ├── readmes.py              # How both storages keep the README of an example once
 │   │   └── store.py                # Unified IndexStore facade
 │   └── retrieval/
 │       ├── decompose.py            # Multi-concept query decomposition

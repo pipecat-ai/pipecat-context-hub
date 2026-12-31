@@ -50,6 +50,19 @@ This changelog retains repository and Context Hub package history.
   newer Pipecat. With a version older than the indexed release, framework source stays `"unknown"`:
   the index does not know when an API was added. The next `refresh` labels the framework in an
   existing index; run `refresh --force` once to label the other repos.
+- **The README of an example is stored once**, not in every chunk of the example. In an index with
+  more repos than the defaults, that was half of the keyword database. `get_example` answers as
+  before. The next `refresh` converts an existing index; until then it works as it is.
+  - `metadata.db` does not get smaller by that: later writes use the space that is free.
+    `refresh --force --reset-index` makes a small file.
+  - `search_examples` with `tags` finds less. In the keyword half of the search, a tag also matched
+    the README of the example, even a part of a word there, such as "storage" for `rag`. It still
+    matches the other metadata of a chunk. To search for a word, put it in the query.
+  - An older version of the hub can read a converted index, but its `get_example` shows no README
+    for it. To go back to an older version for good, run its `refresh --force`, with settings that
+    name every repo in the index: it does not index the others again.
+  - An index in Postgres that an unreleased version filled is not read any more: see "Upgrading" under
+    "Keeping the index in Postgres" in `docs/configuration.md`.
 
 ### Security
 - **Ignore three `orjson` pip-audit advisories** (`CVE-2026-111182`, `CVE-2026-111189`,

@@ -160,7 +160,7 @@ def test_corrupt_graph_fails_before_initialize_or_search(
     (segment / "link_lists.bin").write_bytes(b"\0" * 2000)
     # A built index: the keyword half (opened first) is intact and populated.
     from pipecat_context_hub.services.index.fts import FTSIndex
-    from tests.unit.test_index_store import _make_records
+    from tests.unit._records import _make_records
 
     fts = FTSIndex(home / ".pipecat-context-hub" / "metadata.db", create=True)
     fts.upsert(_make_records(1))

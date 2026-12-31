@@ -22,6 +22,7 @@ import itertools
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import sys
@@ -79,14 +80,21 @@ from pipecat_context_hub.shared.types import (
     IndexResult,
     IngestResult,
 )
-from tests.unit.test_config import _REPO_ROOT, _import_script
-from tests.unit.test_example_file import FIXTURE, cut_before_nul_was_replaced, file_records
-from tests.unit.test_index_store import (
-    README_RECORDS,
-    _make_record,
-    _random_embedding,
-    assert_only_the_readme_is_left_out,
+from tests.unit._readme_cases import (
+    README_CASE_RECORDS,
+    assert_frozen_answers,
+    assert_one_record_in_memory,
+    readme_key,
 )
+from tests.unit._records import _make_record, _random_embedding, file_records
+from tests.unit.test_config import _REPO_ROOT, _import_script
+from tests.unit.test_example_file import FIXTURE, cut_before_nul_was_replaced
+from tests.unit.test_index_store import (
+    README_FILTER_READS,
+    README_RECORDS,
+    assert_only_the_lookup_by_id_has_a_readme,
+)
+from tests.unit.test_readmes import _REPOS, _SOURCES, _random_record
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -181,6 +189,82 @@ def _publish(
 
 def _ids(results: list[IndexResult]) -> list[str]:
     return [result.chunk.chunk_id for result in results]
+
+
+def _with_readme(chunk_id: str, readme: str | None, **options: Any) -> ChunkedRecord:
+    metadata = {} if readme is None else {"readme_content": readme}
+    return _make_record(chunk_id, "text", metadata=metadata, **options)
+
+
+def _readme_of(index: Any, chunk_id: str) -> str | None:
+    (found,) = _keyword(index, "", filters={"chunk_id": chunk_id})
+    return found.chunk.metadata.get("readme_content")
+
+
+def _stored_readmes(conn: Any, build: int) -> dict[str, str]:
+    """The key and text of each README that *build* holds."""
+    rows = conn.execute(f"SELECT readme_id, text_json FROM pipecat_hub.readme_{build}").fetchall()
+    for key, stored in rows:
+        text = json.loads(stored)
+        assert text and (stored, key) == (json.dumps(text), readme_key(text))
+    return {key: json.loads(stored) for key, stored in rows}
+
+
+def _readme_violations(conn: Any, build: int, *, published: bool) -> list[str]:
+    """No chunk without its README and no copy in the metadata; once *published*, also no
+    README without a chunk."""
+    keys = set(_stored_readmes(conn, build))
+    rows = conn.execute(
+        f"SELECT chunk_id, readme_id, metadata_json FROM pipecat_hub.chunk_{build}"
+    ).fetchall()
+    broken = [f"{chunk_id} has no README" for chunk_id, key, _ in rows if key and key not in keys]
+    broken += [
+        f"{chunk_id} has a copy"
+        for chunk_id, _, metadata in rows
+        if json.loads(metadata).get("readme_content") not in (None, "")
+    ]
+    if published:
+        used = {key for _, key, _ in rows}
+        broken += [f"README {key} has no chunk" for key in sorted(keys - used)]
+    return broken
+
+
+def _live(conn: Any) -> int:
+    return int(conn.execute("SELECT build FROM pipecat_hub.live").fetchone()[0])
+
+
+def _builds_with_tables(conn: Any) -> set[int]:
+    rows = conn.execute(
+        "SELECT DISTINCT split_part(tablename, '_', 2)::bigint FROM pg_tables"
+        " WHERE schemaname = 'pipecat_hub' AND tablename ~ '_[0-9]+$'"
+    ).fetchall()
+    return {build for (build,) in rows}
+
+
+def _readme_builds(conn: Any) -> set[int]:
+    rows = conn.execute(
+        "SELECT split_part(tablename, '_', 2)::bigint FROM pg_tables"
+        " WHERE schemaname = 'pipecat_hub' AND tablename ~ '^readme_[0-9]+$'"
+    ).fetchall()
+    return {build for (build,) in rows}
+
+
+def _make_format_3(conn: Any, build: int) -> None:
+    """Turn *build* into what format 3 wrote: each README in the metadata of its chunks,
+    and neither the column nor the table."""
+    rows = conn.execute(
+        f"SELECT c.id, c.metadata_json, r.text_json FROM pipecat_hub.chunk_{build} c"
+        f" JOIN pipecat_hub.readme_{build} r USING (readme_id)"
+    ).fetchall()
+    for number, metadata, stored in rows:
+        whole = json.loads(metadata) | {"readme_content": json.loads(stored)}
+        conn.execute(
+            f"UPDATE pipecat_hub.chunk_{build} SET metadata_json = %s WHERE id = %s",
+            (json.dumps(whole), number),
+        )
+    conn.execute(f"ALTER TABLE pipecat_hub.chunk_{build} DROP COLUMN readme_id")
+    conn.execute(f"DROP TABLE pipecat_hub.readme_{build}")
+    conn.execute("UPDATE pipecat_hub.build SET format = 3 WHERE id = %s", (build,))
 
 
 def _keyword(index: Any, text: str, **options: Any) -> list[IndexResult]:
@@ -353,30 +437,32 @@ class TestSameAnswersAsEmbedded:
             assert len(expected) == count
             self._assert_same(expected, _keyword(store, "", **options))
 
-    def test_without_readme(
-        self, storage: StorageConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    def test_only_the_lookup_by_id_returns_a_readme(
+        self, storage: StorageConfig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """With the same records and the same answer as in ``test_index_store``.
+        """With the same records and the same answers as in ``test_index_store``.
 
-        And no README is sent.
+        And a read by metadata filters is not sent a README.
         """
         _publish(storage, README_RECORDS)
         index = pg.PostgresServingIndex(storage)
         try:
+            assert_only_the_lookup_by_id_has_a_readme(
+                lambda query: asyncio.run(index.keyword_search(query)),
+                lambda query: asyncio.run(index.vector_search(query)),
+            )
             parsed: list[int] = []
             loads = json.loads
-
-            def search(query: IndexQuery) -> list[IndexResult]:
-                parsed.clear()
-                return asyncio.run(index.keyword_search(query))
 
             def watched(text: str) -> Any:
                 parsed.append(len(text))
                 return loads(text)
 
             monkeypatch.setattr(json, "loads", watched)
-            assert_only_the_readme_is_left_out(search)  # its last search is without the README
-            assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
+            for query in README_FILTER_READS:
+                parsed.clear()
+                asyncio.run(index.keyword_search(query))
+                assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
         finally:
             index.close()
 
@@ -417,6 +503,14 @@ class TestSameAnswersAsEmbedded:
         finally:
             index.close()
             embedded.close()
+
+    def test_get_example_answers_as_frozen(self, storage: StorageConfig) -> None:
+        _publish(storage, README_CASE_RECORDS)
+        index = pg.PostgresServingIndex(storage)
+        try:
+            assert_frozen_answers(index)
+        finally:
+            index.close()
 
     def test_many_repeated_words(self, storage: StorageConfig) -> None:
         """Each repeat was one more join of the same rows: a minute for one short query.
@@ -740,7 +834,7 @@ class TestBuilds:
             ).fetchone()
             builds = conn.execute("SELECT count(*) FROM pipecat_hub.build").fetchone()
         assert builds == (2,)  # the live one and the one before it
-        assert tables == (6,)
+        assert tables == (8,)
 
     @pytest.mark.parametrize("reset", [False, True])
     @pytest.mark.parametrize(
@@ -907,6 +1001,251 @@ class TestBuilds:
         _publish(storage, [_make_record("newer", "text")])
         with pytest.raises(IndexUnavailableError, match="replaced during this call"):
             _keyword(search, "text")
+
+    def test_random_writes_keep_every_readme(self, storage: StorageConfig, database: str) -> None:
+        """The series of ``test_readmes``; a new build where that one empties the index."""
+        rng = random.Random(1)
+        model: dict[str, ChunkedRecord] = {}
+        published = 0
+
+        def drop(matches: Callable[[ChunkedRecord], bool]) -> None:
+            for chunk_id in [k for k, v in model.items() if matches(v)]:
+                del model[chunk_id]
+
+        def keys() -> set[str]:
+            texts = (r.metadata.get("readme_content") for r in model.values())
+            return {readme_key(text) for text in texts if text}
+
+        store = pg.PostgresIndexStore(storage)
+        with psycopg.connect(database, autocommit=True) as other:
+            try:
+                for step in range(400):
+                    kind = rng.choices(
+                        ["upsert", "repo", "source", "type", "docs", "publish"],
+                        [60, 10, 15, 6, 6, 3],
+                    )[0]
+                    if kind == "upsert":
+                        batch = [_random_record(rng) for _ in range(rng.randint(1, 6))]
+                        asyncio.run(store.upsert(batch))
+                        model.update({r.chunk_id: r for r in batch})
+                    elif kind == "repo":
+                        repo = rng.choice(_REPOS[:2])
+                        assert repo
+                        asyncio.run(store.delete_by_repo(repo))
+                        drop(lambda r: r.repo == repo)
+                    elif kind == "source":
+                        source = rng.choice(_SOURCES)
+                        asyncio.run(store.delete_by_source(source))
+                        drop(lambda r: r.source_url == source)
+                    elif kind == "type":
+                        content_type = rng.choice(["code", "doc"])
+                        asyncio.run(store.delete_by_content_type(content_type))
+                        drop(lambda r: r.content_type == content_type)
+                    elif kind == "docs":
+                        asyncio.run(store.delete_by_content_type("doc", without_repo=True))
+                        drop(lambda r: r.content_type == "doc" and r.repo is None)
+                    else:
+                        store.publish()
+                        store.close()
+                        live = _live(other)
+                        assert _readme_violations(other, live, published=True) == [], step
+                        assert set(_stored_readmes(other, live)) == keys(), step
+                        published += 1
+                        store = pg.PostgresIndexStore(storage)
+
+                    build = store._reader.build
+                    assert _readme_violations(other, build, published=False) == [], (step, kind)
+                    assert keys() <= set(_stored_readmes(other, build)), (step, kind)
+                    for chunk_id, record in model.items():
+                        (found,) = _keyword(store, "", filters={"chunk_id": chunk_id})
+                        assert found.chunk.metadata == record.metadata, (step, kind, chunk_id)
+                store.publish()
+                live = _live(other)
+                assert _readme_violations(other, live, published=True) == []
+                assert set(_stored_readmes(other, live)) == keys()
+            finally:
+                store.close()
+        assert published > 3
+
+    def test_a_write_holds_the_metadata_of_one_record_at_a_time(
+        self, storage: StorageConfig
+    ) -> None:
+        store = pg.PostgresIndexStore(storage)
+        try:
+            assert_one_record_in_memory(lambda records: lambda: store._upsert(records))
+        finally:
+            store.close()
+
+    def test_a_failed_write_adds_neither_chunk_nor_readme(
+        self, storage: StorageConfig, database: str
+    ) -> None:
+        _publish(storage, [_with_readme("a", "old")])
+        store = pg.PostgresIndexStore(storage)
+        build = store._reader.build
+        with psycopg.connect(database, autocommit=True) as other:
+            other.execute(
+                "CREATE FUNCTION pipecat_hub.boom() RETURNS trigger LANGUAGE plpgsql AS"
+                " $$ BEGIN RAISE check_violation; END $$"
+            )
+            other.execute(
+                f"CREATE TRIGGER boom BEFORE INSERT ON pipecat_hub.chunk_{build} FOR EACH ROW"
+                " WHEN (new.chunk_id = 'bad') EXECUTE FUNCTION pipecat_hub.boom()"
+            )
+
+            def dump() -> list[Any]:
+                return [
+                    other.execute(f"SELECT * FROM pipecat_hub.{t}_{build} ORDER BY 1").fetchall()
+                    for t in ("chunk", "readme")
+                ]
+
+            before = dump()
+            try:
+                with pytest.raises(psycopg.IntegrityError):
+                    asyncio.run(
+                        store.upsert([_with_readme("a", "new"), _with_readme("bad", "other")])
+                    )
+                assert dump() == before
+            finally:
+                store.close()
+
+    def test_a_copied_build_needs_no_older_one(
+        self, storage: StorageConfig, serving: Any, database: str
+    ) -> None:
+        _publish(storage, README_CASE_RECORDS)
+        with psycopg.connect(database, autocommit=True) as conn:
+            first = _live(conn)
+            for i in range(3):
+                _publish(storage, [_make_record(f"more{i}", "text")])
+            assert first not in _builds_with_tables(conn)
+            assert _readme_violations(conn, _live(conn), published=True) == []
+        assert_frozen_answers(serving())
+
+    @pytest.mark.parametrize("swept", [False, True])
+    def test_restore_brings_the_readmes_of_a_source(
+        self, storage: StorageConfig, serving: Any, database: str, swept: bool
+    ) -> None:
+        """*swept*: the build no longer has the README that only this source used. The one
+        that another repo uses is there in both cases."""
+        readmes = {"a1": "only a", "a2": "shared", "a3": None, "b1": "shared"}
+        records = [
+            _with_readme(chunk_id, readme, repo=f"org/{chunk_id[0]}")
+            for chunk_id, readme in readmes.items()
+        ]
+        _publish(storage, records, {"repo:org/a:commit_sha": "s"})
+        store = pg.PostgresIndexStore(storage)
+        build = store._reader.build
+        with psycopg.connect(database, autocommit=True) as conn:
+            try:
+                asyncio.run(store.delete_by_repo("org/a"))
+                asyncio.run(store.upsert([_with_readme("a1", "newer", repo="org/a")]))
+                if swept:
+                    conn.execute(
+                        f"DELETE FROM pipecat_hub.readme_{build} r WHERE NOT EXISTS (SELECT FROM"
+                        f" pipecat_hub.chunk_{build} c WHERE c.readme_id = r.readme_id)"
+                    )
+                    assert set(_stored_readmes(conn, build).values()) == {"shared", "newer"}
+                store.restore("org/a", ["repo:org/a:commit_sha"], from_live=True)
+                assert _readme_violations(conn, build, published=False) == []
+                assert {k: _readme_of(store, k) for k in readmes} == readmes
+                store.publish()
+            finally:
+                store.close()
+            assert _readme_violations(conn, build, published=True) == []
+            assert set(_stored_readmes(conn, build).values()) == {"only a", "shared"}
+        index = serving()
+        assert {k: _readme_of(index, k) for k in readmes} == readmes
+
+    def test_a_call_gets_the_readme_of_its_build(
+        self, storage: StorageConfig, serving: Any
+    ) -> None:
+        _publish(storage, [_with_readme("a", "old")])
+        index = serving()
+        call = index.snapshot()
+        assert _ids(_keyword(call, "text")) == ["a"]
+        _publish(storage, [_with_readme("a", "new")])
+        assert _readme_of(call, "a") == "old"
+        assert _readme_of(index, "a") == "new"
+
+    def test_a_tag_that_only_the_readme_names_is_not_found(
+        self, storage: StorageConfig, serving: Any
+    ) -> None:
+        _publish(
+            storage,
+            [
+                _make_record(
+                    chunk_id,
+                    "pipecat bot",
+                    metadata={"readme_content": readme, "capability_tags": [tag]},
+                )
+                for chunk_id, readme, tag in (
+                    ("readme-only", "Uses webrtc.", "tts"),
+                    ("tagged", "Plain.", "webrtc"),
+                )
+            ],
+        )
+        index = serving()
+        for tags in (["webrtc"], "webrtc"):
+            options: dict[str, Any] = {"filters": {"capability_tags": tags}}
+            assert _ids(_keyword(index, "pipecat", **options)) == ["tagged"]
+            assert _ids(_keyword(index, "", filter_only=True, **options)) == ["tagged"]
+            assert _ids(_vector(index, 0, **options)) == ["tagged"]
+
+    def test_dropped_builds_leave_no_readme_table(
+        self, storage: StorageConfig, database: str
+    ) -> None:
+        for i in range(4):
+            _publish(storage, [_with_readme(f"r{i}", f"readme {i}")])
+        with psycopg.connect(database, autocommit=True) as conn:
+            kept = _readme_builds(conn)
+            assert len(kept) == 2 and _live(conn) in kept
+            left = pg.PostgresIndexStore(storage)
+            unfinished = left._reader.build
+            left.close()
+            assert _readme_builds(conn) == kept | {unfinished}
+            store = pg.PostgresIndexStore(storage)
+            assert _readme_builds(conn) == kept | {store._reader.build}
+            store.discard()
+            store.close()
+            assert _readme_builds(conn) == kept
+
+    def test_an_upgrade_from_format_3(
+        self,
+        storage: StorageConfig,
+        serving: Any,
+        database: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """What a server of each format answers before, during and after the refresh."""
+        _publish(storage, [_with_readme("old", "readme")])
+
+        def answers(version: int) -> list[str] | None:
+            with monkeypatch.context() as patched:
+                patched.setattr(pg, "_FORMAT", version)
+                index = serving()
+                reason = index.unavailable_reason()
+                if reason is not None:
+                    assert "holds no index yet" in reason and "refresh" in reason
+                    return None
+                return _ids(_keyword(index, "text"))
+
+        with psycopg.connect(database, autocommit=True) as conn:
+            old = _live(conn)
+            _make_format_3(conn, old)
+            assert (answers(3), answers(4)) == (["old"], None)
+            store = pg.PostgresIndexStore(storage)
+            try:
+                assert store.get_index_stats()["total"] == 0
+                assert store.get_all_metadata() == {}
+                asyncio.run(store.upsert([_with_readme("new", "readme")]))
+                assert (answers(3), answers(4)) == (["old"], None)
+                store.publish()
+            finally:
+                store.close()
+            assert (answers(3), answers(4)) == (None, ["new"])
+            for i in range(2):
+                _publish(storage, [_make_record(f"later{i}", "text")])
+            assert old not in _builds_with_tables(conn)
+            assert _readme_violations(conn, _live(conn), published=True) == []
 
     def test_second_refresh_is_refused(self, storage: StorageConfig, monkeypatch: Any) -> None:
         store = pg.PostgresIndexStore(storage)
@@ -2106,6 +2445,8 @@ class _World:
                 content_type="doc" if source == _DOCS or i == 1 else "code",
                 repo=None if source == _DOCS else source,
                 embedding=_random_embedding(i),
+                # One that all sources and revisions share, one of this revision, and none.
+                metadata={"readme_content": ("shared", f"{source} {revision}", None)[i]},
             )
             for i in range(3)
         ]
@@ -2168,7 +2509,7 @@ class _World:
             " WHERE schemaname = 'pipecat_hub' AND tablename ~ '_[0-9]+$' GROUP BY 1"
         ).fetchall()
         rows = self.admin.execute("SELECT id FROM pipecat_hub.build").fetchall()
-        assert {count for _, count in tables} == {3}
+        assert {count for _, count in tables} == {4}
         assert {build for build, _ in tables} == {build for (build,) in rows}
         return {build for build, _ in tables}
 
@@ -2194,6 +2535,11 @@ class _World:
             f" WHERE id NOT IN (SELECT id FROM pipecat_hub.chunk_{build})"
         ).fetchone()
         assert orphans == (0,) and all(None not in record for record in records)
+        readmes = _stored_readmes(self.admin, build)
+        keys = dict(
+            self.admin.execute(f"SELECT id, readme_id FROM pipecat_hub.chunk_{build}").fetchall()
+        )
+        records = [(*r, None if keys[r[0]] is None else readmes[keys[r[0]]]) for r in records]
         metadata = dict(
             self.admin.execute(
                 "SELECT key, value FROM pipecat_hub.metadata WHERE build = %s"
@@ -2211,6 +2557,7 @@ class _World:
         framework that is not there.
         """
         records, metadata = self.dump()
+        assert _readme_violations(self.admin, self.live(), published=True) == []
         types = Counter(record[4] for record in records)
         assert json.loads(metadata["content_type_counts"]) == types
         markers = {key: value for key, value in metadata.items() if key.startswith("repo:")}
@@ -2223,6 +2570,9 @@ class _World:
             contents = [record[2] for record in records if record[1] == source]
             revision = contents[0].split()[0]
             assert sorted(contents) == [r.content for r in self.records(source, revision)]
+            assert {r[2]: r[-1] for r in records if r[1] == source} == {
+                r.content: r.metadata["readme_content"] for r in self.records(source, revision)
+            }
             found[source] = revision
             if source != _DOCS:
                 assert markers.pop(f"repo:{source}:commit_sha") == revision
@@ -2467,8 +2817,9 @@ class TestWhatARefreshPublishes:
         had_docs: bool,
         docs_work: bool,
     ) -> None:
-        """It goes live like any other, and searches then say that there is no index. Only
-        after a reset, the live one stays if the new one lacks what this run failed to index."""
+        """It goes live like any other, and searches then say that there is no index. A
+        live one of the same format stays only after a reset, if the new one lacks what this run
+        failed to index."""
 
         def expected(before: dict[str, str], reset: bool) -> tuple[dict[str, str], bool]:
             """What is live after a refresh, and whether that is the build from before."""
@@ -2587,6 +2938,77 @@ class TestWhatARefreshPublishes:
         world.online, world.failing = {_REPO: _NEW}, {_REPO: "empty"}
         assert world.refresh("--reset-index").exit_code == 0
         assert world.published() == {_REPO: _EMPTY}
+
+    @pytest.mark.parametrize("reset", [False, True])
+    @pytest.mark.parametrize("why", ["fetch", "ingest"])
+    def test_a_source_that_fails_on_the_first_refresh_of_format_4(
+        self, world: _World, why: str, reset: bool
+    ) -> None:
+        """Nothing is taken from a build of format 3, so the source is missing."""
+        world.start(_REPO, _DOCS)
+        old = world.live()
+        _make_format_3(world.admin, old)
+        world.online = {_DOCS: _NEW} | ({_REPO: _NEW} if why == "ingest" else {})
+        world.failing = {_REPO: why}
+        result = world.refresh(*["--reset-index"] * reset)
+        assert result.exit_code == 0, result.output
+        assert world.live() != old
+        assert world.published() == {_DOCS: _NEW}
+
+    @pytest.mark.parametrize("format_3", [False, True])
+    def test_a_repo_that_is_not_configured_never_goes_without_a_word(
+        self, world: _World, format_3: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """It stays without `--prune`, but nothing can be copied from a build of format 3."""
+        other = "someone/else"
+        world.start(_REPO, other, _DOCS)
+        if format_3:
+            _make_format_3(world.admin, world.live())
+        world.configure(_REPO)
+        world.online = dict.fromkeys((_REPO, _DOCS), _NEW)
+        caplog.clear()
+        assert world.refresh().exit_code == 0
+        assert world.published() == world.online | ({} if format_3 else {other: _OLD})
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        about_format = [text for text in warnings if "in the format of another version" in text]
+        assert len(about_format) == format_3
+        assert all("not configured in this run will be missing" in text for text in about_format)
+        assert any(other in text for text in warnings) != format_3
+
+    @pytest.mark.parametrize("reset", [False, True])
+    @pytest.mark.parametrize("why", ["fetch", "ingest", "empty", "excluded"])
+    def test_an_empty_build_never_replaces_format_3(
+        self, world: _World, why: str, reset: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """*why*: what becomes of the repo. The docs cannot be fetched in any case."""
+        world.start(_REPO, _DOCS)
+        old = world.live()
+        _make_format_3(world.admin, old)
+
+        def held() -> list[Any]:
+            return [
+                world.admin.execute(f"SELECT * FROM pipecat_hub.{t}_{old} ORDER BY 1, 2").fetchall()
+                for t in ("chunk", "vec", "post")
+            ]
+
+        before = held()
+        world.online = {} if why == "fetch" else {_REPO: _NEW}
+        world.failing = {_REPO: why}
+        if why == "excluded":
+            world.configure(_REPO, excluded=_REPO)
+        result = world.refresh(*["--reset-index"] * reset)
+        assert result.exit_code == 0, result.output
+        # docs/configuration.md, "Upgrading", quotes this one.
+        assert "The new index has no records, so the live one was not replaced" in caplog.text
+        assert "Servers of that version still answer from it" in caplog.text
+        assert world.live() == old and held() == before
+        assert _builds_with_tables(world.admin) == {old}
+        assert world.admin.execute("SELECT id FROM pipecat_hub.build").fetchall() == [(old,)]
+
+        world.configure(_REPO)
+        world.online, world.failing = dict.fromkeys((_REPO, _DOCS), _NEW), {}
+        assert world.refresh().exit_code == 0
+        assert world.published() == world.online
 
     @pytest.mark.parametrize(
         ("tool", "arguments"),

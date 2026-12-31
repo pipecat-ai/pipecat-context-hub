@@ -57,7 +57,11 @@ class IndexReader(Protocol):
         ...
 
     async def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
-        """Return results ranked by FTS5 keyword relevance."""
+        """Return results ranked by FTS5 keyword relevance.
+
+        Only a lookup by ``chunk_id`` returns ``readme_content`` in the metadata of its
+        record. Every other read leaves the key out.
+        """
         ...
 
     def snapshot(self) -> IndexReader:

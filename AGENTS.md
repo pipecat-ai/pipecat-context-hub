@@ -162,6 +162,16 @@ A change to the filters, tokenizer or scoring in `fts.py` or `vector.py` needs t
 `source_url` is in neither, because `IndexQuery` allows it only with `filter_only`).
 A change to its tables, or to what they hold, needs a new `_FORMAT`.
 
+An example README is stored once, in a table of its own, in both storages. The ingesters still put it
+into `readme_content` of every chunk's metadata, and the storage takes it out: `readmes.py` alone
+decides the key and the stored form. Only a lookup by `chunk_id` returns it. At every commit, each
+`readme_id` has its README, and each README has a chunk that refers to it (in Postgres the second
+holds once a build is published). So a new write writes the README first, and a new delete in
+`fts.py` runs `_SWEEP_READMES_SQL` in its transaction; `upsert` does so only if a row lost its README.
+The one exception: a hub before 0.11.0 that writes to a converted file can leave a README that no
+chunk refers to, until the next delete or `convert_readmes`. That method is for indexes that such a
+hub wrote, and `refresh` calls it at every open.
+
 Four rules, each enforced in one place:
 
 - What a Postgres build may publish: `cli.py`'s `_settle_sources`, just before `publish()`. Every
@@ -170,10 +180,10 @@ Four rules, each enforced in one place:
   `_repo_version_key` are the framework's), and none is excluded. An interrupted refresh is dropped,
   never continued. An error, not a count, says that an ingest failed, so an ingester reports every
   file that it cannot read and every directory that it cannot list, and the docs crawler a text
-  without a page. An empty build goes live too, unless `_only_failures_emptied`, right after it,
-  finds that only failures made it empty; `PostgresServingIndex._latest_reader` alone says that a
-  build without records is no index. An error handler around an index write must let
-  `FatalIndexError` through.
+  without a page. An empty build goes live too, unless `_keep_live_index`, right after it, finds
+  that only failures made it empty or that the live build has another `_FORMAT`;
+  `PostgresServingIndex._latest_reader` alone says that a build without records is no index. An
+  error handler around an index write must let `FatalIndexError` through.
 - One tool call reads one build: `PostgresServingIndex.one_call`, around the whole call in
   `create_server`. Reads whose results are combined go in `one_state`, which also fails when a
   caller swallowed the refusal of one of them (`indexed_repos` does). The deprecation map is loaded for the build that the call reads, never cached
@@ -277,7 +287,7 @@ src/pipecat_context_hub/
 │   ├── embedding.py          # EmbeddingService
 │   ├── onnx_backend.py       # ONNX Runtime inference (bi-encoder + cross-encoder); repo-id resolution, cache probe
 │   ├── ingest/               # Docs crawler, GitHub ingester, Python AST, TS tree-sitter, taxonomy, pipecat_versions (which Pipecat version the code of a repo is for: the one rule of both ingesters, and the release that `refresh` stamps), deprecation map
-│   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, postgres (both halves in Postgres, imported only when `PIPECAT_HUB_DATABASE_URL` is set: PostgresIndexStore writes a separate build and `publish()` makes it live, PostgresServingIndex reads the live build, one for each tool call; the build's metadata names its deprecation map, `StorageConfig.deprecation_map_for`), reopening (open_serving_index / open_index_for_reading: pick the storage for serve / for the CLI and dashboard scripts; open_ready_index_store: the one reader open for serve + CLI; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
+│   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, readmes (split_readme / different_readmes / restore_readme: the one key and stored form of a README, for both storages), postgres (both halves in Postgres, imported only when `PIPECAT_HUB_DATABASE_URL` is set: PostgresIndexStore writes a separate build and `publish()` makes it live, PostgresServingIndex reads the live build, one for each tool call; the build's metadata names its deprecation map, `StorageConfig.deprecation_map_for`), reopening (open_serving_index / open_index_for_reading: pick the storage for serve / for the CLI and dashboard scripts; open_ready_index_store: the one reader open for serve + CLI; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
 │   └── retrieval/            # HybridRetriever, decompose, rerank, rerank_window (best_window: the one choice of the text that the cross-encoder scores), example_file (what get_example returns of a file: the lines around the match, and the one size limit of its answer), evidence
 └── server/
     ├── main.py               # MCP server setup (_SERVER_VERSION here; INSTRUCTIONS_CLIENT_WINDOW / INSTRUCTIONS_TRUST_PHRASES guard the 4096-char instructions window)

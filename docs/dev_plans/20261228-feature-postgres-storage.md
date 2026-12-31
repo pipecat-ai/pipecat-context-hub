@@ -35,8 +35,9 @@ shared hub is hosted are not.
 
 ## Design
 
-- **A build for each refresh.** `chunk_<n>` (text and metadata), `vec_<n>` (vectors) and
-  `post_<n>` (words with positions) hold one complete index. A refresh first drops every
+- **A build for each refresh.** `chunk_<n>` (text and metadata), `vec_<n>` (vectors),
+  `post_<n>` (words with positions) and `readme_<n>` (the README of each example, once) hold one
+  complete index. A refresh first drops every
   build but the live one and the one before it, so that whatever an interrupted one left, published
   or not, never takes the space that the copy needs. Then it copies the live build,
   changes the copy and publishes it by updating one row (`live`) in one transaction. The
@@ -77,12 +78,15 @@ shared hub is hosted are not.
   that failed, never with half of one, and the exit code is the usual one. A later plain `refresh`
   fetches them (owner's decision, 2026-12-28).
 - **An empty build** goes live like every other. Readers treat it as no index, with the same
-  message and exit code, and the next refresh starts from it. There is one exception, decided right
-  after the sources are settled (`_only_failures_emptied`): the live index stays, and the empty
-  build is dropped, if the live one has records of a source that is still wanted and that this
-  refresh failed to complete. This happens only with `--reset-index`, because otherwise such a
-  source is taken back from the live build. A source that never was in the index, or that is
-  excluded or pruned by now, keeps nothing alive.
+  message and exit code, and the next refresh starts from it. There are two exceptions, decided
+  right after the sources are settled (`_keep_live_index`). In both, the live index stays, and the
+  empty build is dropped:
+  - The live build has another format, for whatever reason the new one is empty, and also without
+    `--reset-index`. Nothing can be taken back from it, and servers of its version still read it.
+  - The live build has records of a source that is still wanted and that this refresh failed to
+    complete. This happens only with `--reset-index`, because otherwise such a source is taken
+    back from the live build. A source that never was in the index, or that is excluded or pruned
+    by now, keeps nothing alive.
 - **The reader** (`PostgresServingIndex`) looks up the live build once for each tool call and
   stays on it, for the deprecation map too. It needs neither the refresh lock nor reopening. A
   one-shot command and an export stay on one build for all their reads.

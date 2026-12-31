@@ -250,9 +250,10 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
     This is the one rule for what a refresh may publish, so it runs just before
     ``publish``. No revision that policy excludes is in either of the first two states.
 
-    The build began as a copy of the live one, or empty after ``--reset-index``, which also
-    leaves nothing to go back to. A repo is incomplete while it has its delete-pending
-    flag, set before anything of it is deleted and cleared after an ingest without errors.
+    The build began as a copy of the live one, or empty after ``--reset-index`` or beside a
+    live one of another format. Then there is nothing to go back to. A repo is incomplete
+    while it has its delete-pending flag, set before anything of it is deleted and cleared
+    after an ingest without errors.
     The docs have no marker from then until such an ingest. So only an error makes a source
     incomplete, never a count: a repo that has become empty is complete.
     """
@@ -294,17 +295,22 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
             store.set_metadata(flags[-1], "1")
 
 
-def _only_failures_emptied(config: HubConfig, store: PostgresIndexStore) -> bool:
-    """Whether a settled build has no records because this run failed, so that the live
-    index must stay.
+def _keep_live_index(config: HubConfig, store: PostgresIndexStore) -> bool:
+    """Whether the live index stays, because the settled build has no records and must not
+    replace it.
 
-    That is so if the live index has records of a source that is still wanted, and that this
-    run did not complete. It happens only after ``--reset-index``, because otherwise such a
-    source went back to its live state. A source that failed but has no records there, or
-    that is excluded or no longer configured by now, keeps nothing alive.
+    An empty build never replaces a live one of another format, for whatever reason it is
+    empty: it could copy nothing from that one, which servers of its version still read.
+
+    Otherwise the live index stays only if it has records of a source that is still wanted,
+    and that this run did not complete. That happens only after ``--reset-index``, because
+    otherwise such a source went back to its live state. A source that failed but has no
+    records there, or that is excluded or no longer configured by now, keeps nothing alive.
     """
     if store.get_index_stats()["total"]:
         return False
+    if store.live_is_other_format:
+        return True
     counts, live = store.live_sources()
     metadata = store.get_all_metadata()
     for source in counts:
@@ -1663,8 +1669,8 @@ def refresh(
 
     if reset_index and config.storage.database_url is not None:
         # The new build replaces the live one even if it lacks sources that failed, unless
-        # failures left it empty; a later plain `refresh` fetches them. The data dir may
-        # also hold an embedded index, which is not this one.
+        # it is empty and `_keep_live_index` says no; a later plain `refresh` fetches them.
+        # The data dir may also hold an embedded index, which is not this one.
         logger.warning(
             "Rebuilding the index from nothing; the live one stays in use until this refresh ends"
         )
@@ -2526,7 +2532,7 @@ def refresh(
             _settle_sources(config, postgres)
             by_type = postgres.get_index_stats()["counts_by_type"]
             postgres.set_metadata("content_type_counts", json.dumps(by_type))
-        if postgres is not None and _only_failures_emptied(config, postgres):
+        if postgres is not None and _keep_live_index(config, postgres):
             postgres.discard()
         else:
             index_store.publish()

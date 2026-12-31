@@ -1,13 +1,13 @@
 # Task: `get_example` returns the whole file
 
-**Status**: In Review
+**Status**: Completed
 **Component**: services/retrieval
 **Plan format**: 2
 **Assigned to**: vr000m
 **Priority**: High
 **Branch**: fix/get-example-full-file
 **Created**: 2026-12-30
-**Completed**: YYYY-MM-DD (fill when done)
+**Completed**: 2026-12-31
 
 ## Objective
 

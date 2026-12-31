@@ -1,13 +1,13 @@
 # Task: Rerank the best-matching window of each chunk
 
-**Status**: In Review
+**Status**: Completed
 **Component**: services/retrieval (reranker)
 **Plan format**: 2
 **Assigned to**: Claude
 **Priority**: High
 **Branch**: feature/rerank-best-window
 **Created**: 2026-12-27
-**Completed**: YYYY-MM-DD (fill when done)
+**Completed**: 2026-12-29
 **Review Gates**: full
 
 ## Objective

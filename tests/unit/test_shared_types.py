@@ -133,25 +133,13 @@ class TestIndexQuery:
 
     @pytest.mark.parametrize("chunk_id", [{}, {"chunk_id": "a"}])
     @pytest.mark.parametrize("filter_only", [False, True])
-    @pytest.mark.parametrize(
-        ("source_url", "without_readme"),
-        [({}, False), ({"source_url": "u"}, False), ({}, True), ({"source_url": "u"}, True)],
-    )
+    @pytest.mark.parametrize("source_url", [{}, {"source_url": "u"}])
     def test_an_option_that_would_be_ignored_is_refused(
-        self,
-        chunk_id: dict[str, str],
-        filter_only: bool,
-        source_url: dict[str, str],
-        without_readme: bool,
+        self, chunk_id: dict[str, str], filter_only: bool, source_url: dict[str, str]
     ):
-        """Only a read by metadata filters knows ``source_url`` and ``without_readme``."""
-        query = {
-            "query_text": "x",
-            "filters": chunk_id | source_url,
-            "filter_only": filter_only,
-            "without_readme": without_readme,
-        }
-        if (source_url or without_readme) and (chunk_id or not filter_only):
+        """Only a read by metadata filters knows ``source_url``."""
+        query = {"query_text": "x", "filters": chunk_id | source_url, "filter_only": filter_only}
+        if source_url and (chunk_id or not filter_only):
             with pytest.raises(ValueError, match="only with filter_only and without chunk_id"):
                 IndexQuery.model_validate(query)
         else:

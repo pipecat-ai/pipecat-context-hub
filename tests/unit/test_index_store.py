@@ -6,72 +6,29 @@ import asyncio
 import contextlib
 import inspect
 import json
-import random
 import re
 import sqlite3
 import tracemalloc
 from collections.abc import Callable, Generator
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 
+from pipecat_context_hub.services.index.errors import CorruptKeywordIndexError
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.index.vector import _CHROMA_BATCH_SIZE, VectorIndex
 from pipecat_context_hub.shared.config import StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult
-
-EMBEDDING_DIM = 384
-
-
-def _random_embedding(seed: int = 0) -> list[float]:
-    """Generate a deterministic pseudo-random embedding vector."""
-    rng = random.Random(seed)
-    return [rng.gauss(0, 1) for _ in range(EMBEDDING_DIM)]
-
-
-def _make_record(
-    chunk_id: str = "chunk-1",
-    content: str = "Pipecat is a framework for building voice agents.",
-    content_type: Literal["doc", "code", "readme", "source"] = "doc",
-    source_url: str = "https://docs.pipecat.ai/intro",
-    repo: str | None = "pipecat-ai/pipecat",
-    path: str = "/docs/intro.md",
-    embedding: list[float] | None = None,
-    metadata: dict[str, Any] | None = None,
-) -> ChunkedRecord:
-    if embedding is None:
-        embedding = _random_embedding(hash(chunk_id) % 10000)
-    return ChunkedRecord(
-        chunk_id=chunk_id,
-        content=content,
-        content_type=content_type,
-        source_url=source_url,
-        repo=repo,
-        path=path,
-        indexed_at=datetime.now(tz=UTC),
-        embedding=embedding,
-        metadata=metadata or {},
-    )
-
-
-def _make_records(
-    count: int, source_url: str = "https://docs.pipecat.ai/intro"
-) -> list[ChunkedRecord]:
-    """Create multiple unique records."""
-    return [
-        _make_record(
-            chunk_id=f"chunk-{i}",
-            content=f"Content for chunk {i} about pipecat voice agents.",
-            source_url=source_url,
-            path=f"/docs/page{i}.md",
-            embedding=_random_embedding(i),
-        )
-        for i in range(count)
-    ]
+from tests.unit._readme_cases import (
+    assert_readme_invariant,
+    dump_index,
+    old_hub_upsert,
+    readme_copies,
+)
+from tests.unit._records import _make_record, _make_records, _random_embedding
 
 
 def _docs_site_and_readme_fallback() -> list[ChunkedRecord]:
@@ -622,15 +579,46 @@ README_RECORDS = [
 ]
 
 
-def assert_only_the_readme_is_left_out(search: Callable[[IndexQuery], list[IndexResult]]) -> None:
-    """``without_readme`` changes nothing else in the answer."""
-    filters = {"source_url": "https://example.com/readme"}
-    query = IndexQuery(query_text="", filters=filters, filter_only=True, limit=100)
-    expected = search(query)
-    assert [r.chunk.metadata for r in expected] == [r.metadata for r in README_RECORDS]
-    for result in expected:
-        result.chunk.metadata.pop(_README, None)
-    assert search(query.model_copy(update={"without_readme": True})) == expected
+_README_URL = "https://example.com/readme"
+# Every read by metadata filters alone: of a file, of a page by its path, and of a type.
+README_FILTER_READS = [
+    IndexQuery(query_text="", filters=filters, filter_only=True, limit=100)
+    for filters in ({"source_url": _README_URL}, {"path": "/docs/"}, {"content_type": "doc"})
+]
+
+
+def assert_only_the_lookup_by_id_has_a_readme(
+    keyword_search: Callable[[IndexQuery], list[IndexResult]],
+    vector_search: Callable[[IndexQuery], list[IndexResult]],
+) -> None:
+    """Over an index that holds ``README_RECORDS``."""
+    without: list[ChunkedRecord] = []
+    for record in README_RECORDS:
+        for filter_only in (False, True):
+            query = IndexQuery(
+                query_text="", filters={"chunk_id": record.chunk_id}, filter_only=filter_only
+            )
+            (found,) = keyword_search(query)
+            assert (found.chunk.metadata, found.score) == (record.metadata, 1.0)
+        metadata = {k: v for k, v in found.chunk.metadata.items() if k != _README}
+        without.append(found.chunk.model_copy(update={"metadata": metadata}))
+
+    for query in README_FILTER_READS:
+        got = keyword_search(query)
+        assert [result.chunk for result in got] == without, query.filters
+        assert {result.score for result in got} == {1.0}
+
+    # The records have the same text, so their scores tie and their order says nothing.
+    ranked = keyword_search(IndexQuery(query_text="pipecat", limit=100))
+    assert sorted((r.chunk for r in ranked), key=lambda c: c.chunk_id) == sorted(
+        without, key=lambda c: c.chunk_id
+    )
+    assert len({r.score for r in ranked}) == 1 and ranked[0].score > 0
+
+    query = IndexQuery(query_text="q", query_embedding=_random_embedding(), limit=100)
+    nearest = vector_search(query)
+    assert {r.chunk.chunk_id for r in nearest} == {r.chunk_id for r in README_RECORDS}
+    assert not any(_README in r.chunk.metadata for r in nearest)
 
 
 def _fts_row(chunk_id: str, content: str = "old") -> ChunkedRecord:
@@ -644,6 +632,7 @@ _OLD, _ZERO = {"a": "old", "b": "old"}, {"a": "0", "b": "0"}
 FTS_WRITES: dict[str, tuple[Callable[[FTSIndex], object], dict[str, str], dict[str, str]]] = {
     "clear": (lambda i: i.clear(), {}, _ZERO),
     "clear_metadata": (lambda i: i.clear_metadata(), _OLD, {}),
+    "convert_readmes": (lambda i: i.convert_readmes(), _OLD, _ZERO),
     "upsert": (
         lambda i: i.upsert([_fts_row("a", "new"), _fts_row("b", "new")]),
         {"a": "new", "b": "new"},
@@ -727,6 +716,12 @@ class TestFTSIndex:
         write, chunks, metadata = FTS_WRITES[call]
         fts_index.upsert([_fts_row("a"), _fts_row("b")])
         fts_index.set_metadata_batch({"a": "0", "b": "0"})
+        # Rows as an older hub writes them, so that there is something to convert.
+        path = fts_index._sqlite_path
+        old_hub_upsert(
+            path,
+            [_fts_row(key).model_copy(update={"metadata": {_README: key}}) for key in "ab"],
+        )
         conn = fts_index._conn
         other = sqlite3.connect(fts_index._sqlite_path, timeout=0)
 
@@ -738,11 +733,11 @@ class TestFTSIndex:
                 assert found == {key for key, text in texts.items() if text == word}
             return texts, dict(other.execute("SELECT key, value FROM index_metadata"))
 
-        before = stored()
+        before, rows_before = stored(), dump_index(path)
         assert before == ({"a": "old", "b": "old"}, {"a": "0", "b": "0"})
         if failure == "statement":  # at the row "b", which comes after another one
             for table, key in (("chunks", "chunk_id"), ("index_metadata", "key")):
-                for event, row in (("INSERT", "new"), ("DELETE", "old")):
+                for event, row in (("INSERT", "new"), ("DELETE", "old"), ("UPDATE", "old")):
                     conn.execute(
                         f"CREATE TEMP TRIGGER no_{event}_{table} BEFORE {event} ON main.{table}"
                         f" WHEN {row}.{key} = 'b' BEGIN SELECT RAISE(ABORT, 'refused'); END"
@@ -755,11 +750,19 @@ class TestFTSIndex:
                     else sqlite3.SQLITE_OK
                 )
             )
-        with pytest.raises(sqlite3.Error) if failure else contextlib.nullcontext():
+        # The conversion says of an error that is not of the moment that the file is unusable.
+        error = (sqlite3.Error, CorruptKeywordIndexError)
+        with pytest.raises(error) if failure else contextlib.nullcontext():
             write(fts_index)
         conn.set_authorizer(None)
         after = before if failure else (chunks, metadata)
         assert stored() == after
+        if failure:
+            assert dump_index(path) == rows_before
+        else:
+            assert_readme_invariant(path)
+            if call == "convert_readmes":
+                assert readme_copies(path) == []
         assert not conn.in_transaction
         other.execute("BEGIN IMMEDIATE")  # no lock is left either
         other.rollback()
@@ -941,9 +944,15 @@ class TestFTSIndex:
         )
         assert [r.chunk.chunk_id for r in fts_index.search(query)] == ["a.ts"]
 
-    def test_without_readme(self, fts_index: FTSIndex):
-        fts_index.upsert(README_RECORDS)
-        assert_only_the_readme_is_left_out(fts_index.search)
+    def test_only_the_lookup_by_id_returns_a_readme(self, tmp_path: Path):
+        store = IndexStore(StorageConfig(data_dir=tmp_path / "both"), create=True)
+        try:
+            asyncio.run(store.upsert(README_RECORDS))
+            assert_only_the_lookup_by_id_has_a_readme(
+                store.keyword_search_sync, store.vector_search_sync
+            )
+        finally:
+            store.close()
 
     @pytest.mark.parametrize("rows", [1, 40])
     @pytest.mark.parametrize(
@@ -951,9 +960,8 @@ class TestFTSIndex:
         [{"a": 1, _README: "# line\n" * 9000}, {"a": 1}, {}],
         ids=["readme", "none", "{}"],
     )
-    @pytest.mark.parametrize("without_readme", [True, False])
     def test_filter_only_reads_row_by_row(
-        self, fts_index: FTSIndex, without_readme: bool, metadata: dict[str, Any], rows: int
+        self, fts_index: FTSIndex, metadata: dict[str, Any], rows: int
     ):
         """The memory for what is not returned does not grow with the number of rows."""
         fts_index.upsert(
@@ -967,20 +975,14 @@ class TestFTSIndex:
                 else sqlite3.SQLITE_OK
             )
         )
-        query = IndexQuery(
-            query_text="",
-            filters={"source_url": "u"},
-            filter_only=True,
-            without_readme=without_readme,
-            limit=100,
-        )
+        query = IndexQuery(query_text="", filters={"source_url": "u"}, filter_only=True, limit=100)
         tracemalloc.start()
         try:
             got = fts_index.search(query)
             kept, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
-        left = {k: v for k, v in metadata.items() if not (without_readme and k == _README)}
+        left = {k: v for k, v in metadata.items() if k != _README}
         assert [result.chunk.metadata for result in got] == [left] * rows
         # The row before, the row being read and its parsed form: 4 copies at most, never 40.
         assert peak - kept < 4 * 70_000
