@@ -89,7 +89,7 @@ A `justfile` is also available as a task runner:
 
 ```bash
 just check              # lint + format check + typecheck
-just test               # run tests
+just test               # run tests on 4 processes (`just test -n 0` for one)
 just audit              # pip-audit + bandit
 just sbom               # generate CycloneDX SBOM
 just benchmark-stability  # opt-in refresh/serve/search stability benchmark

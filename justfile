@@ -9,9 +9,9 @@ default:
 
 # ── Dev ──────────────────────────────────────────────
 
-# Run the full test suite
+# Run the full test suite on 4 processes (`just test -n 0` for one)
 test *args:
-    uv run pytest tests/ -v {{args}}
+    uv run pytest tests/ -v -n 4 --dist worksteal {{args}}
 
 # Run the live retrieval-quality benchmark against the local default index
 benchmark-quality:
