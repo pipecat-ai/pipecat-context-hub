@@ -442,3 +442,7 @@ calling", "voice bot".
 ## Final Results
 
 All four phases are done, and every size and memory limit under "Acceptance Criteria" holds.
+
+## Promoted Decisions
+
+- `docs/decisions/20261231-readme-stored-once.md`: The storage keeps each example README once, apart from the chunks
