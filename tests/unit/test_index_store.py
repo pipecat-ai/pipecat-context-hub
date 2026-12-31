@@ -6,14 +6,12 @@ import asyncio
 import contextlib
 import inspect
 import json
-import random
 import re
 import sqlite3
 import tracemalloc
 from collections.abc import Callable, Generator
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -24,55 +22,13 @@ from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.index.vector import _CHROMA_BATCH_SIZE, VectorIndex
 from pipecat_context_hub.shared.config import StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult
-
-EMBEDDING_DIM = 384
-
-
-def _random_embedding(seed: int = 0) -> list[float]:
-    """Generate a deterministic pseudo-random embedding vector."""
-    rng = random.Random(seed)
-    return [rng.gauss(0, 1) for _ in range(EMBEDDING_DIM)]
-
-
-def _make_record(
-    chunk_id: str = "chunk-1",
-    content: str = "Pipecat is a framework for building voice agents.",
-    content_type: Literal["doc", "code", "readme", "source"] = "doc",
-    source_url: str = "https://docs.pipecat.ai/intro",
-    repo: str | None = "pipecat-ai/pipecat",
-    path: str = "/docs/intro.md",
-    embedding: list[float] | None = None,
-    metadata: dict[str, Any] | None = None,
-) -> ChunkedRecord:
-    if embedding is None:
-        embedding = _random_embedding(hash(chunk_id) % 10000)
-    return ChunkedRecord(
-        chunk_id=chunk_id,
-        content=content,
-        content_type=content_type,
-        source_url=source_url,
-        repo=repo,
-        path=path,
-        indexed_at=datetime.now(tz=UTC),
-        embedding=embedding,
-        metadata=metadata or {},
-    )
-
-
-def _make_records(
-    count: int, source_url: str = "https://docs.pipecat.ai/intro"
-) -> list[ChunkedRecord]:
-    """Create multiple unique records."""
-    return [
-        _make_record(
-            chunk_id=f"chunk-{i}",
-            content=f"Content for chunk {i} about pipecat voice agents.",
-            source_url=source_url,
-            path=f"/docs/page{i}.md",
-            embedding=_random_embedding(i),
-        )
-        for i in range(count)
-    ]
+from tests.unit._readme_cases import (
+    assert_readme_invariant,
+    dump_index,
+    old_hub_upsert,
+    readme_copies,
+)
+from tests.unit._records import _make_record, _make_records, _random_embedding
 
 
 def _docs_site_and_readme_fallback() -> list[ChunkedRecord]:
@@ -757,14 +713,6 @@ class TestFTSIndex:
         self, fts_index: FTSIndex, call: str, failure: str | None
     ):
         """And at once: a later write must not store what an earlier one has left."""
-        # Imported here: that module imports this one.
-        from tests.unit._readme_cases import (
-            assert_readme_invariant,
-            dump_index,
-            old_hub_upsert,
-            readme_copies,
-        )
-
         write, chunks, metadata = FTS_WRITES[call]
         fts_index.upsert([_fts_row("a"), _fts_row("b")])
         fts_index.set_metadata_batch({"a": "0", "b": "0"})

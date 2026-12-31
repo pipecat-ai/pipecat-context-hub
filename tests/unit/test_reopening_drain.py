@@ -46,7 +46,7 @@ from pipecat_context_hub.shared.types import (
 )
 from tests.unit._concurrency import WAIT, Gate, until
 from tests.unit.test_index_lock import _simulate_refresh
-from tests.unit.test_index_store import _make_record
+from tests.unit._records import _make_record
 
 SEARCHES = ["vector_search", "keyword_search"]
 

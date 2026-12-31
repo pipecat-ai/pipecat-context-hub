@@ -7667,7 +7667,7 @@ class TestRefreshReadmes:
 
     @staticmethod
     def _record(slug: str, readme: str, path: str = "bot.py") -> Any:
-        from tests.unit.test_index_store import _make_record
+        from tests.unit._records import _make_record
 
         return _make_record(
             f"{slug}#0" if path == "bot.py" else path,

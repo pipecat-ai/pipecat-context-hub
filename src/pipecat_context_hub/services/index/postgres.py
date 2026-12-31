@@ -1160,8 +1160,14 @@ class PostgresIndexStore:
                 self._next_id += 1
         contents = [_text(record.content) for record in records]
         terms = self._tokenizer.positions(contents)
-        split = [split_readme(record.metadata) for record in records]
-        readmes = {key: stored for _, key, stored in split if key is not None}
+        metadata: list[tuple[str, str | None]] = []
+        # One text for each key: all records of a batch can have the same long README.
+        readmes: dict[str, str] = {}
+        for record in records:
+            metadata_json, readme_id, stored = split_readme(record.metadata)
+            metadata.append((metadata_json, readme_id))
+            if readme_id is not None and stored is not None:
+                readmes.setdefault(readme_id, stored)
         # Before the chunks that refer to them.
         with conn.cursor() as cursor:
             cursor.executemany(
@@ -1174,8 +1180,8 @@ class PostgresIndexStore:
         copy_into = sql.SQL("COPY {} ({}) FROM STDIN")
         columns = sql.SQL(_CHUNK_COLUMNS)
         with conn.cursor().copy(copy_into.format(tables["chunk"], columns)) as out:
-            for record, content, found, (metadata_json, readme_id, _) in zip(
-                records, contents, terms, split, strict=True
+            for record, content, found, (metadata_json, readme_id) in zip(
+                records, contents, terms, metadata, strict=True
             ):
                 out.write_row(
                     (
@@ -1215,7 +1221,8 @@ class PostgresIndexStore:
         if not ids:
             return
         tables = _names(self._reader.build)
-        for name in _COPIED:  # the numbered tables; `publish` drops the READMEs left over
+        # The numbered tables. `publish` deletes the READMEs that no chunk refers to any more.
+        for name in _COPIED:
             conn.execute(sql.SQL("DELETE FROM {} WHERE id = ANY (%s)").format(tables[name]), (ids,))
 
     async def _delete_found(self, query: str, value: str) -> int:

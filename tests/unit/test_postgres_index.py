@@ -80,14 +80,18 @@ from pipecat_context_hub.shared.types import (
     IndexResult,
     IngestResult,
 )
-from tests.unit._readme_cases import README_CASE_RECORDS, assert_frozen_answers, readme_key
+from tests.unit._readme_cases import (
+    README_CASE_RECORDS,
+    assert_frozen_answers,
+    assert_one_readme_in_memory,
+    readme_key,
+)
+from tests.unit._records import _make_record, _random_embedding, file_records
 from tests.unit.test_config import _REPO_ROOT, _import_script
-from tests.unit.test_example_file import FIXTURE, cut_before_nul_was_replaced, file_records
+from tests.unit.test_example_file import FIXTURE, cut_before_nul_was_replaced
 from tests.unit.test_index_store import (
     README_FILTER_READS,
     README_RECORDS,
-    _make_record,
-    _random_embedding,
     assert_only_the_lookup_by_id_has_a_readme,
 )
 from tests.unit.test_readmes import _REPOS, _SOURCES, _random_record
@@ -1062,6 +1066,13 @@ class TestBuilds:
             finally:
                 store.close()
         assert published > 3
+
+    def test_a_shared_readme_is_in_memory_once(self, storage: StorageConfig) -> None:
+        store = pg.PostgresIndexStore(storage)
+        try:
+            assert_one_readme_in_memory(lambda records: lambda: store._upsert(records))
+        finally:
+            store.close()
 
     def test_a_failed_write_adds_neither_chunk_nor_readme(
         self, storage: StorageConfig, database: str
@@ -2964,6 +2975,8 @@ class TestWhatARefreshPublishes:
             world.configure(_REPO, excluded=_REPO)
         result = world.refresh(*["--reset-index"] * reset)
         assert result.exit_code == 0, result.output
+        # docs/configuration.md, "Upgrading", quotes this one.
+        assert "The new index has no records, so the live one was not replaced" in caplog.text
         assert "Servers of that version still answer from it" in caplog.text
         assert world.live() == old and held() == before
         assert _builds_with_tables(world.admin) == {old}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import random
@@ -16,7 +17,12 @@ from typing import Any
 import pytest
 
 from pipecat_context_hub.services.index.errors import CorruptKeywordIndexError
-from pipecat_context_hub.services.index.fts import _SWEEP_READMES_SQL, FTSIndex
+from pipecat_context_hub.services.index.fts import (
+    _ROWS_WITH_README_SQL,
+    _SWEEP_READMES_SQL,
+    FTSIndex,
+)
+from pipecat_context_hub.services.index.readmes import split_readme
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.index.vector import VectorIndex
 from pipecat_context_hub.shared.config import StorageConfig
@@ -24,6 +30,7 @@ from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery
 from tests.unit._readme_cases import (
     README_CASE_RECORDS,
     assert_frozen_answers,
+    assert_one_readme_in_memory,
     assert_readme_invariant,
     dump_index,
     old_hub_upsert,
@@ -33,7 +40,7 @@ from tests.unit._readme_cases import (
     write_old_index,
 )
 from tests.unit.test_example_file import _Reader
-from tests.unit.test_index_store import _make_record
+from tests.unit._records import _make_record
 
 
 def test_get_example_answers_as_frozen(tmp_path: Path) -> None:
@@ -430,6 +437,94 @@ def test_a_row_that_only_looks_like_it_has_a_readme_is_untouched(tmp_path: Path)
         assert dump_index(path) == before
     finally:
         index.close()
+
+
+def test_the_filter_of_the_conversion_finds_every_row_that_it_would_change(
+    tmp_path: Path,
+) -> None:
+    """The two sides are ``_ROWS_WITH_README_SQL`` and ``split_readme``. Every combination of a
+    README at the top, one further down, a text that looks like one, and their order."""
+    absent = object()
+    # A text can start with anything, also with what a pattern could take for its own.
+    starts = ["x", '"', '""', "\\", "\n", "\0", "\ud800", "é", "]", "^", "*", "%", "_", " "]
+    tops = [
+        absent,
+        None,
+        "",
+        0,
+        ["x"],
+        {"readme_content": "x"},
+        *(f"{s}y" for s in starts),
+        *starts,
+    ]
+    nested = [absent, None, "", "x"]
+    others = [absent, '"readme_content": "x"', '"readme_content": ""', "readme_content"]
+
+    def value(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        return {key: item for key, item in items if item is not absent}
+
+    metadata = [
+        value(list(order))
+        for top, inner, other in itertools.product(tops, nested, others)
+        for order in itertools.permutations(
+            [
+                ("readme_content", top),
+                ("extra", inner if inner is absent else {"readme_content": inner}),
+                ("note", other),
+            ]
+        )
+    ]
+    path = tmp_path / "index.db"
+    write_old_index(
+        path,
+        [_make_record(str(i), embedding=[0.0], metadata=m) for i, m in enumerate(metadata)],
+    )
+    index = FTSIndex(path, create=True)
+    try:
+
+        def sides() -> tuple[set[str], set[str], set[str]]:
+            """The rows that the filter finds, that a conversion changes, and that have a
+            README that is not empty anywhere."""
+            rows = {k: (c, json.loads(m)) for k, c, m in _rows(path, sql)}
+            found = {rows[rowid][0] for (rowid,) in _rows(path, _ROWS_WITH_README_SQL)}
+            changed = {c for c, m in rows.values() if split_readme(m)[1] is not None}
+            inner = {
+                c
+                for c, m in rows.values()
+                if any(isinstance(v, dict) and v.get("readme_content") for v in m.values())
+            }
+            return found, changed, changed | inner
+
+        sql = "SELECT rowid, chunk_id, metadata_json FROM chunks"
+        found, changed, somewhere = sides()
+        assert changed and changed <= found
+        assert found == somewhere
+
+        assert index.convert_readmes() == len(changed)
+        found, changed, somewhere = sides()
+        assert changed == set()
+        assert found == somewhere
+        assert_readme_invariant(path)
+        for i, expected in enumerate(metadata):
+            assert _lookup(index, str(i)) == expected
+    finally:
+        index.close()
+
+
+def test_a_shared_readme_is_in_memory_once(tmp_path: Path) -> None:
+    count = itertools.count()
+
+    def upsert(records: list[ChunkedRecord]) -> Callable[[], object]:
+        index = FTSIndex(tmp_path / f"{next(count)}.db", create=True)
+        return lambda: index.upsert(records)
+
+    def convert(records: list[ChunkedRecord]) -> Callable[[], object]:
+        path = tmp_path / f"{next(count)}.db"
+        write_old_index(path, records)
+        return FTSIndex(path, create=True).convert_readmes
+
+    assert_one_readme_in_memory(upsert)
+    assert_one_readme_in_memory(convert)
 
 
 def test_a_conversion_that_stops_half_way_changes_no_row(tmp_path: Path) -> None:

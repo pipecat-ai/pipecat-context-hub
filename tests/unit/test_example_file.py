@@ -9,7 +9,7 @@ import logging
 import random
 import threading
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,6 @@ from pipecat_context_hub.cli import main
 from pipecat_context_hub.server.main import create_server
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.services.index.store import IndexStore
-from pipecat_context_hub.services.ingest.github_ingest import _cut_code
 from pipecat_context_hub.services.retrieval import hybrid
 from pipecat_context_hub.services.retrieval.example_file import (
     MAX_RESPONSE_CHARS,
@@ -33,7 +32,7 @@ from pipecat_context_hub.services.retrieval.example_file import (
 )
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.shared.code_chunks import chunk_code
-from pipecat_context_hub.shared.config import ChunkingConfig, StorageConfig
+from pipecat_context_hub.shared.config import StorageConfig
 from pipecat_context_hub.shared.exit_codes import EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.index_lock import RefreshInProgressError
 from pipecat_context_hub.shared.response_finish import IndexNotes, finish_response
@@ -46,7 +45,7 @@ from pipecat_context_hub.shared.types import (
     IndexResult,
     TaxonomyEntry,
 )
-from tests.unit.test_index_store import _make_record
+from tests.unit._records import _cut, _make_record, file_records
 
 FIXTURE = (
     Path(__file__).parents[1] / "fixtures/get_example/turn-management-detect-user-waiting.py.txt"
@@ -57,35 +56,9 @@ _NOTES = IndexNotes(
 )
 
 
-def _cut(text: str) -> list[str]:
-    return _cut_code(text, ChunkingConfig())
-
-
 def cut_before_nul_was_replaced(text: str) -> list[str]:
     """As in an index from before ``_cut_code`` did that."""
     return chunk_code(text, max_tokens=256, overlap_tokens=25, prefer_boundaries=True)
-
-
-def file_records(
-    text: str,
-    path: str = "examples/bot.py",
-    *,
-    cut: Callable[[str], list[str]] = _cut,
-    **metadata: Any,
-) -> list[ChunkedRecord]:
-    """The records that the ingester makes of one example file; their ids are path#index."""
-    return [
-        _make_record(
-            chunk_id=f"{path}#{i}",
-            content=chunk,
-            content_type="code",
-            source_url=f"https://github.com/org/repo/blob/sha/{path}",
-            repo="org/repo",
-            path=path,
-            metadata={"chunk_index": i, "language": "python", **metadata},
-        )
-        for i, chunk in enumerate(cut(text))
-    ]
 
 
 def _lines(text: str) -> list[str]:

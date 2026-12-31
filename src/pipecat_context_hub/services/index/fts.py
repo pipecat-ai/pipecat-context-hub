@@ -99,12 +99,11 @@ _SWEEP_READMES_SQL = (
 _INSERT_README_SQL = (
     "INSERT INTO readmes (readme_id, text_json) VALUES (?, ?) ON CONFLICT DO NOTHING"
 )
-# Rows whose metadata seems to hold a README that is not empty. An unescaped quote is only in a
-# key or at the edge of a string, so the text of a value does not match.
-_ROWS_WITH_README_SQL = r"""
-SELECT rowid FROM chunks
-WHERE metadata_json LIKE '%"readme\_content": "%' ESCAPE '\'
-  AND metadata_json NOT LIKE '%"readme\_content": ""%' ESCAPE '\'
+# Every row whose README `split_readme` would move: `readme_content` with a string that is not
+# empty. An unescaped quote is only in a key or at the edge of a string, so the text of a value
+# does not match. A key further down does, and `split_readme` leaves such a row as it is.
+_ROWS_WITH_README_SQL = """
+SELECT rowid FROM chunks WHERE metadata_json GLOB '*"readme_content": "[^"]*'
 """
 
 # Primary SQLite result codes that describe the moment (contention, I/O,

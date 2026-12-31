@@ -10,7 +10,8 @@ import asyncio
 import hashlib
 import json
 import sqlite3
-from collections.abc import Iterable
+import tracemalloc
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,8 +20,7 @@ from typing import Any, NamedTuple
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.shared.interfaces import IndexReader
 from pipecat_context_hub.shared.types import ChunkedRecord, GetExampleInput
-from tests.unit.test_example_file import file_records
-from tests.unit.test_index_store import _make_record
+from tests.unit._records import _make_record, file_records
 
 # It is part of the answer, so it must not be the time of the run.
 _INDEXED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
@@ -312,6 +312,32 @@ def readme_copies(path: Path) -> list[str]:
             for chunk_id, metadata in rows
             if json.loads(metadata).get("readme_content") not in (None, "")
         ]
+
+
+def assert_one_readme_in_memory(
+    prepare: Callable[[list[ChunkedRecord]], Callable[[], object]],
+) -> None:
+    """The write that *prepare* returns needs no more memory for a README that many chunks share.
+
+    The records differ only in the README, so the difference of the peaks is what it costs.
+    """
+    text = "😀" * 20_000
+    size = len(json.dumps(text))
+
+    def peak(readme: str | None) -> int:
+        write = prepare(
+            [_make_record(f"c{i}", metadata={"readme_content": readme}) for i in range(200)]
+        )
+        tracemalloc.start()
+        try:
+            write()
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    peak(text)  # what only the first write needs
+    # Copies while one row is written: at most 5, never 200.
+    assert peak(text) - peak(None) < 5 * size
 
 
 def dump_index(path: Path) -> list[Any]:

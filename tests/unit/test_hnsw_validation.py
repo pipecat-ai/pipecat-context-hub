@@ -199,7 +199,7 @@ class TestHnswWriteGuard:
 
 def test_vector_upsert_runs_write_guard(tmp_path: Path) -> None:
     """A guard failure must surface from VectorIndex.upsert, not be swallowed."""
-    from tests.unit.test_index_store import _make_record
+    from tests.unit._records import _make_record
 
     index = VectorIndex(tmp_path / "chroma", create=True)
     try:
@@ -221,7 +221,7 @@ def test_vector_upsert_checks_guard_after_every_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One large upsert must not keep growing a runaway file past the first bad batch."""
-    from tests.unit.test_index_store import _make_records
+    from tests.unit._records import _make_records
 
     monkeypatch.setattr("pipecat_context_hub.services.index.vector._CHROMA_BATCH_SIZE", 2)
     index = VectorIndex(tmp_path / "chroma", create=True)
@@ -308,7 +308,7 @@ class TestCompact:
         return int(struct.unpack("<i6Qii3QdQ", (seg / "header.bin").read_bytes()[:100])[3])
 
     def test_compact_removes_dead_elements_and_keeps_records(self, tmp_path: Path) -> None:
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         chroma = tmp_path / "chroma"
         index = VectorIndex(chroma, create=True)
@@ -339,7 +339,7 @@ class TestCompact:
         """UUID() also accepts upper-case and hyphen-less spellings, which never
         match a ``segments`` row; the orphan sweep must not treat them as
         orphans (Chroma only writes the lowercase hyphenated form)."""
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         chroma = tmp_path / "chroma"
         index = VectorIndex(chroma, create=True)
@@ -358,7 +358,7 @@ class TestCompact:
         assert not canonical_orphan.exists(), "a canonical-name orphan is still swept"
 
     def test_failed_copy_keeps_the_old_index(self, tmp_path: Path) -> None:
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         index = VectorIndex(tmp_path / "chroma", create=True)
         try:
@@ -476,7 +476,7 @@ class TestCompactSwap:
     ) -> None:
         """Regression (vector.py:498): staging writes are checked like upserts,
         and a tripped guard keeps the old collection."""
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         monkeypatch.setattr("pipecat_context_hub.services.index.vector._CHROMA_BATCH_SIZE", 2)
         index = VectorIndex(tmp_path / "chroma", create=True)
@@ -500,7 +500,7 @@ class TestCompactSwap:
     def test_failed_promotion_keeps_the_old_index(self, tmp_path: Path) -> None:
         """Regression (vector.py:513): if renaming staging into place fails, the
         old collection is still ``latest`` (it used to be deleted first)."""
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         index = VectorIndex(tmp_path / "chroma", create=True)
         try:
@@ -529,7 +529,7 @@ class TestCompactSwap:
         error (SQLite "database is locked") became a fatal CompactionSwapError
         telling the user to restore an index that was intact."""
         from pipecat_context_hub.services.index.errors import CompactionSwapError
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         index = VectorIndex(tmp_path / "chroma", create=True)
         try:
@@ -569,7 +569,7 @@ class TestCompactSwap:
             InterruptedCompactionError,
         )
         from pipecat_context_hub.shared.interfaces import FatalIndexError
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         chroma = tmp_path / "chroma"
         index = VectorIndex(chroma, create=True)
@@ -608,7 +608,7 @@ class TestCompactSwap:
         compact() deleted the staging copy and re-raised a plain error that
         refresh reports as "index valid but larger" (exit 0) with no ``latest``."""
         from pipecat_context_hub.services.index.errors import CompactionSwapError
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         index = VectorIndex(tmp_path / "chroma", create=True)
         try:
@@ -634,7 +634,7 @@ class TestCompactSwap:
     def test_crash_between_renames_is_recovered_on_open(self, tmp_path: Path) -> None:
         """A process killed after parking the old collection must not reopen
         as an empty ``latest`` while FTS still holds every record."""
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         chroma = tmp_path / "chroma"
         index = VectorIndex(chroma, create=True)
@@ -662,7 +662,7 @@ class TestCompactSwap:
             CompactionSwapError,
         )
         from pipecat_context_hub.shared.interfaces import FatalIndexError
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         chroma = tmp_path / "chroma"
         index = VectorIndex(chroma, create=True)
@@ -692,7 +692,7 @@ class TestCompactSwap:
         open decides by the collections left behind."""
         from chromadb.api.models.Collection import Collection
 
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         chroma = tmp_path / "chroma"
         index = VectorIndex(chroma, create=True)
@@ -753,7 +753,7 @@ class TestCompactSwap:
         validated on every open, though nothing loads it while ``latest``
         exists, so a corrupt leftover made a valid index unopenable and
         prescribed ``--reset-index``. The next compaction drops it."""
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         chroma = tmp_path / "chroma"
         index = VectorIndex(chroma, create=True)
@@ -774,7 +774,7 @@ class TestCompactSwap:
     def test_corrupt_backup_is_still_rejected_when_it_is_restored(self, tmp_path: Path) -> None:
         """The other branch: with ``latest`` gone the open would load the
         backup, so its graph is still checked before the native client opens."""
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         chroma = tmp_path / "chroma"
         index = VectorIndex(chroma, create=True)
@@ -796,7 +796,7 @@ class TestCompactSwap:
         from chromadb.api.shared_system_client import SharedSystemClient
 
         from pipecat_context_hub.services.index.errors import InterruptedCompactionError
-        from tests.unit.test_index_store import _make_records
+        from tests.unit._records import _make_records
 
         chroma = tmp_path / "chroma"
         index = VectorIndex(chroma, create=True)
