@@ -14,6 +14,7 @@ Project conventions and decisions for AI coding agents working on this codebase.
 
 ```bash
 uv run pytest tests/ -v                             # full test suite
+uv run pytest tests/ -n 4 --dist worksteal          # same on 4 processes, as CI runs it (one per core)
 uv run ruff check src/ tests/                       # lint
 uv run mypy src/ tests/                             # type check
 uv run pipecat-context-hub refresh                  # incremental rebuild

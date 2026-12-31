@@ -97,6 +97,7 @@ dev = [
     "psycopg-pool>=3.2,<4.0",
     "pytest>=9.0.3,<10.0",
     "pytest-asyncio>=1.0,<2.0",
+    "pytest-xdist>=3.8,<4.0",
     "mypy>=1.10,<2.0",
     "ruff>=0.5,<1.0",
     # Peer dependency of `pipecat_context_hub.plugin`, supplied at runtime by

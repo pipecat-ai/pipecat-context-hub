@@ -10,6 +10,7 @@ uv sync --extra dev --group dev
 
 # Run tests
 uv run pytest tests/ -v
+uv run pytest tests/ -n 4 --dist worksteal   # same on 4 processes, as CI runs it
 
 # Lint + typecheck
 uv run ruff check src/ tests/
