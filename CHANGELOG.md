@@ -57,7 +57,8 @@ This changelog retains repository and Context Hub package history.
   (CLI `--line-start`) reads the rest in steps; above 1 it leaves the README out. The new field
   `readme_truncated` says that the README was cut. `citation.line_range` gives the lines of the indexed
   chunk, and the new field `capability_tags` has the tags that `search_examples` shows. With
-  `serve --transport http` it takes one of the search slots. No re-index is needed.
+  `serve --transport http` it takes one of the search slots. `audit` calls its result large only
+  above 50 KB, not 30 KB as for the other tools. No re-index is needed.
 - **A failed write to the keyword index leaves nothing behind.** If one record of a repo could not
   be stored, the next successful write also stored the records before it. The same goes for the
   metadata of the index, such as the time of the last `refresh`, and for any write or delete that

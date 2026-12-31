@@ -368,6 +368,42 @@ sequenceDiagram
 - Mutation checks: without the comparison in `join_chunks`, the limit check, the check of the
   numbers or `snapshot()`, a test fails.
 
+### Review gauntlet
+
+Seven rounds, 51 findings that were fixed or accepted. It ended as `non-converge`, not as a pass:
+the count went 18, 9, 7, 5, 3, 4, 5. The last two rounds found nothing that changes an answer for
+real data. The fixes of round 7 passed the full suite, but no reviewer saw them after that.
+
+What the rounds changed in the design:
+
+- Both reads of a call must hold the same record; if not, the call asks to retry.
+- The chunks of a file are read without the copies of the README that each holds: cut in the query
+  in Postgres, dropped row by row in SQLite.
+- In Postgres that read counts against the connections for searches, and over HTTP the call takes
+  a search slot. This changed `services/index/postgres.py`, which the phases above do not list.
+- The rebuild runs in a worker thread.
+- The limit covers every field. Order: path and URL (never cut), 5,000 characters of the file,
+  8,000 of the README, 8,000 for each list of names, the rest for the file. Nothing is kept for a
+  part that cannot use it.
+- An excerpt without `line_start` always shows the start of the chunk of the hit.
+- NUL is a space in both storages, replaced before the cut.
+- Every write method of `FTSIndex` commits or rolls back.
+
+Accepted and not changed:
+
+- An index that lacks the last chunk of a file, or was cut with another overlap, is not noticed.
+- A path of thousands of bytes can push an answer slightly over 50,000 characters, and the lists of
+  names can then take space from the code.
+- A Postgres index of an unreleased build can give a slightly wrong text as `full_file` if the file
+  has a NUL directly after `def`, `class` or `async def`; `refresh --force` repairs it.
+- The Postgres README pattern would also empty a nested key `readme_content`. Nothing stores one.
+- SQLite parses each README copy: 10 to 21 ms more for 552 chunks with the largest README. Storing
+  a README once is a separate change.
+
+On the code after round 7, the checks above again gave 7,884 exact answers, 89 files read in steps
+and 1,230 equal answers. Largest file: SQLite median 48 ms, Postgres 60 ms, measured right after a
+parallel run. Full suite: 7,133 passed, 13 skipped.
+
 ## Issues & Solutions
 
 - `FTSIndex.set_metadata_batch` had the same missing rollback as `upsert`, so it is fixed too.
