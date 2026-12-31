@@ -12,7 +12,7 @@ import hashlib
 import logging
 import re
 import time
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timezone
 from itertools import groupby
 from urllib.parse import urlparse
@@ -358,6 +358,10 @@ def _chunk_section(
     """Split a section into chunks respecting token limits.
 
     Uses paragraph boundaries when possible, falls back to sentence splitting.
+
+    A chunk starts with the end of the one before it, unless that would repeat only one of
+    the two fences of a code block: ``get_doc`` joins the chunks, and in the page the fence
+    would open or close a block.
     """
     if _estimate_tokens(section_content) <= max_tokens:
         return [section_content] if section_content.strip() else []
@@ -371,6 +375,9 @@ def _chunk_section(
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
+    # Where code blocks start and end, in turn: after an odd number of these, text is code.
+    fence_edges = [edge for block in fenced_ranges(section_content) for edge in block]
+    para_start = 0
 
     for para in paragraphs:
         para_len = len(para)
@@ -387,11 +394,17 @@ def _chunk_section(
                     overlap_len += len(p) + 2
                 else:
                     break
+            # The overlap is the text up to the blank line before this paragraph.
+            edges_before = bisect_left(fence_edges, para_start - overlap_len)
+            edges_after = bisect_right(fence_edges, para_start - 2)
+            if edges_before != edges_after and (edges_before % 2 or edges_after % 2):
+                overlap_parts = []
             current = overlap_parts + [para]
             current_len = sum(len(p) for p in current) + 2 * (len(current) - 1)
         else:
             current.append(para)
             current_len += para_len + (2 if current_len > 0 else 0)
+        para_start += para_len + 2
 
     if current:
         chunk_text = "\n\n".join(current)

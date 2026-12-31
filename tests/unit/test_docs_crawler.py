@@ -21,7 +21,7 @@ from pipecat_context_hub.services.ingest.docs_crawler import (
     chunk_markdown,
 )
 from pipecat_context_hub.shared.config import ChunkingConfig, SourceConfig
-from pipecat_context_hub.shared.markdown import fenced_ranges, heading_titles
+from pipecat_context_hub.shared.markdown import extract_section, fenced_ranges, heading_titles
 from pipecat_context_hub.shared.types import ChunkedRecord, IngestResult
 
 
@@ -703,6 +703,73 @@ class TestSplitIntoSections:
 # ---------------------------------------------------------------------------
 
 
+# Cut from https://docs.pipecat.ai/pipecat/learn/pipeline-termination.md, after the tags are cleaned.
+_PIPELINE_TERMINATION = '''\
+### 1. Graceful Termination
+
+Graceful termination allows the bot to complete its current processing before shutting down. This is ideal when you want the bot to properly end a conversation. For example, after completing a specific task or reaching a natural conclusion.
+
+**When to use:**
+
+- Natural conversation endings
+- Task completion scenarios
+- When the bot should say goodbye
+
+**Implementation options:**
+
+Push an `EndFrame` from outside your pipeline:
+
+```python
+# From outside the pipeline
+from pipecat.frames.frames import EndFrame
+
+await worker.queue_frame(EndFrame())
+```
+
+Push an `EndWorkerFrame` downstream from inside your pipeline. Here `end_conversation` is a **direct function** — an `async` function whose first parameter is `params: FunctionCallParams`, with a Google-style docstring that becomes the tool description. Register it by passing the function itself in your tools list:
+
+```python
+from pipecat.frames.frames import EndWorkerFrame, TTSSpeakFrame
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.llm_service import FunctionCallParams
+
+
+async def end_conversation(params: FunctionCallParams):
+    """End the conversation and shut down the bot.
+
+    Call this when the user says goodbye or the task is complete.
+    """
+    await params.llm.push_frame(TTSSpeakFrame("Have a nice day!"))
+
+    # Resolve the function call so the LLM call doesn't hang
+    await params.result_callback({"status": "ended"})
+
+    # Signal that the worker should end after processing this frame
+    await params.llm.push_frame(EndWorkerFrame(), FrameDirection.DOWNSTREAM)
+
+
+# Pass the function directly in the tools list; it's registered automatically
+context = LLMContext(tools=[end_conversation])
+```
+
+> **Warning:** Always call `params.result_callback(...)` in your handler before pushing the
+>   end frame. Skipping it can leave the LLM function call unresolved. If you
+>   don't want the LLM to respond, you can provide `None` as the result.
+
+**How graceful termination works:**
+
+1. `EndFrame` is queued and processes after any pending frames (like goodbye messages)
+2. All processors shutdown when they receive the `EndFrame`
+3. Once the `EndFrame` reaches the end of the pipeline, shutdown is complete
+4. Resources are cleaned up and the process terminates
+
+### 2. Immediate Termination
+
+Immediate termination cancels the pipeline without waiting for pending frames to complete. This is appropriate when the user is no longer active in the conversation.
+'''
+
+
 class TestChunkMarkdown:
     def test_produces_records(self):
         records = chunk_markdown(
@@ -764,6 +831,64 @@ class TestChunkMarkdown:
             overlap_tokens=10,
         )
         assert len(records) > 1
+
+    def test_overlap_does_not_hide_a_section_of_pipeline_termination(self):
+        """The overlap repeated the closing fence, which opened a block in the page of get_doc."""
+        records = chunk_markdown(_PIPELINE_TERMINATION, "https://docs.pipecat.ai/x")
+        assert "Immediate" not in records[1].content  # the first section has two chunks
+        page = "\n\n".join(record.content for record in records)
+        assert heading_titles(page) == ["1. Graceful Termination", "2. Immediate Termination"]
+        section = extract_section(page, "2. Immediate Termination")
+        assert section is not None and section.startswith(
+            "## 2. Immediate Termination\n\nImmediate"
+        )
+
+    # A long paragraph, which does not fit in the overlap, and one that starts a new chunk.
+    _LONG, _NEXT = "w" * 130, "n" * 120
+
+    @pytest.mark.parametrize(
+        ("before", "overlap", "after"),
+        [
+            # The overlap starts and ends in text.
+            (f"{_LONG}\n\na", "a", _NEXT),
+            (f"{_LONG}\n\n```\n# a\n```", "```\n# a\n```", _NEXT),
+            (f"{_LONG}\n\n```\n# a\n\n# b\n```", "```\n# a\n\n# b\n```", _NEXT),
+            (f"{_LONG}\n\na\n\n```\nb\n```\n\nc", "a\n\n```\nb\n```\n\nc", _NEXT),
+            # It starts in a block and ends in text.
+            (f"```py\n{_LONG}\n\n# a\n```", None, _NEXT),
+            (f"```py\n{_LONG}\n\n# a\n```\n\nb", None, _NEXT),
+            (f"```py\n{_LONG}\n\n# a\n```\nb", None, _NEXT),
+            # It starts in text, or with the fence itself, and ends in a block.
+            (f"{_LONG}\n\na\n\n```\n# b", None, f"# c\n{_NEXT}\n```"),
+            (f"{_LONG}\n\n```\n# a", None, f"# b\n{_NEXT}\n```"),
+            # Both are in the same block.
+            (f"```\n{_LONG}\n\n# a", "# a", f"# b\n{_NEXT}\n```"),
+            # They are in two blocks.
+            (f"~~~\n{_LONG}\n\n# a\n~~~\n\n```\n# b", None, f"# c\n{_NEXT}\n```"),
+            (f"```\n{_LONG}\n\na\n```\n\n````\n# b", None, f"# c\n{_NEXT}\n````"),
+            # No paragraph fits.
+            (_LONG, None, _NEXT),
+            (f"```\n{_LONG}", None, f"# a\n{_NEXT}\n```"),
+        ],
+    )
+    def test_overlap_repeats_both_fences_of_a_block_or_none(
+        self, before: str, overlap: str | None, after: str
+    ):
+        """What the overlap would be is dropped as a whole, not cut at the fence."""
+        records = chunk_markdown(f"# S\n\n{before}\n\n{after}\n\n# Next", "https://x.org/a", 50, 10)
+        chunks = [record.content for record in records]
+        second = after if overlap is None else f"{overlap}\n\n{after}"
+        assert chunks == [f"## S\n\n{before}", second, "## Next"]
+        assert heading_titles("\n\n".join(chunks)) == ["S", "Next"]
+
+    @pytest.mark.parametrize("shift", range(0, 200, 5))
+    def test_overlap_keeps_the_sections_wherever_the_chunks_end(self, shift: int):
+        """Also if a section has many chunks, and some start with an overlap that has one."""
+        blocks = "a\n\n```\n# b\n\n# c\n```\n\n~~~py\n# d\n\n\n# e\n\n# f\n~~~\n\n- ```\n  # g\n\n  h\n  ```"
+        markdown = f"# S\n\n{'w' * shift}\n\n" + "\n\n".join([blocks] * 8) + "\n\n# Next"
+        records = chunk_markdown(markdown, "https://x.org/a", 50, 10)
+        assert len(records) >= 4
+        assert heading_titles("\n\n".join(r.content for r in records)) == ["S", "Next"]
 
     def test_empty_markdown(self):
         records = chunk_markdown("", source_url="https://docs.pipecat.ai/empty")
