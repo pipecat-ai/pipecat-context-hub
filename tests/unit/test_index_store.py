@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import json
 import random
+import re
 import sqlite3
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime
@@ -640,6 +643,40 @@ def assert_readmes_stay_in_the_storage(
     assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
 
 
+def _fts_row(chunk_id: str, content: str = "old") -> ChunkedRecord:
+    return _make_record(
+        chunk_id=chunk_id, content=content, content_type="code", source_url="s", repo="r"
+    )
+
+
+_OLD, _ZERO = {"a": "old", "b": "old"}, {"a": "0", "b": "0"}
+# Every write of `FTSIndex`, with the records and the metadata after it.
+FTS_WRITES: dict[str, tuple[Callable[[FTSIndex], object], dict[str, str], dict[str, str]]] = {
+    "clear": (lambda i: i.clear(), {}, _ZERO),
+    "clear_metadata": (lambda i: i.clear_metadata(), _OLD, {}),
+    "upsert": (
+        lambda i: i.upsert([_fts_row("a", "new"), _fts_row("b", "new")]),
+        {"a": "new", "b": "new"},
+        _ZERO,
+    ),
+    "delete_by_content_type": (lambda i: i.delete_by_content_type("code"), {}, _ZERO),
+    "delete_by_repo": (lambda i: i.delete_by_repo("r"), {}, _ZERO),
+    "delete_by_source": (lambda i: i.delete_by_source("s"), {}, _ZERO),
+    "set_metadata": (lambda i: i.set_metadata("b", "1"), _OLD, {"a": "0", "b": "1"}),
+    "delete_metadata": (lambda i: i.delete_metadata("b"), _OLD, {"a": "0"}),
+    "set_metadata_batch": (
+        lambda i: i.set_metadata_batch({"a": "1", "b": "1"}),
+        _OLD,
+        {"a": "1", "b": "1"},
+    ),
+    "set_metadata_batch with a delete": (
+        lambda i: i.set_metadata_batch({"a": "1"}, delete_keys=["b"]),
+        _OLD,
+        {"a": "1"},
+    ),
+}
+
+
 class TestFTSIndex:
     @pytest.fixture()
     def fts_index(self, tmp_path: Path) -> Generator[FTSIndex, None, None]:
@@ -690,6 +727,74 @@ class TestFTSIndex:
             fts_index.set_metadata_batch({"a": "1", "b": object()})  # type: ignore[dict-item]
         fts_index.set_metadata("later", "1")
         assert fts_index.get_all_metadata() == {"later": "1"}
+
+    @pytest.mark.parametrize("failure", ["statement", "COMMIT", None])
+    @pytest.mark.parametrize("call", FTS_WRITES)
+    def test_a_write_is_stored_whole_or_not_at_all(
+        self, fts_index: FTSIndex, call: str, failure: str | None
+    ):
+        """And at once: a later write must not store what an earlier one has left."""
+        write, chunks, metadata = FTS_WRITES[call]
+        fts_index.upsert([_fts_row("a"), _fts_row("b")])
+        fts_index.set_metadata_batch({"a": "0", "b": "0"})
+        conn = fts_index._conn
+        other = sqlite3.connect(fts_index._sqlite_path, timeout=0)
+
+        def stored() -> tuple[dict[str, str], dict[str, str]]:
+            words = "SELECT chunk_id FROM chunks_fts f JOIN chunks c ON c.rowid = f.rowid"
+            texts = dict(other.execute("SELECT chunk_id, content FROM chunks"))
+            for word in ("old", "new"):  # the search table goes with the other one
+                found = {row[0] for row in other.execute(f"{words} WHERE f.content MATCH '{word}'")}
+                assert found == {key for key, text in texts.items() if text == word}
+            return texts, dict(other.execute("SELECT key, value FROM index_metadata"))
+
+        before = stored()
+        assert before == ({"a": "old", "b": "old"}, {"a": "0", "b": "0"})
+        if failure == "statement":  # at the row "b", which comes after another one
+            for table, key in (("chunks", "chunk_id"), ("index_metadata", "key")):
+                for event, row in (("INSERT", "new"), ("DELETE", "old")):
+                    conn.execute(
+                        f"CREATE TEMP TRIGGER no_{event}_{table} BEFORE {event} ON main.{table}"
+                        f" WHEN {row}.{key} = 'b' BEGIN SELECT RAISE(ABORT, 'refused'); END"
+                    )
+        elif failure == "COMMIT":
+            conn.set_authorizer(
+                lambda action, what, *_: (
+                    sqlite3.SQLITE_DENY
+                    if (action, what) == (sqlite3.SQLITE_TRANSACTION, "COMMIT")
+                    else sqlite3.SQLITE_OK
+                )
+            )
+        with pytest.raises(sqlite3.Error) if failure else contextlib.nullcontext():
+            write(fts_index)
+        conn.set_authorizer(None)
+        after = before if failure else (chunks, metadata)
+        assert stored() == after
+        assert not conn.in_transaction
+        other.execute("BEGIN IMMEDIATE")  # no lock is left either
+        other.rollback()
+
+        fts_index.set_metadata("later", "1")
+        fts_index.upsert([_fts_row("later")])
+        assert stored() == ({**after[0], "later": "old"}, {**after[1], "later": "1"})
+        other.close()
+
+    def test_every_write_is_in_the_table_above(self):
+        writes = {
+            name
+            for name, method in vars(FTSIndex).items()
+            if inspect.isfunction(method)
+            and re.search(r"INSERT INTO|DELETE FROM|UPDATE ", inspect.getsource(method))
+        }
+        assert writes - {"__init__"} == {call.split()[0] for call in FTS_WRITES}
+
+    def test_a_delete_that_finds_nothing_begins_no_write(self, fts_index: FTSIndex):
+        statements: list[str] = []
+        fts_index._conn.set_trace_callback(statements.append)
+        assert fts_index.delete_by_content_type("code") == 0
+        assert fts_index.delete_by_repo("r") == 0
+        assert fts_index.delete_by_source("s") == 0
+        assert len(statements) == 3 and all(s.startswith("SELECT") for s in statements)
 
     def test_delete_by_source(self, fts_index: FTSIndex):
         records = [

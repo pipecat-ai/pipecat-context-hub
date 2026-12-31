@@ -60,7 +60,8 @@ This changelog retains repository and Context Hub package history.
   `serve --transport http` it takes one of the search slots. No re-index is needed.
 - **A failed write to the keyword index leaves nothing behind.** If one record of a repo could not
   be stored, the next successful write also stored the records before it. The same goes for the
-  metadata of the index, such as the time of the last `refresh`.
+  metadata of the index, such as the time of the last `refresh`, and for any write or delete that
+  failed only when it was committed.
 - **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
   The file, or the Pipecat version that it names, was left out of the index without a word, and the
   repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes

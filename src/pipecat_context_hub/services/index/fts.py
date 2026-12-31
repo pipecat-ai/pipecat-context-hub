@@ -137,6 +137,10 @@ class FTSIndex:
 
     Maintains an FTS5 virtual table alongside a regular table for metadata
     filtering. Data persists in a SQLite database file on disk.
+
+    A method that writes does so inside ``with self._lock, self._conn``. Leaving that commits,
+    or rolls back if anything failed, the commit too. A transaction left open would be stored
+    by the next write.
     """
 
     def __init__(self, sqlite_path: Path, *, create: bool = False) -> None:
@@ -211,17 +215,15 @@ class FTSIndex:
 
     def clear(self) -> None:
         """Delete all records from the chunks table (triggers sync FTS)."""
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM chunks")
-            self._conn.commit()
-            logger.info("FTSIndex cleared")
+        logger.info("FTSIndex cleared")
 
     def clear_metadata(self) -> None:
         """Delete all persisted index metadata."""
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM index_metadata")
-            self._conn.commit()
-            logger.info("FTSIndex metadata cleared")
+        logger.info("FTSIndex metadata cleared")
 
     def reset(self) -> None:
         """Delete all indexed content and cached metadata."""
@@ -234,47 +236,40 @@ class FTSIndex:
         if not records:
             return 0
 
-        with self._lock:
+        with self._lock, self._conn:
             count = 0
-            try:
-                for record in records:
-                    meta_json = json.dumps(record.metadata)
-                    self._conn.execute(
-                        """
-                        INSERT INTO chunks (chunk_id, content, content_type, source_url,
-                                            repo, path, commit_sha, indexed_at, metadata_json)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(chunk_id) DO UPDATE SET
-                            content = excluded.content,
-                            content_type = excluded.content_type,
-                            source_url = excluded.source_url,
-                            repo = excluded.repo,
-                            path = excluded.path,
-                            commit_sha = excluded.commit_sha,
-                            indexed_at = excluded.indexed_at,
-                            metadata_json = excluded.metadata_json
-                        """,
-                        (
-                            record.chunk_id,
-                            record.content,
-                            record.content_type,
-                            record.source_url,
-                            record.repo,
-                            record.path,
-                            record.commit_sha,
-                            record.indexed_at.isoformat(),
-                            meta_json,
-                        ),
-                    )
-                    count += 1
-
-                self._conn.commit()
-            except BaseException:
-                # Else the next commit of this connection would store a part of *records*.
-                self._conn.rollback()
-                raise
-            logger.debug("Upserted %d records into FTS index", count)
-            return count
+            for record in records:
+                meta_json = json.dumps(record.metadata)
+                self._conn.execute(
+                    """
+                    INSERT INTO chunks (chunk_id, content, content_type, source_url,
+                                        repo, path, commit_sha, indexed_at, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chunk_id) DO UPDATE SET
+                        content = excluded.content,
+                        content_type = excluded.content_type,
+                        source_url = excluded.source_url,
+                        repo = excluded.repo,
+                        path = excluded.path,
+                        commit_sha = excluded.commit_sha,
+                        indexed_at = excluded.indexed_at,
+                        metadata_json = excluded.metadata_json
+                    """,
+                    (
+                        record.chunk_id,
+                        record.content,
+                        record.content_type,
+                        record.source_url,
+                        record.repo,
+                        record.path,
+                        record.commit_sha,
+                        record.indexed_at.isoformat(),
+                        meta_json,
+                    ),
+                )
+                count += 1
+        logger.debug("Upserted %d records into FTS index", count)
+        return count
 
     def delete_by_content_type(self, content_type: str, *, without_repo: bool = False) -> int:
         """Delete all records with a given content type. Returns count deleted.
@@ -282,7 +277,7 @@ class FTSIndex:
         ``without_repo`` narrows the delete to records with no repo (the
         docs-site records); see ``VectorIndex.delete_by_content_type``.
         """
-        with self._lock:
+        with self._lock, self._conn:
             if without_repo:
                 count_sql = "SELECT COUNT(*) FROM chunks WHERE content_type = ? AND repo IS NULL"
                 delete_sql = "DELETE FROM chunks WHERE content_type = ? AND repo IS NULL"
@@ -295,16 +290,15 @@ class FTSIndex:
 
             if count > 0:
                 self._conn.execute(delete_sql, (content_type,))
-                self._conn.commit()
-                logger.debug(
-                    "Deleted %d records from FTS index for content_type=%s", count, content_type
-                )
-
-            return count
+        if count > 0:
+            logger.debug(
+                "Deleted %d records from FTS index for content_type=%s", count, content_type
+            )
+        return count
 
     def delete_by_repo(self, repo: str) -> int:
         """Delete all records with a given repo. Returns count deleted."""
-        with self._lock:
+        with self._lock, self._conn:
             cursor = self._conn.execute(
                 "SELECT COUNT(*) FROM chunks WHERE repo = ?",
                 (repo,),
@@ -317,14 +311,13 @@ class FTSIndex:
                     "DELETE FROM chunks WHERE repo = ?",
                     (repo,),
                 )
-                self._conn.commit()
-                logger.debug("Deleted %d records from FTS index for repo=%s", count, repo)
-
-            return count
+        if count > 0:
+            logger.debug("Deleted %d records from FTS index for repo=%s", count, repo)
+        return count
 
     def delete_by_source(self, source_url: str) -> int:
         """Delete all records with a given source URL. Returns count deleted."""
-        with self._lock:
+        with self._lock, self._conn:
             cursor = self._conn.execute(
                 "SELECT COUNT(*) FROM chunks WHERE source_url = ?",
                 (source_url,),
@@ -337,10 +330,9 @@ class FTSIndex:
                     "DELETE FROM chunks WHERE source_url = ?",
                     (source_url,),
                 )
-                self._conn.commit()
-                logger.debug("Deleted %d records from FTS index for source %s", count, source_url)
-
-            return count
+        if count > 0:
+            logger.debug("Deleted %d records from FTS index for source %s", count, source_url)
+        return count
 
     def search(self, query: IndexQuery) -> list[IndexResult]:
         """Search by keyword relevance using FTS5 BM25. Returns ranked results.
@@ -535,7 +527,7 @@ class FTSIndex:
 
     def set_metadata(self, key: str, value: str) -> None:
         """Upsert a key-value pair in the index_metadata table."""
-        with self._lock:
+        with self._lock, self._conn:
             now = datetime.now().astimezone().isoformat()
             self._conn.execute(
                 """
@@ -547,7 +539,6 @@ class FTSIndex:
                 """,
                 (key, value, now),
             )
-            self._conn.commit()
 
     def get_metadata(self, key: str) -> str | None:
         """Get a metadata value by key, or None if not found."""
@@ -558,9 +549,8 @@ class FTSIndex:
 
     def delete_metadata(self, key: str) -> None:
         """Remove a metadata key if it exists."""
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM index_metadata WHERE key = ?", (key,))
-            self._conn.commit()
 
     def set_metadata_batch(self, pairs: dict[str, str], *, delete_keys: Iterable[str] = ()) -> None:
         """Upsert and delete metadata keys atomically in a single commit.
@@ -570,26 +560,21 @@ class FTSIndex:
         ``set_metadata``/``delete_metadata`` calls, so a reader never
         observes a partially-updated related-key set.
         """
-        with self._lock:
+        with self._lock, self._conn:
             now = datetime.now().astimezone().isoformat()
-            try:
-                for key, value in pairs.items():
-                    self._conn.execute(
-                        """
-                        INSERT INTO index_metadata (key, value, updated_at)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT(key) DO UPDATE SET
-                            value = excluded.value,
-                            updated_at = excluded.updated_at
-                        """,
-                        (key, value, now),
-                    )
-                for key in delete_keys:
-                    self._conn.execute("DELETE FROM index_metadata WHERE key = ?", (key,))
-                self._conn.commit()
-            except BaseException:
-                self._conn.rollback()  # as in `upsert`
-                raise
+            for key, value in pairs.items():
+                self._conn.execute(
+                    """
+                    INSERT INTO index_metadata (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, value, now),
+                )
+            for key in delete_keys:
+                self._conn.execute("DELETE FROM index_metadata WHERE key = ?", (key,))
 
     def get_all_metadata(self) -> dict[str, str]:
         """Return all index_metadata as a dict."""
