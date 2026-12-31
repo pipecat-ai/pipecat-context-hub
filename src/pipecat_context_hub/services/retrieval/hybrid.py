@@ -822,6 +822,12 @@ def _example_answer(
     """The answer for *result*, whose file has the chunks *records*. Reads no index."""
     chunk = result.chunk
     pieces, matched, problem = _file_pieces(chunk, records)
+    # Postgres holds a space for NUL. SQLite can hold the NUL: in example code that was indexed
+    # before `_cut_code` replaced it, and in other records. Such chunks prove their file only
+    # as they are stored, so it is replaced here and not before.
+    chunk = chunk.model_copy(update={"content": chunk.content.replace("\0", " ")})
+    if pieces is not None:
+        pieces = [piece.replace("\0", " ") for piece in pieces]
     gap = None
     if pieces is None:
         if input.line_start is not None:

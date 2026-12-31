@@ -79,7 +79,7 @@ from pipecat_context_hub.shared.types import (
     IngestResult,
 )
 from tests.unit.test_config import _REPO_ROOT, _import_script
-from tests.unit.test_example_file import FIXTURE, file_records
+from tests.unit.test_example_file import FIXTURE, cut_before_nul_was_replaced, file_records
 from tests.unit.test_index_store import (
     README_RECORDS,
     _make_record,
@@ -368,10 +368,14 @@ class TestSameAnswersAsEmbedded:
     def test_get_example(self, storage: StorageConfig, tmp_path: Path) -> None:
         text = FIXTURE.read_text(encoding="utf-8")
         long = "".join(f"def f{i}():\n    return '漢 {i}'\n\n\n" for i in range(2500))
+        old = "x = '\0'\n" * 300
         records = [
             *file_records(text, "a.py", capability_tags=["tts"], readme_content="# A\n" * 9000),
             *file_records(long, "a.pyi"),
             *file_records(_NUL_AT_A_BOUNDARY, "nul.js"),
+            # From before NUL was replaced at ingest: only SQLite holds it.
+            *file_records(old, "old.js", cut=cut_before_nul_was_replaced, readme_content="a\0b\n"),
+            *file_records(old, "old-damaged.js", cut=cut_before_nul_was_replaced)[1:],
             *file_records(text, "damaged.py")[1:],
         ]
         embedded = IndexStore(StorageConfig(data_dir=tmp_path / "embedded"), create=True)
@@ -380,7 +384,7 @@ class TestSameAnswersAsEmbedded:
         index = pg.PostgresServingIndex(storage)
         try:
             scopes: Counter[str] = Counter()
-            nul = [record for record in records if record.path == "nul.js"]
+            nul = [record for record in records if record.path.endswith(".js")]
             for record in [*nul, *records[:: len(records) // 40]]:
                 for line_start in (None, 1, 300):
                     request = GetExampleInput(example_id=record.chunk_id, line_start=line_start)
@@ -392,6 +396,8 @@ class TestSameAnswersAsEmbedded:
                     assert got == expected
                     if record.path == "nul.js" and line_start != 300:
                         assert got.files[0].content == _NUL_AT_A_BOUNDARY.replace("\0", " ")
+                    if record.path == "old.js" and line_start != 300:
+                        assert got.files[0].content == old.replace("\0", " ")
             assert set(scopes) == {"full_file", "excerpt", "chunk"}
         finally:
             index.close()

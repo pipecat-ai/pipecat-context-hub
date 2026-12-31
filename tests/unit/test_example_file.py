@@ -32,6 +32,7 @@ from pipecat_context_hub.services.retrieval.example_file import (
     fit_text,
 )
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
+from pipecat_context_hub.shared.code_chunks import chunk_code
 from pipecat_context_hub.shared.config import ChunkingConfig, StorageConfig
 from pipecat_context_hub.shared.exit_codes import EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.index_lock import RefreshInProgressError
@@ -58,6 +59,11 @@ _NOTES = IndexNotes(
 
 def _cut(text: str) -> list[str]:
     return _cut_code(text, ChunkingConfig())
+
+
+def cut_before_nul_was_replaced(text: str) -> list[str]:
+    """As in an index from before ``_cut_code`` did that."""
+    return chunk_code(text, max_tokens=256, overlap_tokens=25, prefer_boundaries=True)
 
 
 def file_records(
@@ -525,6 +531,39 @@ def test_every_answer_shares_its_space_in_the_same_order() -> None:
         cells["README below its part"] += kind == "long" and 0 < readme_size < 7_900
         cells["whole"] += file.content == text and not cut_names and not output.readme_truncated
     assert len(cells) == 7 and min(cells.values()) > 20, cells
+
+
+@pytest.mark.parametrize(
+    ("text", "scope"),
+    [
+        ("x = 1\0\n", "full_file"),
+        ("def\0f():\n    return '\0'\n\n" * 100, "full_file"),  # with spaces, cut elsewhere
+        ("\0" * 700 + "\n", "full_file"),
+        ("x = '\0'\n" * 9000, "excerpt"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["file", "fallback", "doc"])
+async def test_a_nul_in_an_older_index_is_a_space(
+    reader: _Reader, text: str, scope: str, kind: str
+) -> None:
+    """The index was made before NUL was replaced at ingest, and is not made again."""
+    stored = file_records(text, cut=cut_before_nul_was_replaced)
+    assert any("\0" in record.content for record in stored)
+    if kind == "fallback":
+        stored = [stored[0].model_copy(update={"metadata": {"chunk_index": 1}})]
+    elif kind == "doc":
+        stored = [stored[0].model_copy(update={"content_type": "doc"})]
+    reader.index.upsert(stored)
+    for record in {stored[0].chunk_id: stored[0], stored[-1].chunk_id: stored[-1]}.values():
+        output = await _get(reader, record.chunk_id)
+        (file,) = output.files
+        whole = text.replace("\0", " ") if kind == "file" else record.content.replace("\0", " ")
+        assert file.scope == (scope if kind == "file" else "chunk")
+        if file.scope == "excerpt":
+            whole = _shown(whole, file)
+        assert file.content.split("\n") == whole.split("\n")  # pytest is slow to compare long texts
+        assert output.metadata.summary == record.content[:200].replace("\0", " ")
+        assert "\\u0000" not in output.model_dump_json()
 
 
 def _texts(value: Any, name: str = "") -> Iterator[tuple[str, str]]:

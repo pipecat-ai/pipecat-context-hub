@@ -14,9 +14,10 @@ Part of the [Pipecat Context Hub documentation](README.md). For terminal usage, 
 | `get_hub_status` | Index health, reranker runtime state, record counts, framework version, commit SHAs, repo coverage (`indexed_repos`, `configured_no_records`, `catalog_groups_not_indexed`) |
 
 `get_example` returns one file, the one of the hit; `metadata.key_files` names others of the
-example. `files[0].scope` says what `content` holds:
+example. In `files[0].content` a NUL character of the file is a space, and `files[0].scope` says what
+it holds:
 
-- `full_file`: the whole file, with a space for each NUL character, as in the other two.
+- `full_file`: the whole file.
 - `excerpt`: lines `line_start` to `line_end` of `total_lines`. An answer has at most 50,000
   characters, so a long file comes as the lines around the match. To read on, call again with
   `line_start` (CLI `--line-start`) set to `line_end + 1`, until `line_end` equals `total_lines`;
