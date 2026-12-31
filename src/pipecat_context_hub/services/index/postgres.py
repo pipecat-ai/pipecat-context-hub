@@ -81,8 +81,8 @@ _KEEPALIVE = {
     "tcp_user_timeout": 20_000,  # milliseconds; for a query that is under way (Linux only)
 }
 _POOL_SIZE = 8
-# How many of them searches may hold together. The others are for the check before each
-# call and for lookups, which are fast, so slow searches never make those wait.
+# How many of them searches, and reads of a whole file, may hold together. The others are for
+# the check before each call and for lookups, which are fast, so those never wait for slow ones.
 _SEARCH_CONNECTIONS = 6
 # The longest that one read may run, unless the address, the role or the database sets
 # a limit of its own.
@@ -171,6 +171,13 @@ _RECORD = sql.SQL(
     "c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path, c.commit_sha, "
     "c.indexed_at, c.metadata_json"
 )
+# The same with null for the README. Not with the JSON functions: they fail on an escaped NUL
+# or half of a surrogate pair anywhere in the text. As `json.dumps` writes it, a quote inside
+# a string is escaped, so only the key itself can match.
+_RECORD_WITHOUT_README = sql.SQL(
+    "c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path, c.commit_sha, "
+    "c.indexed_at, regexp_replace(c.metadata_json, {readme}, '\"readme_content\": null')"
+).format(readme=sql.Literal(r'"readme_content": "(?:[^"\\]|\\.)*"'))
 
 
 # An address as a URL. Stricter than libpq, which accepts a password that is not
@@ -543,12 +550,12 @@ class _BuildReader:
             rows = self._select(sql.SQL("c.chunk_id = %s"), [query.filters["chunk_id"]], 1)
         elif query.filter_only:
             clauses, params = _filter_sql(query.filters)
-            rows = (
-                self._select(sql.SQL(" AND ").join(clauses), params, query.limit) if clauses else []
-            )
+            columns = _RECORD_WITHOUT_README if query.without_readme else _RECORD
+            where = sql.SQL(" AND ").join(clauses)
+            rows = self._select(where, params, query.limit, columns) if clauses else []
         else:
             rows = self._ranked(query)
-        return [
+        results = [
             IndexResult(
                 chunk=_record(row),
                 score=float(row[9]) if len(row) > 9 else 1.0,
@@ -556,13 +563,21 @@ class _BuildReader:
             )
             for row in rows
         ]
+        if query.without_readme:
+            for result in results:
+                result.chunk.metadata.pop("readme_content", None)
+        return results
 
     def _select(
-        self, where: sql.SQL | sql.Composed, params: list[Any], limit: int
+        self,
+        where: sql.SQL | sql.Composed,
+        params: list[Any],
+        limit: int,
+        columns: sql.SQL | sql.Composed = _RECORD,
     ) -> list[tuple[Any, ...]]:
         return self._run(
             sql.SQL("SELECT {} FROM {} c WHERE {} ORDER BY c.id LIMIT %s").format(
-                _RECORD, self._tables["chunk"], where
+                columns, self._tables["chunk"], where
             ),
             [*params, limit],
         )
@@ -1381,12 +1396,14 @@ class _Snapshot:
         def read() -> list[IndexResult]:
             return self.reader().keyword_search(query)
 
-        if query.filter_only or "chunk_id" in query.filters:  # a lookup
+        # A lookup is one record or a page of the docs. All chunks of a file can take as long
+        # as a search.
+        if "chunk_id" in query.filters or (query.filter_only and "source_url" not in query.filters):
             return await asyncio.to_thread(read)
         return await self._search(read)
 
     async def _search(self, read: Callable[[], list[IndexResult]]) -> list[IndexResult]:
-        """Run *read* on one of the threads for searches. It starts no query once this search
+        """Run *read* on one of the threads for slow reads. It starts no query once this search
         took too long."""
         if self._deadline is None:
             self._deadline = time.monotonic() + _SEARCH_TIMEOUT_SECS
@@ -1436,7 +1453,7 @@ class PostgresServingIndex:
         self._not_empty: int | None = None
         self._lock = threading.Lock()
         self._closed = False
-        # Every search read runs here, so together they hold no more connections than this.
+        # Every slow read runs here, so together they hold no more connections than this.
         self._searches = ThreadPoolExecutor(
             max_workers=_SEARCH_CONNECTIONS, thread_name_prefix="hub-postgres-search"
         )

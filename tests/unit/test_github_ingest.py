@@ -18,9 +18,7 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     CloneResult,
     GitHubRepoIngester,
     TagNotFoundError,
-    _chunk_by_boundaries,
-    _chunk_by_lines,
-    _chunk_code,
+    _cut_code,
     _discover_root_level_examples,
     _find_example_dirs,
     _force_rmtree,
@@ -33,7 +31,13 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     repo_ref_is_tainted,
 )
 from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO, FrameworkVersion
-from pipecat_context_hub.shared.config import HubConfig, StorageConfig
+from pipecat_context_hub.shared.code_chunks import (
+    _chunk_by_boundaries,
+    _chunk_by_lines,
+    chunk_code,
+    join_chunks,
+)
+from pipecat_context_hub.shared.config import ChunkingConfig, HubConfig, StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
 
 # ---------------------------------------------------------------------------
@@ -118,17 +122,17 @@ def _commit_and_push(
 
 
 # ---------------------------------------------------------------------------
-# _chunk_code tests
+# chunk_code tests
 # ---------------------------------------------------------------------------
 
 
 class TestChunkCode:
-    """Tests for the _chunk_code function."""
+    """Tests for the chunk_code function."""
 
     def test_small_file_single_chunk(self):
         """A file smaller than max_tokens returns a single chunk."""
         source = "x = 1\ny = 2\n"
-        chunks = _chunk_code(source, max_tokens=256)
+        chunks = chunk_code(source, max_tokens=256)
         assert len(chunks) == 1
         assert chunks[0] == source
 
@@ -139,7 +143,7 @@ class TestChunkCode:
             body = "\n".join(f"    line_{i}_{j} = {j}" for j in range(20))
             funcs.append(f"def func_{i}():\n{body}\n\n")
         source = "\n".join(funcs)
-        chunks = _chunk_code(source, max_tokens=100, overlap_tokens=0, prefer_boundaries=True)
+        chunks = chunk_code(source, max_tokens=100, overlap_tokens=0, prefer_boundaries=True)
         assert len(chunks) > 1
         # Each chunk should contain at least one function definition.
         for chunk in chunks:
@@ -148,13 +152,13 @@ class TestChunkCode:
     def test_line_based_fallback(self):
         """When prefer_boundaries=False, falls back to line splitting."""
         source = "\n".join(f"line_{i} = {i}" for i in range(200))
-        chunks = _chunk_code(source, max_tokens=50, overlap_tokens=5, prefer_boundaries=False)
+        chunks = chunk_code(source, max_tokens=50, overlap_tokens=5, prefer_boundaries=False)
         assert len(chunks) > 1
 
     def test_no_boundaries_falls_back(self):
         """File with no function/class defs falls back to line-based."""
         source = "\n".join(f"x_{i} = {i}" for i in range(200))
-        chunks = _chunk_code(source, max_tokens=50, overlap_tokens=0, prefer_boundaries=True)
+        chunks = chunk_code(source, max_tokens=50, overlap_tokens=0, prefer_boundaries=True)
         assert len(chunks) > 1
 
     def test_overlap_present(self):
@@ -164,7 +168,7 @@ class TestChunkCode:
             body = "\n".join(f"    v_{i}_{j} = {j}" for j in range(30))
             funcs.append(f"def func_{i}():\n{body}\n\n")
         source = "\n".join(funcs)
-        chunks = _chunk_code(source, max_tokens=80, overlap_tokens=10, prefer_boundaries=True)
+        chunks = chunk_code(source, max_tokens=80, overlap_tokens=10, prefer_boundaries=True)
         if len(chunks) >= 2:
             # The end of chunk 0 should appear at the start of chunk 1.
             tail = chunks[0][-20:]
@@ -172,8 +176,18 @@ class TestChunkCode:
 
     def test_empty_source(self):
         """Empty string returns single empty chunk."""
-        chunks = _chunk_code("", max_tokens=256)
+        chunks = chunk_code("", max_tokens=256)
         assert chunks == [""]
+
+    @pytest.mark.parametrize("before", ["", "def", "class", "async def", "async", "@", "\n", "x"])
+    @pytest.mark.parametrize("after", ["", "def f():", "f():", "\n", "\r\n"])
+    def test_what_is_stored_is_what_postgres_can_hold(self, before: str, after: str):
+        """Wherever a NUL is, its space leads to one cut, from which the file is rebuilt."""
+        source = "".join(f"{before}\0{after}{'y' * (i % 90)}\n" for i in range(150))
+        chunks = _cut_code(source, ChunkingConfig())
+        assert len(chunks) > 2 and not any("\0" in chunk for chunk in chunks)
+        pieces = join_chunks(chunks, max_tokens=256, overlap_tokens=25, prefer_boundaries=True)
+        assert pieces is not None and "".join(pieces) == source.replace("\0", " ")
 
 
 # ---------------------------------------------------------------------------
@@ -1513,6 +1527,28 @@ class TestGitHubRepoIngester:
         paths = {r.path for r in records}
         assert any("chatbot" in p for p in paths)
         assert any("storytelling" in p for p in paths)
+
+    async def test_a_nul_is_a_space_before_the_code_is_cut(self, tmp_path: Path):
+        """Postgres stores a space for it. "def" and a space start a function, "def" and NUL
+        do not, so cutting first would give the two storages texts that are cut differently."""
+        source = "".join(f"def\0function_{i}():\n    return '\0{i}'\n\n\n" for i in range(100))
+        repo_dir = _create_fake_repo(
+            tmp_path / "data" / "repos",
+            "test-org_test-examples",
+            {"chatbot/main.py": source, "sidekick.py": source + "# root\n"},
+        )
+        writer = _make_mock_writer()
+        config = self._make_config(tmp_path, repos=["test-org/test-examples"])
+        ingester = GitHubRepoIngester(config, writer)
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, "sha", None)
+        ):
+            await ingester.ingest()
+
+        records: list[ChunkedRecord] = writer.upsert.call_args[0][0]
+        for path, text in (("chatbot/main.py", source), ("sidekick.py", source + "# root\n")):
+            chunks = [r.content for r in records if r.path == path]
+            assert chunks == chunk_code(text.replace("\0", " ")) and len(chunks) > 2
 
 
 # ---------------------------------------------------------------------------

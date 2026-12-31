@@ -228,9 +228,9 @@ Current controls:
   in that read are accepted. Request bodies over 4 MiB are refused with 413 (the
   SDK's limit)
 - the length of a tool's arguments is checked before anything else reads them and
-  before a search takes a slot
-- searches and reranks running at once are capped; a search that gets no slot
-  in time is turned away
+  before a call takes a slot
+- searches and `get_example` calls running at once are capped, and so are reranks;
+  a call that gets no slot in time is turned away
 - a search keeps its slot until its threads end, so a disconnect cannot start
   more work than the cap. A disconnect cancels the call of an MCP 2026-07-28
   client; an older client's abandoned search still runs to the end

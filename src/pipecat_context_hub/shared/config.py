@@ -366,15 +366,15 @@ class ServerConfig(BaseModel):
     max_concurrent_searches: int = Field(
         default=_DEFAULT_MAX_CONCURRENT_SEARCHES,
         description=(
-            "HTTP only: searches, and reranks, running at once. "
+            "HTTP only: search and get_example calls, and reranks, running at once. "
             "Override via PIPECAT_HUB_MAX_CONCURRENT_SEARCHES."
         ),
     )
     search_wait_secs: float = Field(
         default=_DEFAULT_SEARCH_WAIT_SECS,
         description=(
-            "HTTP only: how long a search waits for a slot before it is turned away. "
-            "Override via PIPECAT_HUB_SEARCH_WAIT_SECS. 0 does not wait."
+            "HTTP only: how long a search or get_example call waits for a slot before it is "
+            "turned away. Override via PIPECAT_HUB_SEARCH_WAIT_SECS. 0 does not wait."
         ),
     )
     shutdown_wait_secs: float = Field(

@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
+import json
 import random
-from collections.abc import Generator
+import re
+import sqlite3
+import tracemalloc
+from collections.abc import Callable, Generator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -593,6 +599,74 @@ class TestVectorIndexBatchStress:
 # ---------------------------------------------------------------------------
 
 
+# What the metadata around a README, and the README, can hold. In SQL it is removed from the
+# text of the JSON, so quotes, escapes, look-alikes and the place of the key matter.
+_README = "readme_content"
+_AROUND_README: list[dict[str, Any]] = [
+    {},
+    {"a": 1, "z": [True, None, 1.5, "é漢😀"]},
+    {"a": 1, _README: "# plain\n" * 9000, "z": "last"},
+    {_README: "é漢😀" * 9000, "z": 1},
+    {"a": 1, _README: "\\"},
+    {_README: ""},
+    {_README: None, "a": 1},
+    {_README: '"' * 9000 + "\\" * 9001, "a": "b"},
+    {"a": "\0", _README: "\0\x01" * 9000, "z": "\ud800"},
+    {_README: "half \ud800 pair", "a": [_README]},
+    {"a": f'"{_README}": "kept" \\', _README: f'"{_README}": "in" \\', "z": f'"{_README}'},
+    {"a": f', "{_README}": "', "z": f'", "{_README}": "kept"'},
+]
+README_RECORDS = [
+    _make_record(f"readme-{i}", source_url="https://example.com/readme", metadata=metadata)
+    for i, metadata in enumerate(_AROUND_README)
+]
+
+
+def assert_only_the_readme_is_left_out(search: Callable[[IndexQuery], list[IndexResult]]) -> None:
+    """``without_readme`` changes nothing else in the answer."""
+    filters = {"source_url": "https://example.com/readme"}
+    query = IndexQuery(query_text="", filters=filters, filter_only=True, limit=100)
+    expected = search(query)
+    assert [r.chunk.metadata for r in expected] == [r.metadata for r in README_RECORDS]
+    for result in expected:
+        result.chunk.metadata.pop(_README, None)
+    assert search(query.model_copy(update={"without_readme": True})) == expected
+
+
+def _fts_row(chunk_id: str, content: str = "old") -> ChunkedRecord:
+    return _make_record(
+        chunk_id=chunk_id, content=content, content_type="code", source_url="s", repo="r"
+    )
+
+
+_OLD, _ZERO = {"a": "old", "b": "old"}, {"a": "0", "b": "0"}
+# Every write of `FTSIndex`, with the records and the metadata after it.
+FTS_WRITES: dict[str, tuple[Callable[[FTSIndex], object], dict[str, str], dict[str, str]]] = {
+    "clear": (lambda i: i.clear(), {}, _ZERO),
+    "clear_metadata": (lambda i: i.clear_metadata(), _OLD, {}),
+    "upsert": (
+        lambda i: i.upsert([_fts_row("a", "new"), _fts_row("b", "new")]),
+        {"a": "new", "b": "new"},
+        _ZERO,
+    ),
+    "delete_by_content_type": (lambda i: i.delete_by_content_type("code"), {}, _ZERO),
+    "delete_by_repo": (lambda i: i.delete_by_repo("r"), {}, _ZERO),
+    "delete_by_source": (lambda i: i.delete_by_source("s"), {}, _ZERO),
+    "set_metadata": (lambda i: i.set_metadata("b", "1"), _OLD, {"a": "0", "b": "1"}),
+    "delete_metadata": (lambda i: i.delete_metadata("b"), _OLD, {"a": "0"}),
+    "set_metadata_batch": (
+        lambda i: i.set_metadata_batch({"a": "1", "b": "1"}),
+        _OLD,
+        {"a": "1", "b": "1"},
+    ),
+    "set_metadata_batch with a delete": (
+        lambda i: i.set_metadata_batch({"a": "1"}, delete_keys=["b"]),
+        _OLD,
+        {"a": "1"},
+    ),
+}
+
+
 class TestFTSIndex:
     @pytest.fixture()
     def fts_index(self, tmp_path: Path) -> Generator[FTSIndex, None, None]:
@@ -626,6 +700,91 @@ class TestFTSIndex:
         results = fts_index.search(query)
         assert len(results) == 1
         assert results[0].chunk.content == "updated pipecat content"
+
+    def test_a_failed_upsert_leaves_nothing(self, fts_index: FTSIndex):
+        """The next write that succeeds must not store the first part of the failed one."""
+        good, bad = _make_records(2)
+        bad = bad.model_copy(update={"metadata": {"not": object()}})
+        with pytest.raises(TypeError):
+            fts_index.upsert([good, bad])
+        fts_index.upsert([_make_record(chunk_id="later", content="pipecat later")])
+
+        results = fts_index.search(IndexQuery(query_text="pipecat", limit=10))
+        assert [r.chunk.chunk_id for r in results] == ["later"]
+
+    def test_a_failed_metadata_batch_leaves_nothing(self, fts_index: FTSIndex):
+        with pytest.raises(sqlite3.Error):
+            fts_index.set_metadata_batch({"a": "1", "b": object()})  # type: ignore[dict-item]
+        fts_index.set_metadata("later", "1")
+        assert fts_index.get_all_metadata() == {"later": "1"}
+
+    @pytest.mark.parametrize("failure", ["statement", "COMMIT", None])
+    @pytest.mark.parametrize("call", FTS_WRITES)
+    def test_a_write_is_stored_whole_or_not_at_all(
+        self, fts_index: FTSIndex, call: str, failure: str | None
+    ):
+        """And at once: a later write must not store what an earlier one has left."""
+        write, chunks, metadata = FTS_WRITES[call]
+        fts_index.upsert([_fts_row("a"), _fts_row("b")])
+        fts_index.set_metadata_batch({"a": "0", "b": "0"})
+        conn = fts_index._conn
+        other = sqlite3.connect(fts_index._sqlite_path, timeout=0)
+
+        def stored() -> tuple[dict[str, str], dict[str, str]]:
+            words = "SELECT chunk_id FROM chunks_fts f JOIN chunks c ON c.rowid = f.rowid"
+            texts = dict(other.execute("SELECT chunk_id, content FROM chunks"))
+            for word in ("old", "new"):  # the search table goes with the other one
+                found = {row[0] for row in other.execute(f"{words} WHERE f.content MATCH '{word}'")}
+                assert found == {key for key, text in texts.items() if text == word}
+            return texts, dict(other.execute("SELECT key, value FROM index_metadata"))
+
+        before = stored()
+        assert before == ({"a": "old", "b": "old"}, {"a": "0", "b": "0"})
+        if failure == "statement":  # at the row "b", which comes after another one
+            for table, key in (("chunks", "chunk_id"), ("index_metadata", "key")):
+                for event, row in (("INSERT", "new"), ("DELETE", "old")):
+                    conn.execute(
+                        f"CREATE TEMP TRIGGER no_{event}_{table} BEFORE {event} ON main.{table}"
+                        f" WHEN {row}.{key} = 'b' BEGIN SELECT RAISE(ABORT, 'refused'); END"
+                    )
+        elif failure == "COMMIT":
+            conn.set_authorizer(
+                lambda action, what, *_: (
+                    sqlite3.SQLITE_DENY
+                    if (action, what) == (sqlite3.SQLITE_TRANSACTION, "COMMIT")
+                    else sqlite3.SQLITE_OK
+                )
+            )
+        with pytest.raises(sqlite3.Error) if failure else contextlib.nullcontext():
+            write(fts_index)
+        conn.set_authorizer(None)
+        after = before if failure else (chunks, metadata)
+        assert stored() == after
+        assert not conn.in_transaction
+        other.execute("BEGIN IMMEDIATE")  # no lock is left either
+        other.rollback()
+
+        fts_index.set_metadata("later", "1")
+        fts_index.upsert([_fts_row("later")])
+        assert stored() == ({**after[0], "later": "old"}, {**after[1], "later": "1"})
+        other.close()
+
+    def test_every_write_is_in_the_table_above(self):
+        writes = {
+            name
+            for name, method in vars(FTSIndex).items()
+            if inspect.isfunction(method)
+            and re.search(r"INSERT INTO|DELETE FROM|UPDATE ", inspect.getsource(method))
+        }
+        assert writes - {"__init__"} == {call.split()[0] for call in FTS_WRITES}
+
+    def test_a_delete_that_finds_nothing_begins_no_write(self, fts_index: FTSIndex):
+        statements: list[str] = []
+        fts_index._conn.set_trace_callback(statements.append)
+        assert fts_index.delete_by_content_type("code") == 0
+        assert fts_index.delete_by_repo("r") == 0
+        assert fts_index.delete_by_source("s") == 0
+        assert len(statements) == 3 and all(s.startswith("SELECT") for s in statements)
 
     def test_delete_by_source(self, fts_index: FTSIndex):
         records = [
@@ -767,6 +926,82 @@ class TestFTSIndex:
         assert len(results) == 2
         paths = {r.chunk.path for r in results}
         assert paths == {"/docs/guides/setup.md", "/docs/api/ref.md"}
+
+    def test_filter_by_source_url_is_exact(self, fts_index: FTSIndex):
+        fts_index.upsert(
+            [
+                _make_record(chunk_id=name, source_url=f"https://github.com/o/r/blob/sha/{name}")
+                for name in ("a.ts", "a.tsx", "A.ts")
+            ]
+        )
+        query = IndexQuery(
+            query_text="",
+            filters={"source_url": "https://github.com/o/r/blob/sha/a.ts"},
+            filter_only=True,
+        )
+        assert [r.chunk.chunk_id for r in fts_index.search(query)] == ["a.ts"]
+
+    def test_without_readme(self, fts_index: FTSIndex):
+        fts_index.upsert(README_RECORDS)
+        assert_only_the_readme_is_left_out(fts_index.search)
+
+    @pytest.mark.parametrize("rows", [1, 40])
+    @pytest.mark.parametrize(
+        "metadata",
+        [{"a": 1, _README: "# line\n" * 9000}, {"a": 1}, {}],
+        ids=["readme", "none", "{}"],
+    )
+    @pytest.mark.parametrize("without_readme", [True, False])
+    def test_filter_only_reads_row_by_row(
+        self, fts_index: FTSIndex, without_readme: bool, metadata: dict[str, Any], rows: int
+    ):
+        """The memory for what is not returned does not grow with the number of rows."""
+        fts_index.upsert(
+            [_make_record(str(i), source_url="u", metadata=metadata) for i in range(rows)]
+        )
+        # SQLite can be built with FTS5 but without JSON (``SQLITE_OMIT_JSON``).
+        fts_index._conn.set_authorizer(
+            lambda action, _, name, *__: (
+                sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_FUNCTION and (name or "").startswith("json")
+                else sqlite3.SQLITE_OK
+            )
+        )
+        query = IndexQuery(
+            query_text="",
+            filters={"source_url": "u"},
+            filter_only=True,
+            without_readme=without_readme,
+            limit=100,
+        )
+        tracemalloc.start()
+        try:
+            got = fts_index.search(query)
+            kept, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        left = {k: v for k, v in metadata.items() if not (without_readme and k == _README)}
+        assert [result.chunk.metadata for result in got] == [left] * rows
+        # The row before, the row being read and its parsed form: 4 copies at most, never 40.
+        assert peak - kept < 4 * 70_000
+
+    def test_a_row_that_cannot_be_read_leaves_no_open_statement(self, tmp_path: Path):
+        """An open one would keep its state of the database, and block a checkpoint."""
+        path = tmp_path / "metadata.db"
+        index = FTSIndex(path, create=True)
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            index.upsert([_make_record(name, source_url="u") for name in ("a", "b", "c")])
+            other.execute("UPDATE chunks SET metadata_json = '{' WHERE chunk_id = 'b'")
+            other.commit()
+            query = IndexQuery(query_text="", filters={"source_url": "u"}, filter_only=True)
+            with pytest.raises(json.JSONDecodeError) as error:
+                index.search(query)
+            busy = other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            assert (error.value.pos, busy) == (1, 0)
+        finally:
+            other.close()
+            index.close()
 
     def test_filter_by_capability_tags(self, fts_index: FTSIndex):
         records = [

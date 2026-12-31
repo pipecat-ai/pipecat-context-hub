@@ -58,6 +58,19 @@ This changelog retains repository and Context Hub package history.
   calls it only from its HTTP server and HTTP clients, which the hub never uses.
 
 ### Fixed
+- **`get_example` returns the whole file.** It promised full source files and returned one chunk of
+  one, often about ten lines. It now returns the file that the hit comes from, and
+  `files[0].scope` says so: `full_file`, `excerpt` or `chunk`. An answer has at most 50,000
+  characters. A longer file comes as the lines around the match, and the new input `line_start`
+  (CLI `--line-start`) reads the rest in steps; above 1 it leaves the README out. The new field
+  `readme_truncated` says that the README was cut. `citation.line_range` gives the lines of the indexed
+  chunk, and the new field `capability_tags` has the tags that `search_examples` shows. With
+  `serve --transport http` it takes one of the search slots. `audit` calls its result large only
+  above 50 KB, not 30 KB as for the other tools. No re-index is needed.
+- **A failed write to the keyword index leaves nothing behind.** If one record of a repo could not
+  be stored, the next successful write also stored the records before it. The same goes for the
+  metadata of the index, such as the time of the last `refresh`, and for any write or delete that
+  failed only when it was committed.
 - **Docs pages keep the names of parameters and fields.** Only the description of each was indexed,
   without its name, type, default or whether it is required, for more than 4,600 of them. Code is
   now unchanged. Before, tags in it were removed, and two or more blank lines in a row became one.

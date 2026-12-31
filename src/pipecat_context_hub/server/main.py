@@ -298,8 +298,8 @@ def create_server(
     no default, as in ``cli_query._QueryRuntime``: an empty set would silently
     misclassify every configured repo and let the hint suggest tainted ones.
 
-    *search_limit*, when given, caps how many search tool calls run at once;
-    a call it turns away is answered as a tool error.
+    *search_limit*, when given, caps how many calls of the tools with ``takes_slot``
+    run at once; a call it turns away is answered as a tool error.
 
     *one_call* surrounds each tool call, *unavailable_reason* included (see
     ``ManagedIndex.one_call``).
@@ -320,7 +320,7 @@ def create_server(
         )
 
     tool_registry = tuple(iter_tool_definitions(include_hub_status=index_store is not None))
-    search_tools = {definition.name for definition in tool_registry if definition.is_search}
+    slot_tools = {definition.name for definition in tool_registry if definition.takes_slot}
 
     async def list_tools(
         _ctx: Any, _params: types.PaginatedRequestParams | None
@@ -433,7 +433,7 @@ def create_server(
                 return await asyncio.to_thread(finish_response, result_json, notes)
 
             # The notes are inside the limit too, so a drain covers whole calls.
-            if search_limit is not None and name in search_tools:
+            if search_limit is not None and name in slot_tools:
                 text = await search_limit.run(answer)
             else:
                 text = await answer()

@@ -126,6 +126,7 @@ src/pipecat_context_hub/
 ├── shared/
 │   ├── types.py                    # 25+ Pydantic models (data contracts)
 │   ├── interfaces.py               # Service protocols
+│   ├── code_chunks.py              # Cuts example code into chunks at ingest, and joins them again for get_example
 │   └── config.py                   # Configuration models
 ├── services/
 │   ├── embedding.py                # EmbeddingService + EmbeddingIndexWriter
@@ -133,7 +134,7 @@ src/pipecat_context_hub/
 │   ├── ingest/
 │   │   ├── ast_extractor.py        # Python AST (classes, methods, imports, yields, calls)
 │   │   ├── docs_crawler.py         # llms-full.txt ingester + markdown chunker
-│   │   ├── github_ingest.py        # Git clone/fetch + code chunking
+│   │   ├── github_ingest.py        # Git clone/fetch + example code records
 │   │   ├── pipecat_versions.py     # Which Pipecat version the code of a repo is for
 │   │   ├── source_ingest.py        # Source code chunking + module metadata
 │   │   ├── ingest_filters.py       # Per-file filters shared by github/source ingest (Storybook exclusion, content-hash dedup) + `is_plain_file`/`is_plain_dir` (refuse a symlinked example path; Windows junctions are skipped by the same check but untested)
@@ -145,6 +146,7 @@ src/pipecat_context_hub/
 │   │   └── store.py                # Unified IndexStore facade
 │   └── retrieval/
 │       ├── decompose.py            # Multi-concept query decomposition
+│       ├── example_file.py         # What get_example returns of a file, within its size limit
 │       ├── hybrid.py               # HybridRetriever (8 tool methods)
 │       ├── rerank.py               # RRF + code-intent reranking
 │       ├── cross_encoder.py        # Cross-encoder reranker
@@ -154,7 +156,7 @@ src/pipecat_context_hub/
     ├── main.py                     # MCP server setup
     ├── transport.py                # stdio transport
     ├── http_transport.py           # stateless HTTP transport, Host rules, shutdown
-    ├── search_limit.py             # cap on concurrent searches (HTTP only)
+    ├── search_limit.py             # cap on concurrent searches and get_example calls (HTTP only)
     └── tools/                      # Per-tool handler modules
 
 dashboard/

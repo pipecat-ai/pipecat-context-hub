@@ -132,7 +132,7 @@ def mock_retriever():
     retriever.get_example.return_value = GetExampleOutput(
         example_id="e1",
         metadata=TaxonomyEntry(example_id="e1", repo="r", path="p"),
-        files=[ExampleFile(path="f.py", content="pass", language="python")],
+        files=[ExampleFile(path="f.py", content="pass", language="python", scope="full_file")],
         citation=_citation(),
         detected_symbols=[],
         evidence=_evidence(),
@@ -463,10 +463,8 @@ SEARCH_CALLS: list[tuple[str, dict[str, Any]]] = [
     ("search_api", {"query": "x"}),
     ("get_code_snippet", {"symbol": "X"}),
 ]
-UNLIMITED_CALLS: list[tuple[str, dict[str, Any]]] = [
-    ("get_doc", {"doc_id": "d1"}),
-    ("get_example", {"example_id": "e1"}),
-]
+LIMITED_CALLS = [*SEARCH_CALLS, ("get_example", {"example_id": "e1"})]
+UNLIMITED_CALLS: list[tuple[str, dict[str, Any]]] = [("get_doc", {"doc_id": "d1"})]
 
 
 class _ServingStub:
@@ -520,7 +518,7 @@ def _block_searches(retriever: Any, gate: Gate) -> None:
         await asyncio.to_thread(gate.block)
         return DEFAULT
 
-    for name, _ in SEARCH_CALLS:
+    for name, _ in LIMITED_CALLS:
         getattr(retriever, name).side_effect = search
 
 
@@ -572,7 +570,7 @@ class TestEventLoopStaysPrompt:
 
 
 class TestSearchLimitDispatch:
-    @pytest.mark.parametrize(("name", "args"), SEARCH_CALLS)
+    @pytest.mark.parametrize(("name", "args"), LIMITED_CALLS)
     async def test_full_limit_is_a_tool_error(self, mock_retriever, name, args):
         gate = Gate()
         _block_searches(mock_retriever, gate)
@@ -1584,13 +1582,16 @@ class TestServerInstructions:
         assert "`indexed_repos` and `configured_no_records` out of a public bug report" in flat
         assert "private" in flat
 
-    def test_the_registry_says_which_tools_are_searches(self):
-        """The search limit reads it, and the session audit's own list must agree."""
+    def test_the_registry_says_which_tools_take_a_slot(self):
+        """The search limit reads it. The session audit's own list must agree, but for
+        ``get_example``, which takes a slot because it reads a whole file."""
         from pipecat_context_hub.audit.shell import SEARCH_TOOLS
         from pipecat_context_hub.server.dispatch import iter_tool_definitions
 
-        tools = {t.name: t.is_search for t in iter_tool_definitions(include_hub_status=True)}
-        assert {name for name, is_search in tools.items() if is_search} == SEARCH_TOOLS
+        tools = {t.name: t.takes_slot for t in iter_tool_definitions(include_hub_status=True)}
+        assert {name for name, takes_slot in tools.items() if takes_slot} == SEARCH_TOOLS | {
+            "get_example"
+        }
 
     def test_docs_tool_examples_come_from_one_source(self):
         """``area`` and ``path`` examples match on every caller-facing surface.
@@ -1633,6 +1634,29 @@ class TestServerInstructions:
             assert norm(GET_DOC_PATH_RULE) in norm(surface)
         for surface in (get_help, section_schema, get_tool):
             assert norm(GET_DOC_SECTION_NOTE) in norm(surface)
+
+    def test_get_example_says_what_it_returns(self):
+        """It promised "full source files", and returned a fragment of one."""
+        import click.testing
+
+        from pipecat_context_hub.cli_query import get_example_command, search_examples_command
+        from pipecat_context_hub.server.dispatch import iter_tool_definitions
+
+        runner = click.testing.CliRunner()
+        tool = next(t for t in iter_tool_definitions() if t.name == "get_example")
+        get_help = runner.invoke(get_example_command, ["--help"]).output
+        docs = (Path(__file__).parents[2] / "docs" / "tools.md").read_text(encoding="utf-8")
+        reads_on = tool.input_schema["properties"]["line_start"]["description"]
+        assert "until line_end equals total_lines" in reads_on
+        content = ExampleFile.model_fields["content"].description
+        assert content and "NUL" in content and "NUL" in docs
+        for surface in (tool.description, get_help, docs):
+            for name in ("scope", "full_file", "excerpt", "chunk", "line_end", "total_lines"):
+                assert name in surface
+            assert "line_start" in surface or "--line-start" in surface
+        search_help = runner.invoke(search_examples_command, ["--help"]).output
+        for surface in (tool.description, get_help, docs, search_help):
+            assert "full source file" not in " ".join(surface.split()).lower()
 
 
 class TestSupportLinks:

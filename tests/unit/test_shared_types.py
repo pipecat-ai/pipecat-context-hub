@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
 from pipecat_context_hub.shared.types import (
     CapabilityTag,
     ChunkedRecord,
@@ -126,7 +128,34 @@ class TestIndexQuery:
         with pytest.raises(Exception):
             IndexQuery(query_text="x", limit=0)
         with pytest.raises(Exception):
-            IndexQuery(query_text="x", limit=501)
+            IndexQuery(query_text="x", limit=2001)
+        assert IndexQuery(query_text="x", limit=2000).limit == 2000
+
+    @pytest.mark.parametrize("chunk_id", [{}, {"chunk_id": "a"}])
+    @pytest.mark.parametrize("filter_only", [False, True])
+    @pytest.mark.parametrize(
+        ("source_url", "without_readme"),
+        [({}, False), ({"source_url": "u"}, False), ({}, True), ({"source_url": "u"}, True)],
+    )
+    def test_an_option_that_would_be_ignored_is_refused(
+        self,
+        chunk_id: dict[str, str],
+        filter_only: bool,
+        source_url: dict[str, str],
+        without_readme: bool,
+    ):
+        """Only a read by metadata filters knows ``source_url`` and ``without_readme``."""
+        query = {
+            "query_text": "x",
+            "filters": chunk_id | source_url,
+            "filter_only": filter_only,
+            "without_readme": without_readme,
+        }
+        if (source_url or without_readme) and (chunk_id or not filter_only):
+            with pytest.raises(ValueError, match="only with filter_only and without chunk_id"):
+                IndexQuery.model_validate(query)
+        else:
+            assert IndexQuery.model_validate(query).model_dump(include=set(query)) == query
 
 
 class TestIndexResult:
@@ -364,7 +393,11 @@ class TestGetExample:
         out = GetExampleOutput(
             example_id="ex-1",
             metadata=TaxonomyEntry(example_id="ex-1", repo="r/r", path="p"),
-            files=[ExampleFile(path="main.py", content="print('hi')", language="python")],
+            files=[
+                ExampleFile(
+                    path="main.py", content="print('hi')", language="python", scope="full_file"
+                )
+            ],
             citation=_make_citation(),
             detected_symbols=["main", "Pipeline"],
             evidence=_make_evidence(),

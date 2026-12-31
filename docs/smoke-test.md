@@ -736,6 +736,15 @@ the indexed pipecat version; re-verify against the current registry if they drif
     code block. Text that two chunks share was once shown twice. Unit-side counterparts:
     `test_a_page_has_no_line_twice`, `test_a_chunk_says_how_much_of_it_repeats_the_one_before`.
 
+75. **The whole file of an example.** `search-examples "function calling"`, then `get-example`
+    with the ID of a hit whose file is longer than its snippet, such as
+    `examples/turn-management/turn-management-detect-user-waiting.py` (it once returned about
+    ten lines, from the middle of a comment). `files[0].scope` is `full_file`, `content` starts
+    with the first line of the file and equals it at the commit in `citation.commit_sha`, and
+    `citation.line_range` lies inside it. Then take a hit in a file of more than 50,000
+    characters: `scope` is `excerpt`, and `--line-start` with `line_end + 1` continues it
+    without a gap until `line_end` equals `total_lines`. Run it with both storages when the index code changed.
+
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.
 

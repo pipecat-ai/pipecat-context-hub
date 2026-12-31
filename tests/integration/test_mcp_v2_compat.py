@@ -58,7 +58,7 @@ EXPECTED_TOOL_SCHEMAS = {
     "get_example": {
         "title": "GetExampleInput",
         "required": ["example_id"],
-        "properties": {"example_id", "include_readme"},
+        "properties": {"example_id", "include_readme", "line_start"},
     },
     "get_code_snippet": {
         "title": "GetCodeSnippetInput",

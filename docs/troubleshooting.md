@@ -198,7 +198,8 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   could not be fetched, the next `refresh` that can fetch it decides again. Name a commit in
   `PIPECAT_HUB_TAINTED_REFS` instead of a tag to avoid the second case.
 - **`The index database took too long to answer`** — one read ran into the limit of 8 seconds, or
-  into the `statement_timeout` you set, or a whole search took more than 15 seconds. Search for fewer or less common words, or check the load
+  into the `statement_timeout` you set, or a whole search took more than 15 seconds, or
+  `get_example` waited longer than that for its turn to read the file. Search for fewer or less common words, or check the load
   of the server.
 - **`An old copy of the index could not be deleted yet`** — this does not stop the `refresh`.
   Something still reads that copy, and the next `refresh` deletes it.
@@ -232,8 +233,8 @@ The options and limits are in [the command-line guide](cli.md#serving-over-http)
 - **A client gets 403** — the request has an `Origin` header that is not listed,
   not valid or repeated, as when a web page on another host calls the hub.
 - **A tool returns `The Pipecat context hub is busy`** — every search slot stayed
-  taken for the whole search wait. Retry; if it happens often, see the search
-  settings in [configuration.md](configuration.md).
+  taken for as long as the call may wait. `get_example` takes one too. Retry; if it happens
+  often, see the search settings in [configuration.md](configuration.md).
 - **A client stops connecting after `install`** — `install` replaced its HTTP
   entry with a stdio one. Add the URL again.
 - **Ctrl-C does not stop it at once** — it is waiting for running calls or for

@@ -18,8 +18,8 @@ Part of the [Pipecat Context Hub README](README.md). This file owns the `PIPECAT
 | `PIPECAT_HUB_IDLE_TIMEOUT_SECS` | `1800` | stdio only. Idle backstop: exit `serve` if no MCP request arrives for this many seconds. **Auto-disabled** when `serve` has reliable client-death detection (direct-parent launch, or `uv run` with a resolvable grandparent) — it would otherwise reap a warm hub mid-session. Stays armed when detection is unavailable (Windows, parent-watch disabled, unresolved grandparent). Set an explicit value (incl. `0`) to override the auto-decision. |
 | `PIPECAT_HUB_PARENT_WATCH_INTERVAL` | `2.0` | stdio only. Hidden tuning knob (primarily for tests): poll interval (seconds) for the parent-death watchdog. Floored at `0.1s` when non-zero. Set to `0` to disable the watchdog. |
 | `PIPECAT_HUB_WARMUP` | `1` | Pre-warm embedding + cross-encoder at `serve` boot so the first MCP query doesn't pay the cold-start cost on supported POSIX hosts. Set to `0` to skip (faster boot, slower first query). |
-| `PIPECAT_HUB_MAX_CONCURRENT_SEARCHES` | `8` | `serve --transport http` only: search calls running at once, and reranks running at once. At least `1` |
-| `PIPECAT_HUB_SEARCH_WAIT_SECS` | `5` | `serve --transport http` only: seconds a search waits for a free slot before the client is asked to retry. `0` does not wait |
+| `PIPECAT_HUB_MAX_CONCURRENT_SEARCHES` | `8` | `serve --transport http` only: search and `get_example` calls running at once, and reranks running at once. At least `1` |
+| `PIPECAT_HUB_SEARCH_WAIT_SECS` | `5` | `serve --transport http` only: seconds a search or `get_example` call waits for a free slot before the client is asked to retry. `0` does not wait |
 | `PIPECAT_HUB_SHUTDOWN_WAIT_SECS` | `8` | `serve --transport http` only: seconds from SIGTERM or Ctrl-C to exit, at most, for running calls to finish and the index to close; about one more second can follow for cleanup. `0` exits at once and may leave the index open |
 
 The HTTP transport, address and port are set only by `serve` options (`--transport`,
@@ -152,8 +152,9 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   data directory do not share that lock, with either kind of storage. Do not run their refreshes at
   the same time, or give each container its own data directory.
 - **A read stops after 8 seconds**, and a search that makes several of them starts no more after
-  15 seconds. `serve` runs at most six reads of searches at once, so that they never block status
-  and lookup calls. To choose another limit for one read, set `statement_timeout` for the user or
+  15 seconds. `serve` runs at most six reads of searches and `get_example` at once, so that they
+  never block status and lookup calls. The 15 seconds include the wait for a turn, and they hold
+  for the file that `get_example` reads, too: if its turn comes later, it is not read. To choose another limit for one read, set `statement_timeout` for the user or
   the database in Postgres. A `refresh` ignores the time limits that are set there.
 - **Results** are the same as with the files for keyword search. For meaning-based search,
   Postgres compares every record and Chroma uses an approximation, so Postgres can find a

@@ -11,6 +11,9 @@ independent plugin release history and is included in prepared plugin copies.
 - The `explore` skill now tells the agent that a `check_deprecation` response with a null
   `status` and `candidates` is a hint for a bare member name (query one of the listed
   symbols), not a clean `current`.
+- The `explore` skill now reads `files[0].scope` of a `get_example` answer, to tell a whole file
+  from a part of one, and reads a long file on with `line_start`. With an older Context Hub, which
+  has neither, it treats the answer as a fragment.
 
 ### Fixed
 
