@@ -3031,6 +3031,100 @@ class TestIndexesThatShareADataDir:
             assert pins == {"code": {expected[0]}, "source": {expected[1]}}, what
             assert stamp == expected[2], what
 
+    _CANDIDATE = ("head", pipecat_versions.FrameworkVersion("1.1.0rc1", 0))
+    _FINAL = ("head", pipecat_versions.FrameworkVersion("1.1.0", 0))
+    _UNKNOWN = ("head", pipecat_versions.FrameworkVersion())
+    _OLD_COMMIT = ("v1.0.0", pipecat_versions.FrameworkVersion("1.0.0", 0))
+
+    @pytest.mark.parametrize(
+        ("before", "after", "options"),
+        [
+            (_CANDIDATE, _FINAL, []),
+            (_CANDIDATE, _UNKNOWN, []),
+            (_UNKNOWN, _FINAL, []),
+            (_OLD_COMMIT, _FINAL, []),
+            (_FINAL, _FINAL, ["--force"]),
+        ],
+        ids=["another release", "none any more", "a first one", "another commit", "the same"],
+    )
+    def test_a_refresh_that_is_interrupted(
+        self,
+        refresh: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        before: tuple[str, pipecat_versions.FrameworkVersion],
+        after: tuple[str, pipecat_versions.FrameworkVersion],
+        options: list[str],
+    ) -> None:
+        """After any of its writes, a flag asks for the framework again, or the stored label is
+        the one of the records. So the next refresh never keeps records of another release."""
+        writes = stop_after = 0
+
+        def watch(name: str) -> None:
+            write = getattr(IndexStore, name)
+
+            def count() -> None:
+                nonlocal writes
+                writes += 1
+                if writes == stop_after:
+                    raise KeyboardInterrupt
+
+            def watched(*args: Any, **kwargs: Any) -> Any:
+                result = write(*args, **kwargs)
+                if not asyncio.iscoroutine(result):
+                    count()
+                    return result
+
+                async def wait() -> Any:
+                    found = await result
+                    count()
+                    return found
+
+                return wait()
+
+            monkeypatch.setattr(IndexStore, name, watched)
+
+        for name in (
+            "upsert",
+            "delete_by_repo",
+            "set_metadata",
+            "delete_metadata",
+            "set_metadata_batch",
+        ):
+            watch(name)
+
+        def run(
+            wanted: tuple[str, pipecat_versions.FrameworkVersion], *options: str, stop: int = 0
+        ) -> tuple[bool, dict[str, str], set[Any]]:
+            """Whether it came to its end, and the metadata and versions in the index then."""
+            nonlocal writes, stop_after
+            writes, stop_after = 0, stop
+            pin, decided = wanted
+            monkeypatch.setattr(pipecat_versions, "describe_framework_checkout", lambda *_: decided)
+            ended = CliRunner().invoke(cli.main, ["refresh", "--framework-version", pin, *options])
+            assert ended.exit_code == (1 if stop and writes >= stop else 0), ended.output
+            index = IndexStore(StorageConfig())
+            try:
+                found = _keyword(
+                    index, "", filters={"content_type": "source"}, filter_only=True, limit=50
+                )
+                pins = {result.chunk.metadata.get("pipecat_version_pin") for result in found}
+                return ended.exit_code == 0, index.get_all_metadata(), pins
+            finally:
+                index.close()
+
+        monkeypatch.delenv("PIPECAT_HUB_DATABASE_URL", raising=False)
+        assert run(before)[2] == {before[1].version}
+        for stop in itertools.count(1):
+            ended, metadata, pins = run(after, *options, stop=stop)
+            if not metadata.keys() & set(cli._repo_reingest_flag_keys(_FRAMEWORK)):
+                label = metadata.get(cli._repo_version_key(_FRAMEWORK))
+                assert pins == {label and label.removesuffix("+0")}, stop
+            if ended:
+                assert pins == {after[1].version}
+                break
+            assert run(before)[2] == {before[1].version}, stop
+        assert stop > 6
+
     def test_a_commit_that_cannot_be_checked_out(
         self,
         refresh: Callable[..., Any],

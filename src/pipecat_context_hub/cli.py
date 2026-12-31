@@ -2255,6 +2255,15 @@ def refresh(
                 # for it is now moot: the index is coherent again, so the
                 # unchanged-skip shortcut can trust `indexed_records` for it
                 # on future runs.
+                if repo_slug == framework_slug:
+                    # Before the flags go: a refresh that is interrupted after that must
+                    # not leave the label of the old records.
+                    version_key = _repo_version_key(repo_slug)
+                    label = _version_label(fw_state.release)
+                    if label is not None:
+                        index_store.set_metadata(version_key, label)
+                    elif index_store.get_metadata(version_key) is not None:
+                        index_store.delete_metadata(version_key)
                 for key in _repo_reingest_flag_keys(repo_slug):
                     index_store.delete_metadata(key)
 
@@ -2307,13 +2316,6 @@ def refresh(
             sha_key = _repo_sha_key(repo_slug)
             if repo_slug not in changed_repos or repo_slug in ingested_repos:
                 index_store.set_metadata(sha_key, sha)
-                if repo_slug == framework_slug:
-                    version_key = _repo_version_key(repo_slug)
-                    label = _version_label(fw_state.release)
-                    if label is not None:
-                        index_store.set_metadata(version_key, label)
-                    elif index_store.get_metadata(version_key) is not None:
-                        index_store.delete_metadata(version_key)
             else:
                 index_store.set_metadata_batch(
                     {
