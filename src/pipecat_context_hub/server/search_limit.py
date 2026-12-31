@@ -1,4 +1,4 @@
-"""A cap on how many search calls run at once, for a server with many clients."""
+"""A cap on how many searches and ``get_example`` calls run at once, for many clients."""
 
 from __future__ import annotations
 

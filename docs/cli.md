@@ -92,7 +92,7 @@ closed without the answer. After a request with `Connection: close`, anything th
 arrives later closes the connection, with a 400 if the answer has not started.
 
 If a 2026-07-28 client disconnects before its answer, the call is cancelled, as
-that protocol asks: a search still waiting for a slot never starts, and a running
+that protocol asks: a call still waiting for a slot never starts, and a running
 one keeps its slot until its current work ends. For an older client a disconnect
 cancels nothing.
 
@@ -106,7 +106,7 @@ answer mixes the old index with the new one. A search that has finished reading
 returns its results, all from the old index. (The server cannot notice a `refresh`
 that warned it is `continuing without a lock`.) The limit and the waits are [settings](configuration.md).
 
-SIGTERM or Ctrl-C stops new connections, turns away searches still waiting for a
+SIGTERM or Ctrl-C stops new connections, turns away calls still waiting for a
 slot, lets running calls finish, closes the index and exits 0. All of this fits in
 the shutdown wait, counted from the signal: when it runs out, the process exits 0
 at most about a second later, whatever it is doing, even still loading models, and

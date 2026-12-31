@@ -71,8 +71,8 @@
 # calls (and reranks) running at once, at least 1:
 # PIPECAT_HUB_MAX_CONCURRENT_SEARCHES = 8
 
-# Seconds a search waits for a free slot before the client is asked to retry.
-# 0 does not wait.
+# Seconds a search or get_example call waits for a free slot before the client
+# is asked to retry. 0 does not wait.
 # PIPECAT_HUB_SEARCH_WAIT_SECS = 5
 
 # Seconds from the stop signal to exit, at most (plus about one for cleanup), for

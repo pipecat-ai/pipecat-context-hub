@@ -373,8 +373,8 @@ class ServerConfig(BaseModel):
     search_wait_secs: float = Field(
         default=_DEFAULT_SEARCH_WAIT_SECS,
         description=(
-            "HTTP only: how long a search waits for a slot before it is turned away. "
-            "Override via PIPECAT_HUB_SEARCH_WAIT_SECS. 0 does not wait."
+            "HTTP only: how long a search or get_example call waits for a slot before it is "
+            "turned away. Override via PIPECAT_HUB_SEARCH_WAIT_SECS. 0 does not wait."
         ),
     )
     shutdown_wait_secs: float = Field(

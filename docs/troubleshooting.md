@@ -232,8 +232,8 @@ The options and limits are in [the command-line guide](cli.md#serving-over-http)
 - **A client gets 403** — the request has an `Origin` header that is not listed,
   not valid or repeated, as when a web page on another host calls the hub.
 - **A tool returns `The Pipecat context hub is busy`** — every search slot stayed
-  taken for the whole search wait. Retry; if it happens often, see the search
-  settings in [configuration.md](configuration.md).
+  taken for as long as the call may wait. `get_example` takes one too. Retry; if it happens
+  often, see the search settings in [configuration.md](configuration.md).
 - **A client stops connecting after `install`** — `install` replaced its HTTP
   entry with a stdio one. Add the URL again.
 - **Ctrl-C does not stop it at once** — it is waiting for running calls or for

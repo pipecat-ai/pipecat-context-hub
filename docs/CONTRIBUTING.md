@@ -153,7 +153,7 @@ src/pipecat_context_hub/
     ├── main.py                     # MCP server setup
     ├── transport.py                # stdio transport
     ├── http_transport.py           # stateless HTTP transport, Host rules, shutdown
-    ├── search_limit.py             # cap on concurrent searches (HTTP only)
+    ├── search_limit.py             # cap on concurrent searches and get_example calls (HTTP only)
     └── tools/                      # Per-tool handler modules
 
 dashboard/
