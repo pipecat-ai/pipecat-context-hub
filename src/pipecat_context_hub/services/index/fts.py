@@ -7,6 +7,7 @@ fields for filtering.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
@@ -187,9 +188,6 @@ class FTSIndex:
                     )
                     rebuild = "INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild');"
                 self._conn.executescript(f"BEGIN;\n{_SCHEMA_SQL}\n{rebuild}\nCOMMIT;")
-            # SQLite can be built without JSON. One too old for this pragma returns no rows.
-            functions = {row[0] for row in self._conn.execute("PRAGMA function_list")}
-            self._has_json_remove = "json_remove" in functions
         except BaseException as exc:
             self._conn.close()
             if _is_unreadable(exc):
@@ -482,13 +480,10 @@ class FTSIndex:
         if not filter_clauses:
             return []
 
-        metadata = "c.metadata_json"
-        if query.without_readme and self._has_json_remove:
-            metadata = "json_remove(c.metadata_json, '$.readme_content')"
         sql = "\n".join(
             [
                 "SELECT c.chunk_id, c.content, c.content_type, c.source_url,",
-                f"       c.repo, c.path, c.commit_sha, c.indexed_at, {metadata}",
+                "       c.repo, c.path, c.commit_sha, c.indexed_at, c.metadata_json",
                 "FROM chunks c",
                 "WHERE " + " AND ".join(filter_clauses),
                 "ORDER BY c.rowid",
@@ -497,12 +492,11 @@ class FTSIndex:
         )
         filter_params.append(query.limit)
 
-        cursor = self._conn.execute(sql, filter_params)
-        rows = cursor.fetchall()
-
         items: list[IndexResult] = []
-        for row in rows:
-            (
+        # Row by row, so that the READMEs that are left out are never in memory together. Closed,
+        # because a row that cannot be read would otherwise leave the statement open.
+        with contextlib.closing(self._conn.execute(sql, filter_params)) as cursor:
+            for (
                 cid,
                 content,
                 content_type,
@@ -512,22 +506,22 @@ class FTSIndex:
                 commit_sha,
                 indexed_at_str,
                 metadata_json,
-            ) = row
-            extra_meta: dict[str, Any] = json.loads(metadata_json) if metadata_json else {}
-            if query.without_readme:
-                extra_meta.pop("readme_content", None)
-            record = ChunkedRecord(
-                chunk_id=cid,
-                content=content,
-                content_type=content_type,
-                source_url=source_url,
-                repo=repo,
-                path=path,
-                commit_sha=commit_sha,
-                indexed_at=datetime.fromisoformat(indexed_at_str),
-                metadata=extra_meta,
-            )
-            items.append(IndexResult(chunk=record, score=1.0, match_type="keyword"))
+            ) in cursor:
+                extra_meta: dict[str, Any] = json.loads(metadata_json) if metadata_json else {}
+                if query.without_readme:
+                    extra_meta.pop("readme_content", None)
+                record = ChunkedRecord(
+                    chunk_id=cid,
+                    content=content,
+                    content_type=content_type,
+                    source_url=source_url,
+                    repo=repo,
+                    path=path,
+                    commit_sha=commit_sha,
+                    indexed_at=datetime.fromisoformat(indexed_at_str),
+                    metadata=extra_meta,
+                )
+                items.append(IndexResult(chunk=record, score=1.0, match_type="keyword"))
         return items
 
     def set_metadata(self, key: str, value: str) -> None:

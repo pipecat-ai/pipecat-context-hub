@@ -84,7 +84,7 @@ from tests.unit.test_index_store import (
     README_RECORDS,
     _make_record,
     _random_embedding,
-    assert_readmes_stay_in_the_storage,
+    assert_only_the_readme_is_left_out,
 )
 
 psycopg = pytest.importorskip("psycopg")
@@ -355,13 +355,27 @@ class TestSameAnswersAsEmbedded:
     def test_without_readme(
         self, storage: StorageConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """With the same records and the same answer as in ``test_index_store``."""
+        """With the same records and the same answer as in ``test_index_store``.
+
+        And no README is sent.
+        """
         _publish(storage, README_RECORDS)
         index = pg.PostgresServingIndex(storage)
         try:
-            assert_readmes_stay_in_the_storage(
-                lambda query: asyncio.run(index.keyword_search(query)), monkeypatch
-            )
+            parsed: list[int] = []
+            loads = json.loads
+
+            def search(query: IndexQuery) -> list[IndexResult]:
+                parsed.clear()
+                return asyncio.run(index.keyword_search(query))
+
+            def watched(text: str) -> Any:
+                parsed.append(len(text))
+                return loads(text)
+
+            monkeypatch.setattr(json, "loads", watched)
+            assert_only_the_readme_is_left_out(search)  # its last search is without the README
+            assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
         finally:
             index.close()
 

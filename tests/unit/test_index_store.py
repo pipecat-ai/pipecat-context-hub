@@ -9,6 +9,7 @@ import json
 import random
 import re
 import sqlite3
+import tracemalloc
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -621,43 +622,15 @@ README_RECORDS = [
 ]
 
 
-def assert_readmes_stay_in_the_storage(
-    search: Callable[[IndexQuery], list[IndexResult]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """``without_readme`` changes nothing else, and no README is read into the process."""
+def assert_only_the_readme_is_left_out(search: Callable[[IndexQuery], list[IndexResult]]) -> None:
+    """``without_readme`` changes nothing else in the answer."""
     filters = {"source_url": "https://example.com/readme"}
     query = IndexQuery(query_text="", filters=filters, filter_only=True, limit=100)
     expected = search(query)
     assert [r.chunk.metadata for r in expected] == [r.metadata for r in README_RECORDS]
     for result in expected:
         result.chunk.metadata.pop(_README, None)
-    parsed: list[int] = []
-    loads = json.loads
-
-    def watched(text: str) -> Any:
-        parsed.append(len(text))
-        return loads(text)
-
-    monkeypatch.setattr(json, "loads", watched)
     assert search(query.model_copy(update={"without_readme": True})) == expected
-    assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
-
-
-def _without_json(connection: sqlite3.Connection) -> sqlite3.Connection:
-    """*connection* with the JSON functions neither listed nor usable.
-
-    The error is "not authorized to use function", not "no such function".
-    """
-
-    def authorize(action: int, first: str | None, second: str | None, *_: str | None) -> int:
-        if action == sqlite3.SQLITE_PRAGMA and first == "function_list":
-            return sqlite3.SQLITE_IGNORE  # no rows
-        if action == sqlite3.SQLITE_FUNCTION and (second or "").startswith("json"):
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    connection.set_authorizer(authorize)
-    return connection
 
 
 def _fts_row(chunk_id: str, content: str = "old") -> ChunkedRecord:
@@ -968,42 +941,67 @@ class TestFTSIndex:
         )
         assert [r.chunk.chunk_id for r in fts_index.search(query)] == ["a.ts"]
 
-    def test_without_readme(self, fts_index: FTSIndex, monkeypatch: pytest.MonkeyPatch):
+    def test_without_readme(self, fts_index: FTSIndex):
         fts_index.upsert(README_RECORDS)
-        assert_readmes_stay_in_the_storage(fts_index.search, monkeypatch)
+        assert_only_the_readme_is_left_out(fts_index.search)
 
+    @pytest.mark.parametrize("rows", [1, 40])
+    @pytest.mark.parametrize(
+        "metadata",
+        [{"a": 1, _README: "# line\n" * 9000}, {"a": 1}, {}],
+        ids=["readme", "none", "{}"],
+    )
     @pytest.mark.parametrize("without_readme", [True, False])
-    @pytest.mark.parametrize("json_functions", [True, False])
-    def test_without_readme_needs_no_json_functions(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        json_functions: bool,
-        without_readme: bool,
+    def test_filter_only_reads_row_by_row(
+        self, fts_index: FTSIndex, without_readme: bool, metadata: dict[str, Any], rows: int
     ):
-        """SQLite can be built with FTS5 but without JSON (``SQLITE_OMIT_JSON``)."""
-        if not json_functions:
-            connect = sqlite3.connect
-            monkeypatch.setattr(
-                sqlite3, "connect", lambda *args, **kw: _without_json(connect(*args, **kw))
+        """The memory for what is not returned does not grow with the number of rows."""
+        fts_index.upsert(
+            [_make_record(str(i), source_url="u", metadata=metadata) for i in range(rows)]
+        )
+        # SQLite can be built with FTS5 but without JSON (``SQLITE_OMIT_JSON``).
+        fts_index._conn.set_authorizer(
+            lambda action, _, name, *__: (
+                sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_FUNCTION and (name or "").startswith("json")
+                else sqlite3.SQLITE_OK
             )
-        index = FTSIndex(tmp_path / "metadata.db", create=True)
+        )
+        query = IndexQuery(
+            query_text="",
+            filters={"source_url": "u"},
+            filter_only=True,
+            without_readme=without_readme,
+            limit=100,
+        )
+        tracemalloc.start()
         try:
-            index.upsert(README_RECORDS)
-            query = IndexQuery(
-                query_text="",
-                filters={"source_url": "https://example.com/readme"},
-                filter_only=True,
-                without_readme=without_readme,
-                limit=100,
-            )
-            got = [result.chunk.metadata for result in index.search(query)]
+            got = fts_index.search(query)
+            kept, peak = tracemalloc.get_traced_memory()
         finally:
+            tracemalloc.stop()
+        left = {k: v for k, v in metadata.items() if not (without_readme and k == _README)}
+        assert [result.chunk.metadata for result in got] == [left] * rows
+        # The row before, the row being read and its parsed form: 4 copies at most, never 40.
+        assert peak - kept < 4 * 70_000
+
+    def test_a_row_that_cannot_be_read_leaves_no_open_statement(self, tmp_path: Path):
+        """An open one would keep its state of the database, and block a checkpoint."""
+        path = tmp_path / "metadata.db"
+        index = FTSIndex(path, create=True)
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            index.upsert([_make_record(name, source_url="u") for name in ("a", "b", "c")])
+            other.execute("UPDATE chunks SET metadata_json = '{' WHERE chunk_id = 'b'")
+            other.commit()
+            query = IndexQuery(query_text="", filters={"source_url": "u"}, filter_only=True)
+            with pytest.raises(json.JSONDecodeError) as error:
+                index.search(query)
+            busy = other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            assert (error.value.pos, busy) == (1, 0)
+        finally:
+            other.close()
             index.close()
-        assert got == [
-            {k: v for k, v in metadata.items() if not (without_readme and k == _README)}
-            for metadata in _AROUND_README
-        ]
 
     def test_filter_by_capability_tags(self, fts_index: FTSIndex):
         records = [
