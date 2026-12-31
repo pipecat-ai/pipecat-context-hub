@@ -20,9 +20,10 @@ from pipecat_context_hub.services.index.errors import CorruptKeywordIndexError
 from pipecat_context_hub.services.index.fts import (
     _ROWS_WITH_README_SQL,
     _SWEEP_READMES_SQL,
+    _UPDATE_TRIGGER_SQL,
     FTSIndex,
 )
-from pipecat_context_hub.services.index.readmes import split_readme
+from pipecat_context_hub.services.index.readmes import different_readmes, split_readme
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.index.vector import VectorIndex
 from pipecat_context_hub.shared.config import StorageConfig
@@ -30,7 +31,7 @@ from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery
 from tests.unit._readme_cases import (
     README_CASE_RECORDS,
     assert_frozen_answers,
-    assert_one_readme_in_memory,
+    assert_one_record_in_memory,
     assert_readme_invariant,
     dump_index,
     old_hub_upsert,
@@ -416,8 +417,7 @@ def test_conversion_keeps_answers_searches_and_the_keyword_index(tmp_path: Path)
         assert_readme_invariant(path)
         assert_frozen_answers(_Reader(index))
         assert _searches(index) == before
-        index._conn.execute("INSERT INTO chunks_fts(chunks_fts, rank) VALUES('integrity-check', 1)")
-        index._conn.rollback()
+        _check_keyword_index(index)
 
         converted = dump_index(path)
         assert index.convert_readmes() == 0
@@ -578,7 +578,19 @@ def test_the_filter_of_the_conversion_finds_every_row_that_it_would_change(
         index.close()
 
 
-def test_a_write_holds_one_stored_readme_at_a_time(tmp_path: Path) -> None:
+def test_the_readmes_to_store_are_those_that_the_rows_refer_to() -> None:
+    """Postgres stores what ``different_readmes`` gives, and a row has the key that
+    ``split_readme`` gives. The last two texts differ, but have one stored form."""
+    values: list[Any] = [None, "", 0, ["x"], "x", "x", "\0", "\ud800", "é", "\ud83d\ude00", "😀"]
+    metadata = [{}, *({"readme_content": value, "other": "x"} for value in values)]
+    rows = [split_readme(one)[1:] for one in metadata]
+    stored = list(different_readmes(metadata))
+    assert set(stored) == {row for row in rows if row[0] is not None}
+    assert len(dict(stored)) == 5
+    assert list(different_readmes(metadata * 2)) == stored
+
+
+def test_a_write_holds_the_metadata_of_one_record_at_a_time(tmp_path: Path) -> None:
     count = itertools.count()
 
     def upsert(records: list[ChunkedRecord]) -> Callable[[], object]:
@@ -590,8 +602,108 @@ def test_a_write_holds_one_stored_readme_at_a_time(tmp_path: Path) -> None:
         write_old_index(path, records)
         return FTSIndex(path, create=True).convert_readmes
 
-    assert_one_readme_in_memory(upsert)
-    assert_one_readme_in_memory(convert)
+    assert_one_record_in_memory(upsert)
+    assert_one_record_in_memory(convert)
+
+
+def _keyword_index(path: Path) -> list[Any]:
+    """The stored form of the keyword index: it changes with every write to it."""
+    return _rows(path, "SELECT id, block FROM chunks_fts_data ORDER BY id")
+
+
+def _check_keyword_index(index: FTSIndex) -> None:
+    """Its words are those of ``chunks.content``."""
+    index._conn.execute("INSERT INTO chunks_fts(chunks_fts, rank) VALUES('integrity-check', 1)")
+    index._conn.rollback()
+
+
+def _trigger(path: Path) -> list[Any]:
+    return _rows(path, "SELECT sql FROM sqlite_master WHERE name = 'chunks_au'")
+
+
+@pytest.mark.parametrize("writer", ["this hub", "an older hub"])
+@pytest.mark.parametrize("outcome", ["done", "fails at a row", "disk full", "nothing to convert"])
+def test_the_keyword_index_changes_only_with_the_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, writer: str
+) -> None:
+    """A conversion changes no text, so it leaves the keyword index alone, whatever becomes of
+    it. Every later write still reaches it."""
+    path = tmp_path / "index.db"
+    readme = None if outcome == "nothing to convert" else "x" * 40_000
+    records = [
+        _make_record(str(i), f"before{i}", metadata={"readme_content": readme and f"{i}{readme}"})
+        for i in range(5)
+    ]
+    write_old_index(path, records)
+    index = FTSIndex(path, create=True)
+
+    def found(word: str) -> list[str]:
+        return [r.chunk.chunk_id for r in index.search(IndexQuery(query_text=word))]
+
+    try:
+        keywords, trigger = _keyword_index(path), _trigger(path)
+        assert len(trigger) == 1
+        if outcome == "fails at a row":
+            index._conn.execute(
+                "CREATE TEMP TRIGGER boom BEFORE UPDATE ON main.chunks WHEN old.chunk_id = '3'"
+                " BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+            with pytest.raises(CorruptKeywordIndexError, match="boom"):
+                index.convert_readmes()
+            index._conn.execute("DROP TRIGGER boom")
+        elif outcome == "disk full":
+            with monkeypatch.context() as patch:
+                fail_conversion_with_a_full_disk(patch)
+                with pytest.raises(sqlite3.OperationalError, match="full"):
+                    index.convert_readmes()
+        else:
+            assert index.convert_readmes() == (5 if outcome == "done" else 0)
+        assert _keyword_index(path) == keywords
+        assert _trigger(path) == trigger
+        _check_keyword_index(index)
+
+        changed = [_make_record("1", "after1"), _make_record("9", "added")]
+        if writer == "this hub":
+            index.upsert(changed)
+        else:
+            old_hub_upsert(path, changed)
+        _check_keyword_index(index)
+        assert [found(w) for w in ("before1", "after1", "added", "before2")] == [
+            [],
+            ["1"],
+            ["9"],
+            ["2"],
+        ]
+        index.delete_by_source(changed[0].source_url)
+        _check_keyword_index(index)
+        assert found("before2") == []
+    finally:
+        index.close()
+
+
+def test_a_reader_searches_an_index_while_it_is_converted(tmp_path: Path) -> None:
+    """Its connection was open before, and sees the trigger before, during and after."""
+    path = tmp_path / "index.db"
+    write_old_index(path, _OLD_RECORDS)
+    trigger = _trigger(path)
+    writer, reader = FTSIndex(path, create=True), FTSIndex(path)
+    during: list[object] = []
+
+    def look(statement: str) -> None:
+        if statement.startswith(("DROP TRIGGER", "UPDATE chunks", "DELETE FROM readmes")):
+            during.append((_searches(reader), reader._conn.execute(_UPDATE_TRIGGER_SQL).fetchall()))
+
+    try:
+        before = (_searches(reader), trigger)
+        writer._conn.set_trace_callback(look)
+        assert writer.convert_readmes() > 0
+        writer._conn.set_trace_callback(None)
+        assert len(during) > 3
+        assert all(seen == before for seen in during)
+        assert (_searches(reader), _trigger(path)) == before
+    finally:
+        writer.close()
+        reader.close()
 
 
 def test_a_conversion_that_stops_half_way_changes_no_row(tmp_path: Path) -> None:

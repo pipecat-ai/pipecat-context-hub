@@ -83,7 +83,7 @@ from pipecat_context_hub.shared.types import (
 from tests.unit._readme_cases import (
     README_CASE_RECORDS,
     assert_frozen_answers,
-    assert_one_readme_in_memory,
+    assert_one_record_in_memory,
     readme_key,
 )
 from tests.unit._records import _make_record, _random_embedding, file_records
@@ -1067,10 +1067,12 @@ class TestBuilds:
                 store.close()
         assert published > 3
 
-    def test_a_write_holds_one_stored_readme_at_a_time(self, storage: StorageConfig) -> None:
+    def test_a_write_holds_the_metadata_of_one_record_at_a_time(
+        self, storage: StorageConfig
+    ) -> None:
         store = pg.PostgresIndexStore(storage)
         try:
-            assert_one_readme_in_memory(lambda records: lambda: store._upsert(records))
+            assert_one_record_in_memory(lambda records: lambda: store._upsert(records))
         finally:
             store.close()
 
@@ -2815,8 +2817,9 @@ class TestWhatARefreshPublishes:
         had_docs: bool,
         docs_work: bool,
     ) -> None:
-        """It goes live like any other, and searches then say that there is no index. Only
-        after a reset, the live one stays if the new one lacks what this run failed to index."""
+        """It goes live like any other, and searches then say that there is no index. A
+        live one of the same format stays only after a reset, if the new one lacks what this run
+        failed to index."""
 
         def expected(before: dict[str, str], reset: bool) -> tuple[dict[str, str], bool]:
             """What is live after a refresh, and whether that is the build from before."""

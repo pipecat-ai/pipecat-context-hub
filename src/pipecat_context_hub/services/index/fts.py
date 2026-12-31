@@ -105,6 +105,7 @@ _INSERT_README_SQL = (
 _ROWS_WITH_README_SQL = """
 SELECT rowid FROM chunks WHERE metadata_json GLOB '*"readme_content": "[^"]*'
 """
+_UPDATE_TRIGGER_SQL = "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'chunks_au'"
 
 # Primary SQLite result codes that describe the moment (contention, I/O,
 # resources, permissions), not the file: an open failing with one of these is
@@ -280,6 +281,9 @@ class FTSIndex:
 
         An index of an older hub has them there, also one that such a hub has written to since.
         One transaction. Returns the number of rows converted.
+
+        The text of a chunk does not change, so the keyword index must not either: its trigger
+        for updates, which writes the text there again, is away until the end of the transaction.
         """
         count = 0
         try:
@@ -291,6 +295,8 @@ class FTSIndex:
                         "Moving the READMEs of %d chunks in the keyword index into their own table",
                         len(rowids),
                     )
+                    (trigger,) = self._conn.execute(_UPDATE_TRIGGER_SQL).fetchone()
+                    self._conn.execute("DROP TRIGGER chunks_au")
                 # One row at a time: a row can hold a README of 65,536 characters.
                 for rowid in rowids:
                     (text,) = self._conn.execute(
@@ -311,6 +317,8 @@ class FTSIndex:
                         (meta_json, readme_id, rowid),
                     )
                     count += 1
+                if rowids:
+                    self._conn.execute(trigger)
                 self._conn.execute(_SWEEP_READMES_SQL)
         except sqlite3.DatabaseError as exc:
             if _is_unreadable(exc):

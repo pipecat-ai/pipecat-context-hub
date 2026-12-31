@@ -430,6 +430,12 @@ calling", "voice bot".
 - Phase 2 says that every `upsert` sweeps. It now does so only if a row lost the README that it
   referred to, because a sweep reads every README, and an `upsert` that only adds rows cannot leave
   one that nothing uses. One that an older hub left stays until the next delete or conversion.
+- Phase 2 names two functions in `readmes.py`. There is a third, `different_readmes`, for the write
+  of a Postgres batch: it holds neither the READMEs nor the metadata of all its records, and makes
+  the stored form of a README that many chunks share only once more than their rows need.
+- The conversion takes the trigger `chunks_au` away and puts it back in its transaction, because it
+  changes no text. On the measured copy that is 1.1 s instead of 2.4 s, and file and log together at
+  most 437 MB instead of 485 MB. The numbers under "Findings" are from before that.
 - Not tested: a conversion that fails because the database is locked. It takes the same path as a
   full disk, which is tested.
 

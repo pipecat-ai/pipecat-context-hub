@@ -43,7 +43,11 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from pipecat_context_hub.services.index.fts import FTSIndex
-from pipecat_context_hub.services.index.readmes import restore_readme, split_readme
+from pipecat_context_hub.services.index.readmes import (
+    different_readmes,
+    restore_readme,
+    split_readme,
+)
 from pipecat_context_hub.services.index.vector import (
     EXACT_FILTER_KEYS,
     POST_FILTER_KEYS,
@@ -867,8 +871,8 @@ class PostgresIndexStore:
     def __init__(self, storage: StorageConfig, *, reset: bool = False) -> None:
         """Start a build to write to, as a copy of the live one.
 
-        *reset* starts from an empty build. The live one stays until :meth:`publish`. What
-        an interrupted refresh left is dropped, never read.
+        After *reset*, or beside a live one of another format, it starts empty. The live one
+        stays until :meth:`publish`. What an interrupted refresh left is dropped, never read.
         """
         url, self.location = _parse_url(storage)
         self._lock = threading.RLock()
@@ -1161,14 +1165,15 @@ class PostgresIndexStore:
         contents = [_text(record.content) for record in records]
         terms = self._tokenizer.positions(contents)
         # Before the chunks that refer to them.
-        metadata = self._write_readmes(conn, records)
+        self._write_readmes(conn, records)
 
         copy_into = sql.SQL("COPY {} ({}) FROM STDIN")
         columns = sql.SQL(_CHUNK_COLUMNS)
         with conn.cursor().copy(copy_into.format(tables["chunk"], columns)) as out:
-            for record, content, found, (metadata_json, readme_id) in zip(
-                records, contents, terms, metadata, strict=True
-            ):
+            for record, content, found in zip(records, contents, terms, strict=True):
+                # Made only when its row is sent: the metadata has no size limit, and a batch
+                # must not hold it a second time.
+                metadata_json, readme_id, _ = split_readme(record.metadata)
                 out.write_row(
                     (
                         ids[record.chunk_id],
@@ -1203,34 +1208,20 @@ class PostgresIndexStore:
                 for term, positions in found.items():
                     out.write_row((term, ids[record.chunk_id], len(positions), positions))
 
-    def _write_readmes(
-        self, conn: _Conn, records: list[ChunkedRecord]
-    ) -> list[tuple[str, str | None]]:
-        """Store the READMEs of *records*. Returns ``(metadata_json, readme_id)`` of each record.
+    def _write_readmes(self, conn: _Conn, records: list[ChunkedRecord]) -> None:
+        """Store each README of *records* once.
 
-        Each record can have another README, of up to 800 kB in its stored form. So that form is
+        Every record can have another one, of up to 800 kB in its stored form. So that form is
         made only when it is sent, and no list of them is built.
         """
-        metadata: list[tuple[str, str | None]] = []
-
-        def new_readmes() -> Iterator[tuple[str, str | None]]:
-            seen: set[str] = set()
-            for record in records:
-                metadata_json, readme_id, stored = split_readme(record.metadata)
-                metadata.append((metadata_json, readme_id))
-                if readme_id is not None and readme_id not in seen:
-                    seen.add(readme_id)
-                    yield readme_id, stored
-
         with conn.cursor() as cursor:
             # It takes the next one only when it has passed on the one before.
             cursor.executemany(
                 sql.SQL(
                     "INSERT INTO {} (readme_id, text_json) VALUES (%s, %s) ON CONFLICT DO NOTHING"
                 ).format(_names(self._reader.build)["readme"]),
-                new_readmes(),
+                different_readmes(record.metadata for record in records),
             )
-        return metadata
 
     def _delete_ids(self, conn: _Conn, ids: list[int]) -> None:
         if not ids:

@@ -314,30 +314,36 @@ def readme_copies(path: Path) -> list[str]:
         ]
 
 
-def assert_one_readme_in_memory(
+def assert_one_record_in_memory(
     prepare: Callable[[list[ChunkedRecord]], Callable[[], object]],
 ) -> None:
-    """The write that *prepare* returns holds one stored README at a time, whatever the batch.
+    """The write that *prepare* returns holds what it makes of one record's metadata at a time,
+    whatever the batch: neither the stored READMEs nor the other metadata of all of them.
 
-    The records differ only in the README, so the difference of the peaks is what it costs.
+    The records differ only in the metadata, so the difference of the peaks is what it costs.
     """
     count = 200
     # Outside the Basic Multilingual Plane: twelve characters in the stored form for each.
     shared = "😀" * 20_000
-    size = len(json.dumps(shared))
-    batches: dict[str, list[str | None]] = {
-        "one shared": [shared] * count,
-        "all different": [f"{i}{shared}" for i in range(count)],
-        "some without": [(None, "", shared, f"{i}{shared}")[i % 4] for i in range(count)],
+
+    def files(i: int) -> list[str]:
+        """What the taxonomy gives every chunk of a folder with many files."""
+        return [f"{i}/{name:0200}.py" for name in range(1000)]
+
+    batches: dict[str, list[dict[str, Any]]] = {
+        "one shared README": [{"readme_content": shared}] * count,
+        "all different": [{"readme_content": f"{i}{shared}"} for i in range(count)],
+        "some without": [
+            {"readme_content": (None, "", shared, f"{i}{shared}")[i % 4]} for i in range(count)
+        ],
+        "long lists": [{"key_files": files(i)} for i in range(count)],
+        "long lists and READMEs": [
+            {"key_files": files(i), "readme_content": f"{i}{shared}"} for i in range(count)
+        ],
     }
 
-    def peak(readmes: list[str | None]) -> int:
-        write = prepare(
-            [
-                _make_record(f"c{i}", metadata={"readme_content": readme})
-                for i, readme in enumerate(readmes)
-            ]
-        )
+    def peak(metadata: list[dict[str, Any]]) -> int:
+        write = prepare([_make_record(f"c{i}", metadata=one) for i, one in enumerate(metadata)])
         tracemalloc.start()
         try:
             write()
@@ -345,10 +351,13 @@ def assert_one_readme_in_memory(
         finally:
             tracemalloc.stop()
 
-    peak([shared])  # what only the first write needs
-    without = peak([None] * count)
-    costs = {name: (peak(readmes) - without) / size for name, readmes in batches.items()}
-    # Copies while one README is written: at most 5, never one for each README.
+    peak([{"readme_content": shared}])  # what only the first write needs
+    without = peak([{}] * count)
+    costs = {
+        name: (peak(metadata) - without) / max(len(json.dumps(one)) for one in metadata)
+        for name, metadata in batches.items()
+    }
+    # Copies while one record is written: at most 5, never one for each record.
     assert max(costs.values()) < 5, costs
 
 
