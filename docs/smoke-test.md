@@ -730,6 +730,12 @@ the indexed pipecat version; re-verify against the current registry if they drif
     the files of `phonellm/` and above were read. Unit-side counterpart:
     `test_the_nearest_file_counts`.
 
+74. **No line twice in a page.** After a `refresh --force`, run
+    `uv run pipecat-context-hub get-doc --path /client/guides/building-a-voice-ui.md` and expect
+    `const isConnected` three times, as in the page itself (2026-12-30), and once at most in each
+    code block. Text that two chunks share was once shown twice. Unit-side counterparts:
+    `test_a_page_has_no_line_twice`, `test_a_chunk_says_how_much_of_it_repeats_the_one_before`.
+
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.
 
