@@ -798,6 +798,9 @@ def test_only_a_newline_ends_a_line() -> None:
         ("a\n\n" + "é" * 60, "a\n\n" + "é" * 7, True),  # once only the lines before it
         ("é" * 60, "é" * 8, True),
         ("a\n" + "b" * 48, "a\n", False),  # fits alone, so it is not cut
+        ("ab\n" * 12 + "b" * 60, "ab\n" * 12 + "bb", True),
+        ("abc\n" * 10 + "b" * 60, "abc\n" * 10, False),  # the lines before it fill the space
+        ("abc\n" * 9 + "é" * 60, "abc\n" * 9, False),  # 5 are left, too few for one character
     ],
 )
 def test_a_chunk_is_cut_at_a_line_end_unless_a_line_is_too_long(
@@ -805,6 +808,32 @@ def test_a_chunk_is_cut_at_a_line_end_unless_a_line_is_too_long(
 ) -> None:
     file = fit_example(None, 0, chunk, line_start=None, readme=None, space=50).file
     assert (file.content, file.line_truncated, file.chunk_cut) == (content, line_truncated, True)
+
+
+def test_every_cut_chunk_keeps_the_contract() -> None:
+    rng = random.Random(5)
+    cells: Counter[tuple[bool, bool]] = Counter()
+    for _ in range(20_000):
+        chunk = "".join(rng.choice('ab\né😀"') for _ in range(rng.randint(1, 60)))
+        space = rng.randint(12, 120)
+        file = fit_example(None, 0, chunk, line_start=None, readme=None, space=space).file
+        content = file.content
+        assert content and chunk.startswith(content) and escaped_size(content) <= space
+        assert file.chunk_cut == (content != chunk)
+        assert file.line_truncated == (content != chunk and content[-1] != "\n")
+        if not file.chunk_cut:
+            continue
+        rest = chunk[len(content) :]
+        line = rest[: rest.find("\n") + 1] or rest  # what follows, up to the end of its line
+        if file.line_truncated:
+            assert escaped_size(content + rest[0]) > space
+        else:
+            assert escaped_size(content + line) > space
+            # A line that alone is too long is left out only if not one character fits.
+            assert escaped_size(line) <= space or escaped_size(content + rest[0]) > space
+        cells[file.line_truncated, escaped_size(line) > space] += 1
+    # Not cut inside a line: the next one fits alone, or it does not and there is no room.
+    assert min(cells[False, False], cells[False, True], cells[True, True]) > 50, cells
 
 
 def test_an_empty_file_has_one_line() -> None:

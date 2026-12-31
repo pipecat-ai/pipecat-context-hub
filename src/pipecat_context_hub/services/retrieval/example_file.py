@@ -224,11 +224,11 @@ def _cut_chunk(chunk: str, space: int) -> Excerpt:
     count = _count_fitting(sizes, space)
     if count == len(lines):
         return Excerpt(chunk, "chunk")
-    content = "".join(lines[:count])
-    truncated = sizes[count] > space
-    if truncated:
-        content += _cut_line(lines[count], space - sum(sizes[:count]))
-    return Excerpt(content, "chunk", line_truncated=truncated, chunk_cut=True)
+    part = ""
+    if sizes[count] > space:
+        part = _cut_line(lines[count], space - sum(sizes[:count]))
+    content = "".join(lines[:count]) + part
+    return Excerpt(content, "chunk", line_truncated=bool(part), chunk_cut=True)
 
 
 def _cut_readme(readme: str, space: int) -> tuple[str, bool]:
