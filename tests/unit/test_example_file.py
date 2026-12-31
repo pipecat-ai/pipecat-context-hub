@@ -692,7 +692,11 @@ async def test_no_field_is_too_long(reader: _Reader, kind: str) -> None:
             assert escaped_size(text) <= longest or name in {"content", "readme_content"}, name
         if output.files:
             assert output.files[0].content and output.files[0].path == first.path
-            for cut in (output.citation.section, output.metadata.foundational_class):
+            for cut in (
+                output.citation.section,
+                output.metadata.foundational_class,
+                output.files[0].language,
+            ):
                 assert cut and cut.endswith("😀…") and huge.startswith(cut[:-1])
                 assert 480 < escaped_size(cut) <= 500
             assert output.evidence.known[0].citations == [output.citation]
@@ -701,8 +705,12 @@ async def test_no_field_is_too_long(reader: _Reader, kind: str) -> None:
 def test_a_short_text_is_not_cut() -> None:
     assert fit_text("a" * 500) == "a" * 500
     assert fit_text("a" * 501) == "a" * 494 + "…"
-    description = GetExampleOutput.model_fields["citation"].description
-    assert description and "more than 500 characters is cut" in description
+    for field in (
+        GetExampleOutput.model_fields["citation"],
+        TaxonomyEntry.model_fields["foundational_class"],
+        ExampleFile.model_fields["language"],
+    ):
+        assert field.description and "more than 500 characters is cut" in field.description
 
 
 # ---------------------------------------------------------------------------

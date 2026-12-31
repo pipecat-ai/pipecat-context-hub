@@ -132,7 +132,8 @@ class TaxonomyEntry(BaseModel):
             "entries discovered via the legacy foundational/ tree. New topic-based "
             "examples/<topic>/<example>/ layout leaves this as None. Field remains "
             "readable for backward compatibility with persisted indexes and the "
-            "hybrid.py filter path, but is no longer written for new-layout entries."
+            "hybrid.py filter path, but is no longer written for new-layout entries. In a "
+            "get_example answer, one of more than 500 characters is cut and ends with '…'."
         ),
     )
     capabilities: list[CapabilityTag] = Field(
@@ -464,7 +465,10 @@ class ExampleFile(BaseModel):
     content: str = Field(
         description="The text that scope describes. A NUL character of the file is a space here."
     )
-    language: str | None = None
+    language: str | None = Field(
+        default=None,
+        description="One of more than 500 characters is cut and ends with '…'.",
+    )
     # No default, so that nobody can forget to say it.
     scope: Literal["full_file", "excerpt", "chunk"] = Field(
         description=(
