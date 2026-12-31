@@ -606,7 +606,7 @@ def search_examples_command(
 
     For multiple concepts, join them with ' + '
     (e.g. "idle timeout + function calling"). Each hit carries an
-    example_id — fetch the full source files with get-example.
+    example_id — fetch the source file it comes from with get-example.
     """
     _invoke(
         ctx,
@@ -630,13 +630,29 @@ def search_examples_command(
 @click.command("get-example")
 @click.argument("example_id")
 @click.option("--no-readme", is_flag=True, help="Skip the example's README content.")
+@click.option(
+    "--line-start",
+    default=None,
+    type=click.IntRange(min=1),
+    help="Return the file from this line on (to read on: line_end + 1 of the last answer, "
+    "until line_end equals total_lines).",
+)
 @click.pass_context
-def get_example_command(ctx: click.Context, example_id: str, no_readme: bool) -> None:
-    """Fetch the full source files of an example (use after search-examples)."""
+def get_example_command(
+    ctx: click.Context, example_id: str, no_readme: bool, line_start: int | None
+) -> None:
+    """Fetch the source file of an example (use after search-examples).
+
+    files[0].scope says what its content holds: full_file, excerpt (a long file:
+    read on with --line-start, one more than line_end, until line_end equals
+    total_lines) or chunk (only the indexed part). citation.line_range gives
+    the lines of the hit's chunk, without its overlap with the chunk before it,
+    where the match can also be.
+    """
     _invoke(
         ctx,
         "get_example",
-        {"example_id": example_id, "include_readme": not no_readme},
+        {"example_id": example_id, "include_readme": not no_readme, "line_start": line_start},
         needs_embeddings=False,
     )
 

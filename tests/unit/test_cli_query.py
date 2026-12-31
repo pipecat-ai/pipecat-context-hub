@@ -469,7 +469,9 @@ class TestDispatch:
             ),
             patch.dict("os.environ", {"PIPECAT_HUB_DATA_DIR": str(tmp_path)}),
         ):
-            result = runner.invoke(main, ["get-example", "ex1", "--no-readme"])
+            result = runner.invoke(
+                main, ["get-example", "ex1", "--no-readme", "--line-start", "12"]
+            )
         assert result.exit_code == 0, result.stderr
         assert json.loads(result.stdout)["example_id"] == "ex1"
         handler.assert_called_once()
@@ -477,6 +479,7 @@ class TestDispatch:
         assert sent["example_id"] == "ex1"
         # --no-readme -> include_readme = not no_readme. Pin the inversion.
         assert sent["include_readme"] is False
+        assert sent["line_start"] == 12
 
     def test_search_examples_uses_embeddings_and_prints_handler_json(self, tmp_path):
         """Semantic path: handle_search_examples invoked, embeddings built."""

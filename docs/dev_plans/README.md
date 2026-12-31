@@ -10,6 +10,7 @@
 ## Completed Tasks
 | Date | Type | Name | Status | Assignee | Branch | Plan |
 |---|---|---|---|---|---|---|
+| 2026-12-30 | fix | `get_example` returned one chunk as the file; rebuild the whole file from the index, say what an answer holds (`scope`), read long files with `line_start` | Completed | vr000m | `fix/get-example-full-file` | `20261230-fix-get-example-full-file.md` |
 | 2026-12-30 | fix | Keep field names in docs pages and label source with its Pipecat version | Complete (PR #179) | vr000m | `fix/docs-fields-and-source-version` | _(no plan file)_ |
 | 2026-12-28 | feature | Optional Postgres storage for the index, chosen by `PIPECAT_HUB_DATABASE_URL`; Chroma with SQLite stays the default | Completed | vr000m | `claude/project-thread-teki3y` | `20261228-feature-postgres-storage.md` |
 | 2026-12-27 | feature | Rerank the best-matching window of each chunk instead of its first 1,000 characters | Complete | vr000m | `feature/rerank-best-window` | `20261227-feature-rerank-best-window.md` |

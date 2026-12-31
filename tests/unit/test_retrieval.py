@@ -707,6 +707,39 @@ class TestHybridRetrieverGetDoc:
         elsewhere = await by_id.get_doc(GetDocInput(doc_id="c2", section="Other"))
         assert elsewhere.content == second.chunk.content
 
+    async def test_a_page_has_no_line_twice(self):
+        """A chunk repeats the end of the one before it, for search. In the page, the code of
+        "Build a Voice UI" then declared ``const isConnected`` twice."""
+        page = "/client/build-a-voice-ui"
+        repeated = "  const isConnected = state === 'ready';\n\n"
+        first = _make_result(
+            "c1",
+            content=f"```tsx\nfunction App() {{\n\n{repeated.rstrip()}",
+            path=page,
+            metadata={},
+        )
+        second = _make_result(
+            "c2",
+            content=f"{repeated}  return <Button />;\n}}\n```",
+            path=page,
+            metadata={"repeated_chars": len(repeated)},
+        )
+        retriever = HybridRetriever(_mock_index_reader(keyword_results=[first, second]))
+        output = await retriever.get_doc(GetDocInput(path=page))
+        assert output.content == (
+            "```tsx\nfunction App() {\n\n  const isConnected = state === 'ready';\n\n"
+            "  return <Button />;\n}\n```"
+        )
+
+        # On its own, a chunk stays as search shows it. One from an index that was built
+        # before has no number, and is joined whole.
+        by_id = HybridRetriever(_mock_index_reader(keyword_results=[second]))
+        chunk = await by_id.get_doc(GetDocInput(doc_id="c2"))
+        assert chunk.content == second.chunk.content
+        second.chunk.metadata.clear()
+        older = await retriever.get_doc(GetDocInput(path=page))
+        assert older.content == f"{first.chunk.content}\n\n{second.chunk.content}"
+
 
 class TestHybridRetrieverSearchExamples:
     """Tests for HybridRetriever.search_examples()."""

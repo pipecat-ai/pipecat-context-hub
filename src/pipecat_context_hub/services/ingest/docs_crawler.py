@@ -76,13 +76,25 @@ def _braced_pattern() -> str:
     return braced
 
 
+def _without_groups(pattern: str) -> str:
+    """*pattern* with its named groups as plain ones, to repeat it possessively.
+
+    With a capturing group in a possessive repeat, ``re`` of Python 3.11 and early 3.12 can
+    raise ``SystemError: The span of capturing group is wrong``.
+    """
+    return re.sub(r"\(\?P<\w+>", "(?:", pattern)
+
+
 _BRACED = _braced_pattern()
-_ATTRIBUTE = rf"""([\w:-]++)(?:\s*+=\s*+("[^"]*+"|'[^']*+'|{_BRACED}))?+|{_BRACED}"""
+_ATTRIBUTE = (
+    rf"""(?P<name>[\w:-]++)(?:\s*+=\s*+(?P<value>"[^"]*+"|'[^']*+'|{_BRACED}))?+|{_BRACED}"""
+)
 _ATTRIBUTE_RE = re.compile(_ATTRIBUTE)
 
 _TAG_NAMES = "|".join(sorted(_STRIP_TAGS | _ADMONITION_TAGS))
 _TAG = (
-    rf"<(?P<open>{_TAG_NAMES})(?![\w:.-])(?P<attributes>(?:\s*+(?:{_ATTRIBUTE}))*+)\s*+(?P<empty>/)?+>"
+    rf"<(?P<open>{_TAG_NAMES})(?![\w:.-])(?P<attributes>(?:\s*+(?:{_without_groups(_ATTRIBUTE)}))*+)"
+    rf"\s*+(?P<empty>/?+)>"
     rf"|</(?P<close>{_TAG_NAMES})\s*+>"
 )
 _BACKTICKS_RE = re.compile(r"`++")
@@ -94,7 +106,7 @@ _MARK_RE = re.compile(rf"\\[\\`<]|(?P<ticks>`++)|{_TAG}")
 # tag can have line breaks, and each would be a start to read the rest of the row from again.
 _PARAGRAPH_END_RE = re.compile(
     r"\n[ \t>]*+(?:(?=$|#{1,6}\s|(?:[-*+]|\d{1,9}[.)])\s|\|)"
-    rf"|(?:(?:{_TAG})[ \t]*+)++(?:$|(?P<text>)))",
+    rf"|(?:(?:{_without_groups(_TAG)})[ \t]*+)++(?:$|(?P<text>)))",
     re.MULTILINE,
 )
 _LINE_ENDING_RE = re.compile(r"\r\n?")
@@ -354,8 +366,11 @@ def _chunk_section(
     section_content: str,
     max_tokens: int,
     overlap_tokens: int,
-) -> list[str]:
+) -> list[tuple[str, int]]:
     """Split a section into chunks respecting token limits.
+
+    Each comes with the number of characters at its start that repeat the chunk before it.
+    Without them, and with a blank line between them, the chunks are the section again.
 
     Uses paragraph boundaries when possible, falls back to sentence splitting.
 
@@ -364,7 +379,7 @@ def _chunk_section(
     would open or close a block.
     """
     if _estimate_tokens(section_content) <= max_tokens:
-        return [section_content] if section_content.strip() else []
+        return [(section_content, 0)] if section_content.strip() else []
 
     max_chars = max_tokens * _CHARS_PER_TOKEN
     overlap_chars = overlap_tokens * _CHARS_PER_TOKEN
@@ -372,9 +387,10 @@ def _chunk_section(
     # Split by paragraphs first. Joined again, they are the same text: code can have more
     # than one blank line in a row.
     paragraphs = section_content.split("\n\n")
-    chunks: list[str] = []
+    chunks: list[tuple[str, int]] = []
     current: list[str] = []
     current_len = 0
+    repeated = 0
     # Where code blocks start and end, in turn: after an odd number of these, text is code.
     fence_edges = [edge for block in fenced_ranges(section_content) for edge in block]
     para_start = 0
@@ -384,7 +400,7 @@ def _chunk_section(
         if current_len + para_len + 2 > max_chars and current:
             # Flush current chunk
             chunk_text = "\n\n".join(current)
-            chunks.append(chunk_text)
+            chunks.append((chunk_text, repeated))
             # Overlap: keep last paragraph(s) that fit in overlap
             overlap_parts: list[str] = []
             overlap_len = 0
@@ -399,6 +415,8 @@ def _chunk_section(
             edges_after = bisect_right(fence_edges, para_start - 2)
             if edges_before != edges_after and (edges_before % 2 or edges_after % 2):
                 overlap_parts = []
+                overlap_len = 0
+            repeated = overlap_len
             current = overlap_parts + [para]
             current_len = sum(len(p) for p in current) + 2 * (len(current) - 1)
         else:
@@ -409,7 +427,7 @@ def _chunk_section(
     if current:
         chunk_text = "\n\n".join(current)
         if chunk_text.strip():
-            chunks.append(chunk_text)
+            chunks.append((chunk_text, repeated))
 
     return chunks
 
@@ -427,6 +445,8 @@ def chunk_markdown(
     if it exceeds the token limit. When ``title`` (the page's human-readable
     heading) is supplied, it is persisted on every chunk's ``metadata["title"]``
     so retrieval can surface it instead of falling back to the URL path.
+    ``metadata["repeated_chars"]`` is how much of a chunk's start repeats the chunk before
+    it; ``get_doc`` leaves that out of the page.
     """
     sections = _split_into_sections(markdown)
     records: list[ChunkedRecord] = []
@@ -455,7 +475,7 @@ def chunk_markdown(
         if title:
             metadata["title"] = title
 
-        for chunk_text in chunks:
+        for chunk_text, repeated in chunks:
             chunk_id = _make_chunk_id(source_url, "chunk", global_chunk_idx)
             global_chunk_idx += 1
             record = ChunkedRecord(
@@ -465,7 +485,7 @@ def chunk_markdown(
                 source_url=source_url,
                 path=url_path,
                 indexed_at=now,
-                metadata=dict(metadata),
+                metadata={**metadata, "repeated_chars": repeated} if repeated else dict(metadata),
             )
             records.append(record)
 

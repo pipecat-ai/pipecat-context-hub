@@ -13,7 +13,9 @@ import pytest
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
 from pipecat_context_hub.services.ingest.docs_crawler import (
     DocsCrawler,
+    _MARK_RE,
     _MAX_LLMS_TXT_BYTES,
+    _PARAGRAPH_END_RE,
     _clean_mintlify_tags,
     _make_chunk_id,
     _split_into_pages,
@@ -570,6 +572,14 @@ class TestCleanMintlifyTags:
         _clean_mintlify_tags(text)
         assert time.process_time() - started < 5
 
+    def test_no_group_is_repeated(self):
+        """Python 3.11 and early 3.12 raise a SystemError for some texts if one is, and CI
+        runs on neither. So a group in a repeated tag or attribute must fail here."""
+        assert list(_PARAGRAPH_END_RE.groupindex) == ["text"]
+        assert _PARAGRAPH_END_RE.groups == 1
+        assert list(_MARK_RE.groupindex) == ["ticks", "open", "attributes", "empty", "close"]
+        assert _MARK_RE.groups == 5
+
     def test_converts_note_to_blockquote(self):
         text = "<Note>Important info here.</Note>"
         result = _clean_mintlify_tags(text)
@@ -906,6 +916,20 @@ class TestChunkMarkdown:
         records = chunk_markdown(markdown, "https://x.org/a", 50, 10)
         assert len(records) >= 4
         assert heading_titles("\n\n".join(r.content for r in records)) == ["S", "Next"]
+
+    @pytest.mark.parametrize("shift", range(0, 200, 5))
+    def test_a_chunk_says_how_much_of_it_repeats_the_one_before(self, shift: int):
+        """Without that text, the chunks are the page again, whatever it says twice itself."""
+        long = "x" * 150  # starts a new chunk, so that what is before it is repeated
+        blocks = f"same\n\nsame\n\n{long}\n\n```\n# b\n\n\n# c\n```\n\n~~~py\nd\n\n{long}\n~~~"
+        body = f"{'w' * shift}\n\n" + "\n\n".join([blocks] * 8)
+        records = chunk_markdown(f"# S\n\n{body}\n\n# Next\n\nsame", "https://x.org/a", 50, 10)
+        repeated = [record.metadata.get("repeated_chars", 0) for record in records]
+        assert any(repeated)
+        rest = [record.content[n:] for record, n in zip(records, repeated, strict=True)]
+        assert "\n\n".join(rest) == f"## S\n\n{body.strip()}\n\n## Next\n\nsame"
+        for before, record, n in zip(records, records[1:], repeated[1:], strict=False):
+            assert f"{before.content}\n\n".endswith(record.content[:n])
 
     def test_empty_markdown(self):
         records = chunk_markdown("", source_url="https://docs.pipecat.ai/empty")

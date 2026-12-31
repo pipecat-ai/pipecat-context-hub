@@ -36,8 +36,9 @@ class ToolDefinition:
     description: str
     input_model: type[BaseModel]
     handler: ToolHandler
-    # Takes a SearchLimit slot over HTTP; the rest are cheap lookups.
-    is_search: bool
+    # A slot of SearchLimit, over HTTP: the searches, and get_example, which scans the index
+    # for every chunk of a file.
+    takes_slot: bool
 
     @cached_property
     def input_schema(self) -> dict[str, Any]:
@@ -109,7 +110,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "For multiple topics, use ` + ` or ` & ` delimiters (e.g. 'TTS + STT').",
         SearchDocsInput,
         _handle_search_docs,
-        is_search=True,
+        takes_slot=True,
     ),
     ToolDefinition(
         "get_doc",
@@ -119,7 +120,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         f"Use `section` to extract a specific heading. {GET_DOC_SECTION_NOTE}",
         GetDocInput,
         _handle_get_doc,
-        is_search=False,
+        takes_slot=False,
     ),
     ToolDefinition(
         "search_examples",
@@ -133,15 +134,19 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "For multiple topics, use ` + ` or ` & ` delimiters (e.g. 'idle timeout + function calling').",
         SearchExamplesInput,
         _handle_search_examples,
-        is_search=True,
+        takes_slot=True,
     ),
     ToolDefinition(
         "get_example",
-        "Retrieve full source files for a specific Pipecat example. "
-        "Use after search_examples to get complete runnable code.",
+        "Retrieve the source file that a search_examples hit comes from, by its example_id. "
+        "Other files of the example are named in metadata.key_files. files[0].scope says what "
+        "content holds: 'full_file', 'excerpt' (a long file: to read on, call again with "
+        "line_start set to line_end + 1, until line_end equals total_lines; 1 starts at the "
+        "top) or 'chunk' (only the indexed part). citation.line_range gives the lines of the "
+        "hit's chunk, without its overlap with the chunk before it, where the match can also be.",
         GetExampleInput,
         _handle_get_example,
-        is_search=False,
+        takes_slot=True,
     ),
     ToolDefinition(
         "get_code_snippet",
@@ -155,7 +160,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "For multiple topics, use ` + ` or ` & ` delimiters.",
         GetCodeSnippetInput,
         _handle_get_code_snippet,
-        is_search=True,
+        takes_slot=True,
     ),
     ToolDefinition(
         "search_api",
@@ -169,7 +174,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "For multiple topics, use ` + ` or ` & ` delimiters (e.g. 'BaseTransport + WebSocketTransport').",
         SearchApiInput,
         _handle_search_api,
-        is_search=True,
+        takes_slot=True,
     ),
     ToolDefinition(
         "check_deprecation",
@@ -179,7 +184,7 @@ _TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
         "E.g., check_deprecation(symbol='pipecat.services.grok.llm') → deprecated, use pipecat.services.xai.llm.",
         CheckDeprecationInput,
         _handle_check_deprecation_registry,
-        is_search=False,
+        takes_slot=False,
     ),
 )
 
@@ -193,7 +198,7 @@ HUB_STATUS_TOOL = ToolDefinition(
     "include private ones.",
     GetHubStatusInput,
     _handle_hub_status_front_door_only,
-    is_search=False,
+    takes_slot=False,
 )
 
 

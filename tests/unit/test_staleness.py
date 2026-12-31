@@ -67,6 +67,29 @@ class TestStalenessInfo:
         store.get_all_metadata.return_value = {"last_refresh_at": "not-a-date"}
         assert staleness_info(store) is None
 
+    @pytest.mark.parametrize(
+        "written",
+        [
+            datetime(2020, 1, 2, 3, 4, 5, 678901, tzinfo=timezone.utc),
+            datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=-5, minutes=-30))),
+            datetime(2020, 1, 2, 3, 4, 5, 6),
+            datetime(2020, 1, 2),
+        ],
+    )
+    def test_the_timestamp_of_a_refresh_is_returned_as_it_is(self, written: datetime):
+        store = MagicMock()
+        store.get_all_metadata.return_value = {"last_refresh_at": written.isoformat()}
+        info = staleness_info(store)
+        assert info is not None and info["last_refresh_at"] == written.isoformat()
+
+    def test_a_long_timestamp_is_returned_short(self):
+        """The parser accepts any number of zeros, and `get_example` leaves room for a short note."""
+        store = MagicMock()
+        long = "2020-01-01T00:00:00." + "0" * 6000 + "+00:00"
+        store.get_all_metadata.return_value = {"last_refresh_at": long}
+        info = staleness_info(store)
+        assert info is not None and info["last_refresh_at"] == "2020-01-01T00:00:00+00:00"
+
     def test_env_threshold_override(self, monkeypatch):
         monkeypatch.setenv("PIPECAT_HUB_STALE_AFTER_DAYS", "30")
         assert staleness_info(_store_refreshed_days_ago(21)) is None

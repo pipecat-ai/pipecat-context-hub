@@ -23,6 +23,7 @@ from pipecat_context_hub.audit import egress
 from pipecat_context_hub.audit import extract as audit_extract
 from pipecat_context_hub.audit.report import render_report
 from pipecat_context_hub.cli import main
+from pipecat_context_hub.services.retrieval.example_file import MAX_RESPONSE_CHARS
 
 SECRET = "sk-ABCDEFGHIJKLMNOPQRSTUV123456"
 HOME_PATH = "/Users/alice/secret-project"
@@ -1679,6 +1680,31 @@ class TestResultShapeAndErrors:
                         json.dumps({key: [], "evidence": {}}), [], via, tool
                     )
                     assert res["n_hits"] == 0, (tool, via)
+
+    @pytest.mark.parametrize(
+        ("tool", "size", "large"),
+        [
+            ("get_doc", 30_000, False),
+            ("get_doc", 30_001, True),
+            ("get_example", MAX_RESPONSE_CHARS, False),
+            ("get_example", MAX_RESPONSE_CHARS + 1, True),
+        ],
+    )
+    def test_an_answer_that_get_example_may_give_is_not_too_large(
+        self, tmp_path: Path, tool: str, size: int, large: bool
+    ) -> None:
+        text = json.dumps({"files": [], "content": "", "evidence": {}, "x": ""})
+        text = text[:-2] + "x" * (size - len(text)) + '"}'
+        _jl(
+            tmp_path / "in" / "zed" / "s.jsonl",
+            [
+                _use(1, "2026-11-18T10:00:00Z", f"mcp__pipecat-context-hub__{tool}", {}),
+                _result(1, "2026-11-18T10:00:01Z", text),
+            ],
+        )
+        assert _extract(tmp_path / "in", tmp_path / "out").exit_code == 0
+        (c,) = _rows(tmp_path / "out" / "share" / "calls.jsonl")
+        assert c["result"]["bytes"] == size and ("large_result" in c["flags"]) == large
 
     def test_an_empty_code_snippet_result_is_a_zero_hit(self, tmp_path: Path) -> None:
         name = "mcp__pipecat-context-hub__get_code_snippet"
@@ -3379,12 +3405,13 @@ class TestOneDescriptionPerConcept:
 
         from pipecat_context_hub.audit import flags
 
-        for name in ("SLOW_SECONDS", "LARGE_RESULT_BYTES", "FOLLOWUP_EVENTS",
+        for name in ("SLOW_SECONDS", "LARGE_RESULT_BYTES", "LARGE_EXAMPLE_BYTES", "FOLLOWUP_EVENTS",
                      "ERROR_WINDOW_EVENTS", "REFORMULATION_EVENTS", "MULTI_CONCEPT_WORDS"):  # fmt: skip
             assert vars(audit_extract)[name] is getattr(flags, name), name
         g = {k: f.glossary for k, f in flags.FLAGS.items()}
         assert f"{flags.SLOW_SECONDS:g} s" in g["slow"]
         assert f"{flags.LARGE_RESULT_BYTES // 1000} KB" in g["large_result"]
+        assert f"{flags.LARGE_EXAMPLE_BYTES // 1000} KB for get_example" in g["large_result"]
         assert f"within {flags.FOLLOWUP_EVENTS} events" in g["agent_bypassed_after_result"].lower()
         assert f"within {flags.ERROR_WINDOW_EVENTS} events" in g["downstream_error"]
         assert f"within {flags.REFORMULATION_EVENTS} events" in g["reformulation_after_bad_result"]
@@ -3397,6 +3424,7 @@ class TestOneDescriptionPerConcept:
         allowed = {
             f"{flags.SLOW_SECONDS:g}",
             str(flags.LARGE_RESULT_BYTES // 1000),
+            str(flags.LARGE_EXAMPLE_BYTES // 1000),
             *(
                 str(getattr(flags, n))
                 for n in (

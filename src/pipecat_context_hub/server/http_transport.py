@@ -425,8 +425,8 @@ def bind(host: str, port: int, allowed_hosts: Sequence[str]) -> HttpBinding:
 def default_pool_size(max_searches: int) -> int:
     """Threads for the loop's default executor.
 
-    A search reads the index twice for each of its concepts, all at once; the
-    other 8 threads are for ``get_doc`` and ``get_example``.
+    A search reads the index twice for each of its concepts, all at once, and
+    ``get_example`` uses one thread at a time; the other 8 are for ``get_doc``.
     """
     return 2 * MAX_CONCEPTS * max_searches + 8
 

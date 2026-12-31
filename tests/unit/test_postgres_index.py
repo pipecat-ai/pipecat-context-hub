@@ -57,6 +57,7 @@ from pipecat_context_hub.services.ingest.deprecation_map import (
 from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
 from pipecat_context_hub.services.ingest.github_ingest import CloneResult, GitHubRepoIngester
 from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
+from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
 from pipecat_context_hub.shared.corpus_hint import corpus_hint
@@ -71,9 +72,21 @@ from pipecat_context_hub.shared.index_lock import (
     lock_path,
 )
 from pipecat_context_hub.shared.interfaces import FatalIndexError, IndexUnavailableError
-from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult, IngestResult
+from pipecat_context_hub.shared.types import (
+    ChunkedRecord,
+    GetExampleInput,
+    IndexQuery,
+    IndexResult,
+    IngestResult,
+)
 from tests.unit.test_config import _REPO_ROOT, _import_script
-from tests.unit.test_index_store import _make_record, _random_embedding
+from tests.unit.test_example_file import FIXTURE, cut_before_nul_was_replaced, file_records
+from tests.unit.test_index_store import (
+    README_RECORDS,
+    _make_record,
+    _random_embedding,
+    assert_only_the_readme_is_left_out,
+)
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -181,6 +194,13 @@ def _vector(index: Any, seed: int, **options: Any) -> list[IndexResult]:
     query = IndexQuery(query_text="q", query_embedding=_random_embedding(seed), **options)
     result: list[IndexResult] = asyncio.run(index.vector_search(query))
     return result
+
+
+# Its second and fourth line start a function only once a space replaces the NUL. The third
+# repeats the end of the second, so it was taken for the overlap of two chunks and lost.
+_NUL_AT_A_BOUNDARY = (
+    "x" * 919 + "\n" + "def\0" + "a" * 99 + "\n" + "a" * 99 + "\n" + "def\0" + "b" * 900 + "\n"
+)
 
 
 def _corpus() -> list[ChunkedRecord]:
@@ -323,6 +343,80 @@ class TestSameAnswersAsEmbedded:
             *EXACT_FILTER_KEYS,
             *POST_FILTER_KEYS,
         }
+
+    def test_all_records_of_one_source(self, pair: tuple[IndexStore, Any]) -> None:
+        """``source_url`` is not in the table above: it works only without a search."""
+        embedded, store = pair
+        for url, count in (("https://example.com/1", 6), ("https://example.com/", 0)):
+            options = {"filters": {"source_url": url}, "filter_only": True, "limit": 2000}
+            expected = _keyword(embedded, "", **options)
+            assert len(expected) == count
+            self._assert_same(expected, _keyword(store, "", **options))
+
+    def test_without_readme(
+        self, storage: StorageConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """With the same records and the same answer as in ``test_index_store``.
+
+        And no README is sent.
+        """
+        _publish(storage, README_RECORDS)
+        index = pg.PostgresServingIndex(storage)
+        try:
+            parsed: list[int] = []
+            loads = json.loads
+
+            def search(query: IndexQuery) -> list[IndexResult]:
+                parsed.clear()
+                return asyncio.run(index.keyword_search(query))
+
+            def watched(text: str) -> Any:
+                parsed.append(len(text))
+                return loads(text)
+
+            monkeypatch.setattr(json, "loads", watched)
+            assert_only_the_readme_is_left_out(search)  # its last search is without the README
+            assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
+        finally:
+            index.close()
+
+    def test_get_example(self, storage: StorageConfig, tmp_path: Path) -> None:
+        text = FIXTURE.read_text(encoding="utf-8")
+        long = "".join(f"def f{i}():\n    return '漢 {i}'\n\n\n" for i in range(2500))
+        old = "x = '\0'\n" * 300
+        records = [
+            *file_records(text, "a.py", capability_tags=["tts"], readme_content="# A\n" * 9000),
+            *file_records(long, "a.pyi"),
+            *file_records(_NUL_AT_A_BOUNDARY, "nul.js"),
+            # From before NUL was replaced at ingest: only SQLite holds it.
+            *file_records(old, "old.js", cut=cut_before_nul_was_replaced, readme_content="a\0b\n"),
+            *file_records(old, "old-damaged.js", cut=cut_before_nul_was_replaced)[1:],
+            *file_records(text, "damaged.py")[1:],
+        ]
+        embedded = IndexStore(StorageConfig(data_dir=tmp_path / "embedded"), create=True)
+        asyncio.run(embedded.upsert(records))
+        _publish(storage, records)
+        index = pg.PostgresServingIndex(storage)
+        try:
+            scopes: Counter[str] = Counter()
+            nul = [record for record in records if record.path.endswith(".js")]
+            for record in [*nul, *records[:: len(records) // 40]]:
+                for line_start in (None, 1, 300):
+                    request = GetExampleInput(example_id=record.chunk_id, line_start=line_start)
+                    expected, got = (
+                        asyncio.run(HybridRetriever(reader).get_example(request))
+                        for reader in (embedded, index)
+                    )
+                    scopes[got.files[0].scope] += 1
+                    assert got == expected
+                    if record.path == "nul.js" and line_start != 300:
+                        assert got.files[0].content == _NUL_AT_A_BOUNDARY.replace("\0", " ")
+                    if record.path == "old.js" and line_start != 300:
+                        assert got.files[0].content == old.replace("\0", " ")
+            assert set(scopes) == {"full_file", "excerpt", "chunk"}
+        finally:
+            index.close()
+            embedded.close()
 
     def test_many_repeated_words(self, storage: StorageConfig) -> None:
         """Each repeat was one more join of the same rows: a minute for one short query.
@@ -903,6 +997,29 @@ class TestBuilds:
         index = serving()
         assert index._pool.reconnect_timeout <= pg._CONNECT_TIMEOUT_SECS
 
+    def test_get_example_reads_one_build(
+        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A refresh ends between its two reads, and the file has the same address in both."""
+        old, new = "x = 'old'\n" * 300, "x = 'new'\n" * 300
+        records = file_records(old)
+        _publish(storage, records)
+        search = pg._Snapshot.keyword_search
+        reads: list[IndexQuery] = []
+
+        async def overtaken(self: Any, query: IndexQuery) -> list[IndexResult]:
+            found = await search(self, query)
+            if not reads:
+                await asyncio.to_thread(_publish, storage, file_records(new), reset=True)
+            reads.append(query)
+            return found
+
+        monkeypatch.setattr(pg._Snapshot, "keyword_search", overtaken)
+        retriever = HybridRetriever(serving())
+        request = GetExampleInput(example_id=records[1].chunk_id)
+        contents = [asyncio.run(retriever.get_example(request)).files[0].content for _ in "ab"]
+        assert contents == [old, new] and len(reads) == 4
+
     @pytest.mark.parametrize("read", sorted(_READS))
     def test_every_read_of_a_dropped_build_fails(
         self, storage: StorageConfig, serving: Any, read: str
@@ -1148,27 +1265,40 @@ class TestBuilds:
         finally:
             index.close()
 
+    @pytest.mark.parametrize("read", ["vector_search", "keyword_search", "a file"])
     def test_searches_leave_connections_for_everything_else(
-        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch
+        self, storage: StorageConfig, serving: Any, monkeypatch: pytest.MonkeyPatch, read: str
     ) -> None:
-        """More slow searches than the pool has connections. A lookup and the check before
-        each call do not wait for them."""
-        _publish(storage, [_make_record("a", "text")])
+        """More slow searches than the pool has connections, or slow reads of a whole file.
+        Lookups and the check before each call do not wait for them."""
+        _publish(storage, [_make_record("a", "text", path="/a.md")])
         index = serving()
         index.open_now()
+        query = IndexQuery(query_text="text", query_embedding=_random_embedding(0), limit=1)
+        if read == "a file":
+            query = IndexQuery(query_text="", filters={"source_url": "u"}, filter_only=True)
+        name = "vector_search" if read == "vector_search" else "keyword_search"
+        search = getattr(pg._BuildReader, name)
         monkeypatch.setattr(
-            pg._BuildReader, "vector_search", lambda self, query: self.rows("SELECT pg_sleep(1)")
+            pg._BuildReader,
+            name,
+            lambda self, q: self.rows("SELECT pg_sleep(1)") if q is query else search(self, q),
         )
         by_id = IndexQuery(query_text="", filters={"chunk_id": "a"}, limit=1)
+        by_path = IndexQuery(query_text="", filters={"path": "/a.md"}, filter_only=True)
+
+        # All open before, because on a busy machine that alone can take longer than the reads.
+        index._pool.resize(pg._POOL_SIZE)
+        index._pool.wait()
 
         async def crowd() -> None:
-            query = IndexQuery(query_text="", query_embedding=_random_embedding(0), limit=1)
-            slow = [asyncio.create_task(index.vector_search(query)) for _ in range(12)]
+            slow = [asyncio.create_task(getattr(index, name)(query)) for _ in range(12)]
             await asyncio.sleep(0.4)
             stats = index._pool.get_stats()
             assert stats["pool_size"] - stats["pool_available"] == pg._SEARCH_CONNECTIONS
             assert await asyncio.to_thread(index.unavailable_reason) is None
             assert _ids(await index.keyword_search(by_id)) == ["a"]
+            assert _ids(await index.keyword_search(by_path)) == ["a"]
             assert not any(task.done() for task in slow)
             await asyncio.gather(*slow)
 

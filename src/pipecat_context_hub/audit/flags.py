@@ -29,6 +29,9 @@ class FlagSpec:
 
 # Heuristic thresholds (extract.process_session reads these; the glossaries below quote them).
 LARGE_RESULT_BYTES = 30_000
+# get_example fills an answer up to its own limit (example_file.MAX_RESPONSE_CHARS, counted
+# escaped, which is never less than the bytes), so that much is not a fault.
+LARGE_EXAMPLE_BYTES = 50_000
 SLOW_SECONDS = 8.0
 FOLLOWUP_EVENTS = 8  # a call's follow-up window (bypass detection, the row's `followups`)
 ERROR_WINDOW_EVENTS = 25  # how far after a call a Python error counts as downstream
@@ -114,7 +117,8 @@ FLAGS: dict[str, FlagSpec] = {
     ),
     "large_result": FlagSpec(
         "inefficient", "hub-tools", 1,
-        f"Result over {LARGE_RESULT_BYTES // 1000} KB, even if the harness accepted it.",
+        f"Result over {LARGE_RESULT_BYTES // 1000} KB ({LARGE_EXAMPLE_BYTES // 1000} KB for "
+        "get_example), even if the harness accepted it.",
     ),
     "slow": FlagSpec(
         "inefficient", "hub-tools", 1,

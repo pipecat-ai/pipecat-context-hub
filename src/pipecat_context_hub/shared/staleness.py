@@ -98,6 +98,8 @@ def _staleness_info(index_store: ServingIndex) -> dict[str, Any] | None:
         refreshed = datetime.fromisoformat(last_refresh_at)
     except ValueError:
         return None
+    # The stored text can have any length: the parser accepts endless zeros.
+    shown = refreshed.isoformat()
     if refreshed.tzinfo is None:
         refreshed = refreshed.replace(tzinfo=timezone.utc)
 
@@ -106,7 +108,7 @@ def _staleness_info(index_store: ServingIndex) -> dict[str, Any] | None:
         return None
 
     return {
-        "last_refresh_at": last_refresh_at,
+        "last_refresh_at": shown,
         "age_days": round(age_days, 1),
         "hint": (
             f"Index is {age_days:.0f} days old; run 'pipecat-context-hub refresh' to update it."
