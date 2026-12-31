@@ -371,9 +371,13 @@ class HybridRetriever:
                 evidence=evidence,
             )
 
-        # For path-based lookups, concatenate all chunks into the full page
+        # For path-based lookups, concatenate all chunks into the full page, without the
+        # start that a chunk repeats of the one before it. An index made before that was
+        # counted has no number, and shows it twice.
         if input.path is not None and len(results) > 1:
-            content = "\n\n".join(r.chunk.content for r in results)
+            content = "\n\n".join(
+                r.chunk.content[r.chunk.metadata.get("repeated_chars", 0) :] for r in results
+            )
         else:
             content = result.chunk.content
 

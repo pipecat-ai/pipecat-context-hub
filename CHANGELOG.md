@@ -66,6 +66,9 @@ This changelog retains repository and Context Hub package history.
   counted as code only if its fence was in the first column. It also no longer misses a section after
   a long one with code: the text that two chunks share could repeat only one of the block's fences.
   An existing index needs one `refresh --force` for the second fix.
+- **`get_doc` no longer shows the same lines twice.** A chunk repeats the end of the one before it, so
+  that search finds text at the edge, and the page repeated it too, on more than 100 pages. In code
+  this could declare a variable twice. Run `refresh --force` once to correct an existing index.
 - **`version_compatibility` is right for more dependency pins**, for examples too. With a pin such as
   `==1.19.*`, a user on 1.20 got `"newer_required"`, and `compatible_only` left the result out. It is
   now `"older_targeted"`. A user on a development version gets `"compatible"` if the pin allows it.
