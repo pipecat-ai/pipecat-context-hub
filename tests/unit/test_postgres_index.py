@@ -1287,6 +1287,10 @@ class TestBuilds:
         by_id = IndexQuery(query_text="", filters={"chunk_id": "a"}, limit=1)
         by_path = IndexQuery(query_text="", filters={"path": "/a.md"}, filter_only=True)
 
+        # All open before, because on a busy machine that alone can take longer than the reads.
+        index._pool.resize(pg._POOL_SIZE)
+        index._pool.wait()
+
         async def crowd() -> None:
             slow = [asyncio.create_task(getattr(index, name)(query)) for _ in range(12)]
             await asyncio.sleep(0.4)
