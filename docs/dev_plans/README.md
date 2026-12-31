@@ -3,13 +3,13 @@
 ## Current Tasks
 | Date | Type | Name | Status | Assignee | Branch | Plan |
 |---|---|---|---|---|---|---|
-| 2026-12-30 | refactor | Store each example README once instead of in every chunk, in SQLite and Postgres | In Progress | vr000m | `refactor/readme-stored-once` | `20261230-refactor-readme-stored-once.md` |
 | 2026-10-15 | feature | Windows index locking: shared locks via `LockFileEx`, `--reset-index` vs running `serve`, Windows CI for the lock path | Planned (design notes) | vr000m | _(not started)_ | `20261015-feature-windows-index-locking.md` |
 | 2026-10-17 | feature | Repo catalog PR 1: catalog, generator and the `repos` command | Complete (signed off 2026-10-17; Phases 1, 2a-2d implemented; PR #144 merged) | vr000m | `feature/repo-catalog-pr1` | `20261017-feature-repo-catalog-pr1-catalog-and-repos.md` |
 
 ## Completed Tasks
 | Date | Type | Name | Status | Assignee | Branch | Plan |
 |---|---|---|---|---|---|---|
+| 2026-12-30 | refactor | Store each example README once instead of in every chunk, in SQLite and Postgres | Completed | vr000m | `refactor/readme-stored-once` | `20261230-refactor-readme-stored-once.md` |
 | 2026-12-30 | fix | `get_example` returned one chunk as the file; rebuild the whole file from the index, say what an answer holds (`scope`), read long files with `line_start` | Completed | vr000m | `fix/get-example-full-file` | `20261230-fix-get-example-full-file.md` |
 | 2026-12-30 | fix | Keep field names in docs pages and label source with its Pipecat version | Complete (PR #179) | vr000m | `fix/docs-fields-and-source-version` | _(no plan file)_ |
 | 2026-12-28 | feature | Optional Postgres storage for the index, chosen by `PIPECAT_HUB_DATABASE_URL`; Chroma with SQLite stays the default | Completed | vr000m | `claude/project-thread-teki3y` | `20261228-feature-postgres-storage.md` |

@@ -1,6 +1,6 @@
 # Task: Store each example README once
 
-**Status**: In Progress
+**Status**: Completed
 **Component**: services/index
 **Plan format**: 2
 **Assigned to**: vr000m
@@ -390,16 +390,46 @@ container on a port of its own, never 5432, 55476 or 55991.
 - [x] Phase 1: Only the lookup by id returns a README
 - [x] Phase 2: SQLite
 - [x] Phase 3: Postgres
-- [ ] Phase 4: Documents and check on real data
+- [x] Phase 4: Documents and check on real data
 
 ## Findings
 
-- (fill in)
+Measured on 2026-12-31 on a copy of the same index (62,990 chunks), with the merged code of #180
+("before") and this branch ("after"), in turns, three rounds each. Times are the best round, because
+the computer was busy with other work. The vectors in Postgres are made up. Searches: "pipeline task",
+"push_frame", "turn detection", "openai realtime", "daily transport", "websocket server", "function
+calling", "voice bot".
+
+| SQLite | Before | After |
+|---|---|---|
+| File, rebuilt | 355.7 MB | 163.9 MB |
+| Keyword search, limit 20: median, highest peak memory | 1.6 ms, 0.40 MB | 1.4 ms, 0.11 MB |
+| Same, limit 50 | 2.0 ms, 0.76 MB | 1.9 ms, 0.30 MB |
+| Reads of one `get_example`, median of 40 files | 28.4 ms | 22.0 ms |
+| Largest file by README bytes (368 chunks) | 39 ms, 2.0 MB | 24 ms, 1.9 MB |
+
+| Postgres | Before | After |
+|---|---|---|
+| Chunk and README tables of one build | 214.0 MB | 112.6 MB |
+| Whole build | 857 MB | 756 MB |
+| Keyword search, limit 20 | 23.5 ms | 24.0 ms |
+| Vector search | 25.5 ms | 24.7 ms |
+| The same largest file | 78 ms | 24 ms |
+| Copying the live build, at the start of a refresh | 8.4 s | 8.1 s |
+
+- Conversion of the copy: 18,846 rows in 2.6 s, file and log together at most 485 MB, no README left
+  in a chunk, 99 READMEs. A second run finds nothing to do in 0.05 s.
+- Before this change, the memory of a search was already lower than in the table above: the merged #180
+  reads the rows one by one.
 
 ## Issues & Solutions
 
-- (fill in)
+- An empty Postgres build never replaces a live one of another format, also if it is empty because its
+  sources are excluded by now. Servers of the old version then still answer from those sources. The
+  new version cannot read them. `refresh` says so in a warning.
+- Not tested: a conversion that fails because the database is locked. It takes the same path as a
+  full disk, which is tested.
 
 ## Final Results
 
-- (fill when done)
+All four phases are done, and every size and memory limit under "Testing Notes" holds.
