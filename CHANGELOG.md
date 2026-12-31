@@ -65,6 +65,7 @@ This changelog retains repository and Context Hub package history.
 - **`get_doc` no longer takes a `#` comment in an indented code block for a section.** A block
   counted as code only if its fence was in the first column. It also no longer misses a section after
   a long one with code: the text that two chunks share could repeat only one of the block's fences.
+  An existing index needs one `refresh --force` for the second fix.
 - **`version_compatibility` is right for more dependency pins**, for examples too. With a pin such as
   `==1.19.*`, a user on 1.20 got `"newer_required"`, and `compatible_only` left the result out. It is
   now `"older_targeted"`. A user on a development version gets `"compatible"` if the pin allows it.
