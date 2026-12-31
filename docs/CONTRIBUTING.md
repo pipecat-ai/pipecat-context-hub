@@ -126,6 +126,7 @@ src/pipecat_context_hub/
 ├── shared/
 │   ├── types.py                    # 25+ Pydantic models (data contracts)
 │   ├── interfaces.py               # Service protocols
+│   ├── code_chunks.py              # Cuts example code into chunks at ingest, and joins them again for get_example
 │   └── config.py                   # Configuration models
 ├── services/
 │   ├── embedding.py                # EmbeddingService + EmbeddingIndexWriter
@@ -133,7 +134,7 @@ src/pipecat_context_hub/
 │   ├── ingest/
 │   │   ├── ast_extractor.py        # Python AST (classes, methods, imports, yields, calls)
 │   │   ├── docs_crawler.py         # llms-full.txt ingester + markdown chunker
-│   │   ├── github_ingest.py        # Git clone/fetch + code chunking
+│   │   ├── github_ingest.py        # Git clone/fetch + example code records
 │   │   ├── source_ingest.py        # Source code chunking + module metadata
 │   │   ├── ingest_filters.py       # Per-file filters shared by github/source ingest (Storybook exclusion, content-hash dedup) + `is_plain_file`/`is_plain_dir` (refuse a symlinked example path; Windows junctions are skipped by the same check but untested)
 │   │   ├── ts_tree_sitter_parser.py # TypeScript/TSX tree-sitter extraction
@@ -144,6 +145,7 @@ src/pipecat_context_hub/
 │   │   └── store.py                # Unified IndexStore facade
 │   └── retrieval/
 │       ├── decompose.py            # Multi-concept query decomposition
+│       ├── example_file.py         # What get_example returns of a file, within its size limit
 │       ├── hybrid.py               # HybridRetriever (8 tool methods)
 │       ├── rerank.py               # RRF + code-intent reranking
 │       ├── cross_encoder.py        # Cross-encoder reranker
