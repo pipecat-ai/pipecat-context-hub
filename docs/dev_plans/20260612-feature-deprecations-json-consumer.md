@@ -1,6 +1,6 @@
 # Task: Consume upstream `deprecations.json` as the deprecation source
 
-**Status**: Implemented — PR [#85](https://github.com/pipecat-ai/pipecat-context-hub/pull/85) (`feat/deprecation-registry`), open as of 2026-06-13.
+**Status**: Implemented — PR [#85](https://github.com/pipecat-ai/pipecat-context-hub/pull/85) (`feat/deprecation-registry`), merged 2026-06-14.
 **Date**: 2026-06-12 (planned) · 2026-06-13 (implemented)
 **Branch**: `feat/deprecation-registry`
 **Upstream dependency**: [pipecat-ai/pipecat#4726](https://github.com/pipecat-ai/pipecat/pull/4726) ("Improve deprecation, add deprecation registry") — **merged 2026-06-13**. Supersedes the earlier draft #4722 referenced in the original plan.
