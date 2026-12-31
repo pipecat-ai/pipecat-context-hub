@@ -193,3 +193,9 @@ on a Mac with 16 cores, pipecat 1.19.0 (28,421 records) and the reranker on:
 - [x] CI runs them against a Postgres service.
 - [x] A real `refresh`, `status`, search and `serve` work with the index in Postgres.
 - [x] `serve` answers every call during a `refresh`.
+
+## Promoted Decisions
+
+- `docs/decisions/20261231-postgres-build-per-refresh.md`: Each Postgres refresh writes a separate build and publishes it at once
+- `docs/decisions/20261231-postgres-exact-search.md`: Postgres compares every vector and repeats FTS5's keyword ranking
+- `docs/decisions/20261231-postgres-is-optional.md`: Postgres is an optional storage that gives the same answers

@@ -448,7 +448,7 @@ All of T1–T7 depend only on T0. T8 depends on all of T1–T7.
   - `tests/unit/__init__.py`
   - `tests/unit/test_shared_types.py`
   - `tests/integration/__init__.py`
-  - `docs/decisions/vector-backend.md`
+  - `docs/decisions/20260218-vector-backend.md`
 - **Depends on:** None
 - **Definition of done:**
   - `pip install -e ".[dev]"` succeeds.
@@ -456,7 +456,7 @@ All of T1–T7 depend only on T0. T8 depends on all of T1–T7.
   - All tool I/O models importable: `SearchDocsInput`/`SearchDocsOutput`, `GetDocInput`/`GetDocOutput`, `SearchExamplesInput`/`SearchExamplesOutput`, `GetExampleInput`/`GetExampleOutput`, `GetCodeSnippetInput`/`GetCodeSnippetOutput`.
   - All service interface protocols importable: `IndexWriter`, `IndexReader`, `Retriever`, `Ingester`.
   - `pytest tests/unit/test_shared_types.py` passes.
-  - Vector backend selected with benchmark notes in `docs/decisions/vector-backend.md`.
+  - Vector backend selected with benchmark notes in `docs/decisions/20260218-vector-backend.md`.
 
 ### T1: Docs Crawler (parallel)
 
@@ -515,7 +515,7 @@ All of T1–T7 depend only on T0. T8 depends on all of T1–T7.
   - `src/pipecat_context_hub/services/index/store.py`
   - `tests/unit/test_index_store.py`
 - **Depends on:** T0
-- **Consumes (read-only):** `shared/types.py` (`ChunkedRecord`, `IndexQuery`, `IndexResult`), `shared/interfaces.py` (`IndexWriter`, `IndexReader`), `docs/decisions/vector-backend.md`
+- **Consumes (read-only):** `shared/types.py` (`ChunkedRecord`, `IndexQuery`, `IndexResult`), `shared/interfaces.py` (`IndexWriter`, `IndexReader`), `docs/decisions/20260218-vector-backend.md`
 - **Definition of done:**
   - `pytest tests/unit/test_index_store.py` passes.
   - `IndexWriter.upsert()` stores records and makes them searchable via both vector and keyword paths.
@@ -1814,3 +1814,8 @@ Phase 5:
 - `tests/unit/test_ts_source_parser.py` — new, parser unit tests
   (includes JSDoc extraction and typed const export coverage)
 - `tests/unit/test_source_ingest.py` — add TS repo discovery tests
+
+## Promoted Decisions
+
+- `docs/decisions/20260218-docs-source.md`: Take the Pipecat docs from llms-full.txt only
+- `docs/decisions/20260218-vector-backend.md`: ChromaDB is the default vector index

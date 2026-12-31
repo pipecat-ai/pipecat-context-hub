@@ -463,6 +463,10 @@ sequenceDiagram
 
 ## Promoted Decisions
 
+- `docs/decisions/20261231-http-uses-the-sdk-app.md`: Serve HTTP with the MCP SDK's stateless app, as an option
+- `docs/decisions/20261231-limit-whole-tool-calls.md`: Limit whole tool calls over HTTP, in the tool dispatcher
+- `docs/decisions/20261231-one-index-state-per-call.md`: All results of one tool call come from one state of the index
+
 ## Issues & Solutions
 
 ## Final Results

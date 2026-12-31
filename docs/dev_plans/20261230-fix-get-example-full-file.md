@@ -415,3 +415,8 @@ parallel run. Full suite: 7,133 passed, 13 skipped.
 ## Final Results
 
 - `get_example` returns the whole file, or says what it returns instead. No re-index, `_FORMAT` 3.
+
+## Promoted Decisions
+
+- `docs/decisions/20261231-get-example-answer-limit.md`: A get_example answer has at most 50,000 characters, read in steps
+- `docs/decisions/20261231-get-example-rebuilds-the-file.md`: get_example rebuilds the file from its chunks and proves it
