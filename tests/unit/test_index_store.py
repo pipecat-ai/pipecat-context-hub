@@ -622,15 +622,46 @@ README_RECORDS = [
 ]
 
 
-def assert_only_the_readme_is_left_out(search: Callable[[IndexQuery], list[IndexResult]]) -> None:
-    """``without_readme`` changes nothing else in the answer."""
-    filters = {"source_url": "https://example.com/readme"}
-    query = IndexQuery(query_text="", filters=filters, filter_only=True, limit=100)
-    expected = search(query)
-    assert [r.chunk.metadata for r in expected] == [r.metadata for r in README_RECORDS]
-    for result in expected:
-        result.chunk.metadata.pop(_README, None)
-    assert search(query.model_copy(update={"without_readme": True})) == expected
+_README_URL = "https://example.com/readme"
+# Every read by metadata filters alone: of a file, of a page by its path, and of a type.
+README_FILTER_READS = [
+    IndexQuery(query_text="", filters=filters, filter_only=True, limit=100)
+    for filters in ({"source_url": _README_URL}, {"path": "/docs/"}, {"content_type": "doc"})
+]
+
+
+def assert_only_the_lookup_by_id_has_a_readme(
+    keyword_search: Callable[[IndexQuery], list[IndexResult]],
+    vector_search: Callable[[IndexQuery], list[IndexResult]],
+) -> None:
+    """Over an index that holds ``README_RECORDS``."""
+    without: list[ChunkedRecord] = []
+    for record in README_RECORDS:
+        for filter_only in (False, True):
+            query = IndexQuery(
+                query_text="", filters={"chunk_id": record.chunk_id}, filter_only=filter_only
+            )
+            (found,) = keyword_search(query)
+            assert (found.chunk.metadata, found.score) == (record.metadata, 1.0)
+        metadata = {k: v for k, v in found.chunk.metadata.items() if k != _README}
+        without.append(found.chunk.model_copy(update={"metadata": metadata}))
+
+    for query in README_FILTER_READS:
+        got = keyword_search(query)
+        assert [result.chunk for result in got] == without, query.filters
+        assert {result.score for result in got} == {1.0}
+
+    # The records have the same text, so their scores tie and their order says nothing.
+    ranked = keyword_search(IndexQuery(query_text="pipecat", limit=100))
+    assert sorted((r.chunk for r in ranked), key=lambda c: c.chunk_id) == sorted(
+        without, key=lambda c: c.chunk_id
+    )
+    assert len({r.score for r in ranked}) == 1 and ranked[0].score > 0
+
+    query = IndexQuery(query_text="q", query_embedding=_random_embedding(), limit=100)
+    nearest = vector_search(query)
+    assert {r.chunk.chunk_id for r in nearest} == {r.chunk_id for r in README_RECORDS}
+    assert not any(_README in r.chunk.metadata for r in nearest)
 
 
 def _fts_row(chunk_id: str, content: str = "old") -> ChunkedRecord:
@@ -941,9 +972,15 @@ class TestFTSIndex:
         )
         assert [r.chunk.chunk_id for r in fts_index.search(query)] == ["a.ts"]
 
-    def test_without_readme(self, fts_index: FTSIndex):
-        fts_index.upsert(README_RECORDS)
-        assert_only_the_readme_is_left_out(fts_index.search)
+    def test_only_the_lookup_by_id_returns_a_readme(self, tmp_path: Path):
+        store = IndexStore(StorageConfig(data_dir=tmp_path / "both"), create=True)
+        try:
+            asyncio.run(store.upsert(README_RECORDS))
+            assert_only_the_lookup_by_id_has_a_readme(
+                store.keyword_search_sync, store.vector_search_sync
+            )
+        finally:
+            store.close()
 
     @pytest.mark.parametrize("rows", [1, 40])
     @pytest.mark.parametrize(
@@ -951,9 +988,8 @@ class TestFTSIndex:
         [{"a": 1, _README: "# line\n" * 9000}, {"a": 1}, {}],
         ids=["readme", "none", "{}"],
     )
-    @pytest.mark.parametrize("without_readme", [True, False])
     def test_filter_only_reads_row_by_row(
-        self, fts_index: FTSIndex, without_readme: bool, metadata: dict[str, Any], rows: int
+        self, fts_index: FTSIndex, metadata: dict[str, Any], rows: int
     ):
         """The memory for what is not returned does not grow with the number of rows."""
         fts_index.upsert(
@@ -967,20 +1003,14 @@ class TestFTSIndex:
                 else sqlite3.SQLITE_OK
             )
         )
-        query = IndexQuery(
-            query_text="",
-            filters={"source_url": "u"},
-            filter_only=True,
-            without_readme=without_readme,
-            limit=100,
-        )
+        query = IndexQuery(query_text="", filters={"source_url": "u"}, filter_only=True, limit=100)
         tracemalloc.start()
         try:
             got = fts_index.search(query)
             kept, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
-        left = {k: v for k, v in metadata.items() if not (without_readme and k == _README)}
+        left = {k: v for k, v in metadata.items() if k != _README}
         assert [result.chunk.metadata for result in got] == [left] * rows
         # The row before, the row being read and its parsed form: 4 copies at most, never 40.
         assert peak - kept < 4 * 70_000

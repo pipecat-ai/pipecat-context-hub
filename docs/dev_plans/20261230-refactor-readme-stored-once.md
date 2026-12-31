@@ -387,7 +387,7 @@ container on a port of its own, never 5432, 55476 or 55991.
 
 ## Progress
 
-- [ ] Phase 1: Only the lookup by id returns a README
+- [x] Phase 1: Only the lookup by id returns a README
 - [ ] Phase 2: SQLite
 - [ ] Phase 3: Postgres
 - [ ] Phase 4: Documents and check on real data

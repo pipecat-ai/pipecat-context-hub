@@ -406,7 +406,11 @@ def _names(build: int) -> dict[str, sql.Identifier]:
     return {name: sql.Identifier("pipecat_hub", f"{name}_{build:d}") for name in _TABLES}
 
 
-def _record(row: Sequence[Any]) -> ChunkedRecord:
+def _record(row: Sequence[Any], *, keep_readme: bool = False) -> ChunkedRecord:
+    """The record of *row*. Only the lookup by id keeps ``readme_content``."""
+    metadata = json.loads(row[8])
+    if not keep_readme:
+        metadata.pop("readme_content", None)
     return ChunkedRecord(
         chunk_id=row[0],
         content=row[1],
@@ -416,7 +420,7 @@ def _record(row: Sequence[Any]) -> ChunkedRecord:
         path=row[5],
         commit_sha=row[6],
         indexed_at=row[7],
-        metadata=json.loads(row[8]),
+        metadata=metadata,
     )
 
 
@@ -546,27 +550,25 @@ class _BuildReader:
     # -- keyword half ------------------------------------------------------
 
     def keyword_search(self, query: IndexQuery) -> list[IndexResult]:
-        if "chunk_id" in query.filters:
+        by_id = "chunk_id" in query.filters
+        if by_id:
             rows = self._select(sql.SQL("c.chunk_id = %s"), [query.filters["chunk_id"]], 1)
         elif query.filter_only:
             clauses, params = _filter_sql(query.filters)
-            columns = _RECORD_WITHOUT_README if query.without_readme else _RECORD
             where = sql.SQL(" AND ").join(clauses)
-            rows = self._select(where, params, query.limit, columns) if clauses else []
+            rows = (
+                self._select(where, params, query.limit, _RECORD_WITHOUT_README) if clauses else []
+            )
         else:
             rows = self._ranked(query)
-        results = [
+        return [
             IndexResult(
-                chunk=_record(row),
+                chunk=_record(row, keep_readme=by_id),
                 score=float(row[9]) if len(row) > 9 else 1.0,
                 match_type="keyword",
             )
             for row in rows
         ]
-        if query.without_readme:
-            for result in results:
-                result.chunk.metadata.pop("readme_content", None)
-        return results
 
     def _select(
         self,

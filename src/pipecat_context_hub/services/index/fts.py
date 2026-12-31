@@ -12,7 +12,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -130,6 +130,38 @@ def is_transient_open_error(exc: BaseException) -> bool:
         isinstance(exc, sqlite3.Error)
         and code is not None
         and code & 0xFF in _TRANSIENT_SQLITE_CODES
+    )
+
+
+def _record(row: Sequence[Any], *, keep_readme: bool = False) -> ChunkedRecord:
+    """The record of *row*, the columns of ``chunks`` in the order that the reads select them.
+
+    Only the lookup by id keeps ``readme_content``.
+    """
+    (
+        chunk_id,
+        content,
+        content_type,
+        source_url,
+        repo,
+        path,
+        commit_sha,
+        indexed_at_str,
+        metadata_json,
+    ) = row
+    extra_meta: dict[str, Any] = json.loads(metadata_json) if metadata_json else {}
+    if not keep_readme:
+        extra_meta.pop("readme_content", None)
+    return ChunkedRecord(
+        chunk_id=chunk_id,
+        content=content,
+        content_type=content_type,
+        source_url=source_url,
+        repo=repo,
+        path=path,
+        commit_sha=commit_sha,
+        indexed_at=datetime.fromisoformat(indexed_at_str),
+        metadata=extra_meta,
     )
 
 
@@ -381,49 +413,15 @@ class FTSIndex:
             )
             params.append(query.limit)
 
-            cursor = self._conn.execute(sql, params)
-            rows = cursor.fetchall()
-
-        items: list[IndexResult] = []
-        for row in rows:
-            (
-                chunk_id,
-                content,
-                content_type,
-                source_url,
-                repo,
-                path,
-                commit_sha,
-                indexed_at_str,
-                metadata_json,
-                bm25_score,
-            ) = row
-
-            extra_meta: dict[str, Any] = json.loads(metadata_json) if metadata_json else {}
-
-            record = ChunkedRecord(
-                chunk_id=chunk_id,
-                content=content,
-                content_type=content_type,
-                source_url=source_url,
-                repo=repo,
-                path=path,
-                commit_sha=commit_sha,
-                indexed_at=datetime.fromisoformat(indexed_at_str),
-                metadata=extra_meta,
-            )
-
-            # BM25 returns negative scores (more negative = more relevant)
-            # Convert to positive (higher = better)
-            score = -float(bm25_score)
-
-            items.append(
-                IndexResult(
-                    chunk=record,
-                    score=score,
-                    match_type="keyword",
-                )
-            )
+            items: list[IndexResult] = []
+            # Row by row, so that the READMEs that are left out are never in memory together.
+            # Closed, because a row that cannot be read would otherwise leave the statement open.
+            with contextlib.closing(self._conn.execute(sql, params)) as cursor:
+                for *row, bm25_score in cursor:
+                    # BM25 returns negative scores (more negative = more relevant)
+                    # Convert to positive (higher = better)
+                    score = -float(bm25_score)
+                    items.append(IndexResult(chunk=_record(row), score=score, match_type="keyword"))
 
         return items
 
@@ -443,32 +441,7 @@ class FTSIndex:
             row = cursor.fetchone()
         if row is None:
             return []
-
-        (
-            cid,
-            content,
-            content_type,
-            source_url,
-            repo,
-            path,
-            commit_sha,
-            indexed_at_str,
-            metadata_json,
-        ) = row
-
-        extra_meta: dict[str, Any] = json.loads(metadata_json) if metadata_json else {}
-        record = ChunkedRecord(
-            chunk_id=cid,
-            content=content,
-            content_type=content_type,
-            source_url=source_url,
-            repo=repo,
-            path=path,
-            commit_sha=commit_sha,
-            indexed_at=datetime.fromisoformat(indexed_at_str),
-            metadata=extra_meta,
-        )
-        return [IndexResult(chunk=record, score=1.0, match_type="keyword")]
+        return [IndexResult(chunk=_record(row, keep_readme=True), score=1.0, match_type="keyword")]
 
     def _filter_only_search(self, query: IndexQuery) -> list[IndexResult]:
         """Search by metadata filters only, bypassing FTS MATCH.
@@ -493,35 +466,10 @@ class FTSIndex:
         filter_params.append(query.limit)
 
         items: list[IndexResult] = []
-        # Row by row, so that the READMEs that are left out are never in memory together. Closed,
-        # because a row that cannot be read would otherwise leave the statement open.
+        # Row by row and closed, as in the ranked search.
         with contextlib.closing(self._conn.execute(sql, filter_params)) as cursor:
-            for (
-                cid,
-                content,
-                content_type,
-                source_url,
-                repo,
-                path,
-                commit_sha,
-                indexed_at_str,
-                metadata_json,
-            ) in cursor:
-                extra_meta: dict[str, Any] = json.loads(metadata_json) if metadata_json else {}
-                if query.without_readme:
-                    extra_meta.pop("readme_content", None)
-                record = ChunkedRecord(
-                    chunk_id=cid,
-                    content=content,
-                    content_type=content_type,
-                    source_url=source_url,
-                    repo=repo,
-                    path=path,
-                    commit_sha=commit_sha,
-                    indexed_at=datetime.fromisoformat(indexed_at_str),
-                    metadata=extra_meta,
-                )
-                items.append(IndexResult(chunk=record, score=1.0, match_type="keyword"))
+            for row in cursor:
+                items.append(IndexResult(chunk=_record(row), score=1.0, match_type="keyword"))
         return items
 
     def set_metadata(self, key: str, value: str) -> None:

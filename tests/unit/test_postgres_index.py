@@ -83,10 +83,11 @@ from tests.unit._readme_cases import README_CASE_RECORDS, assert_frozen_answers
 from tests.unit.test_config import _REPO_ROOT, _import_script
 from tests.unit.test_example_file import FIXTURE, cut_before_nul_was_replaced, file_records
 from tests.unit.test_index_store import (
+    README_FILTER_READS,
     README_RECORDS,
     _make_record,
     _random_embedding,
-    assert_only_the_readme_is_left_out,
+    assert_only_the_lookup_by_id_has_a_readme,
 )
 
 psycopg = pytest.importorskip("psycopg")
@@ -354,30 +355,32 @@ class TestSameAnswersAsEmbedded:
             assert len(expected) == count
             self._assert_same(expected, _keyword(store, "", **options))
 
-    def test_without_readme(
-        self, storage: StorageConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    def test_only_the_lookup_by_id_returns_a_readme(
+        self, storage: StorageConfig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """With the same records and the same answer as in ``test_index_store``.
+        """With the same records and the same answers as in ``test_index_store``.
 
-        And no README is sent.
+        And a read by metadata filters is not sent a README.
         """
         _publish(storage, README_RECORDS)
         index = pg.PostgresServingIndex(storage)
         try:
+            assert_only_the_lookup_by_id_has_a_readme(
+                lambda query: asyncio.run(index.keyword_search(query)),
+                lambda query: asyncio.run(index.vector_search(query)),
+            )
             parsed: list[int] = []
             loads = json.loads
-
-            def search(query: IndexQuery) -> list[IndexResult]:
-                parsed.clear()
-                return asyncio.run(index.keyword_search(query))
 
             def watched(text: str) -> Any:
                 parsed.append(len(text))
                 return loads(text)
 
             monkeypatch.setattr(json, "loads", watched)
-            assert_only_the_readme_is_left_out(search)  # its last search is without the README
-            assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
+            for query in README_FILTER_READS:
+                parsed.clear()
+                asyncio.run(index.keyword_search(query))
+                assert len(parsed) == len(README_RECORDS) and max(parsed) < 200
         finally:
             index.close()
 
