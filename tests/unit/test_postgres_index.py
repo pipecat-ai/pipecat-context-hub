@@ -1067,7 +1067,7 @@ class TestBuilds:
                 store.close()
         assert published > 3
 
-    def test_a_shared_readme_is_in_memory_once(self, storage: StorageConfig) -> None:
+    def test_a_write_holds_one_stored_readme_at_a_time(self, storage: StorageConfig) -> None:
         store = pg.PostgresIndexStore(storage)
         try:
             assert_one_readme_in_memory(lambda records: lambda: store._upsert(records))

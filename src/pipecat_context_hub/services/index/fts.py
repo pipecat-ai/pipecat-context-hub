@@ -356,14 +356,26 @@ class FTSIndex:
         logger.info("FTSIndex reset")
 
     def upsert(self, records: list[ChunkedRecord]) -> int:
-        """Upsert records into the FTS index, all or none. Returns count written."""
+        """Upsert records into the FTS index, all or none. Returns count written.
+
+        The sweep reads every README, so it runs only if a row lost the one that it referred
+        to. Nothing else here can leave a README that no row refers to.
+        """
         if not records:
             return 0
 
         with self._lock, self._conn:
+            # Explicit: sqlite3 starts no transaction before the SELECT.
+            self._conn.execute("BEGIN IMMEDIATE")
             count = 0
+            replaced_readme = False
             for record in records:
                 meta_json, readme_id, stored = split_readme(record.metadata)
+                old = self._conn.execute(
+                    "SELECT readme_id FROM chunks WHERE chunk_id = ?", (record.chunk_id,)
+                ).fetchone()
+                if old is not None and old[0] not in (None, readme_id):
+                    replaced_readme = True
                 # The README first: no row may refer to one that is not there.
                 if readme_id is not None:
                     self._conn.execute(_INSERT_README_SQL, (readme_id, stored))
@@ -398,7 +410,8 @@ class FTSIndex:
                     ),
                 )
                 count += 1
-            self._conn.execute(_SWEEP_READMES_SQL)
+            if replaced_readme:
+                self._conn.execute(_SWEEP_READMES_SQL)
         logger.debug("Upserted %d records into FTS index", count)
         return count
 

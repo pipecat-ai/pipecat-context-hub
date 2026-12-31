@@ -1160,22 +1160,8 @@ class PostgresIndexStore:
                 self._next_id += 1
         contents = [_text(record.content) for record in records]
         terms = self._tokenizer.positions(contents)
-        metadata: list[tuple[str, str | None]] = []
-        # One text for each key: all records of a batch can have the same long README.
-        readmes: dict[str, str] = {}
-        for record in records:
-            metadata_json, readme_id, stored = split_readme(record.metadata)
-            metadata.append((metadata_json, readme_id))
-            if readme_id is not None and stored is not None:
-                readmes.setdefault(readme_id, stored)
         # Before the chunks that refer to them.
-        with conn.cursor() as cursor:
-            cursor.executemany(
-                sql.SQL(
-                    "INSERT INTO {} (readme_id, text_json) VALUES (%s, %s) ON CONFLICT DO NOTHING"
-                ).format(tables["readme"]),
-                list(readmes.items()),
-            )
+        metadata = self._write_readmes(conn, records)
 
         copy_into = sql.SQL("COPY {} ({}) FROM STDIN")
         columns = sql.SQL(_CHUNK_COLUMNS)
@@ -1216,6 +1202,35 @@ class PostgresIndexStore:
             for record, found in zip(records, terms, strict=True):
                 for term, positions in found.items():
                     out.write_row((term, ids[record.chunk_id], len(positions), positions))
+
+    def _write_readmes(
+        self, conn: _Conn, records: list[ChunkedRecord]
+    ) -> list[tuple[str, str | None]]:
+        """Store the READMEs of *records*. Returns ``(metadata_json, readme_id)`` of each record.
+
+        Each record can have another README, of up to 800 kB in its stored form. So that form is
+        made only when it is sent, and no list of them is built.
+        """
+        metadata: list[tuple[str, str | None]] = []
+
+        def new_readmes() -> Iterator[tuple[str, str | None]]:
+            seen: set[str] = set()
+            for record in records:
+                metadata_json, readme_id, stored = split_readme(record.metadata)
+                metadata.append((metadata_json, readme_id))
+                if readme_id is not None and readme_id not in seen:
+                    seen.add(readme_id)
+                    yield readme_id, stored
+
+        with conn.cursor() as cursor:
+            # It takes the next one only when it has passed on the one before.
+            cursor.executemany(
+                sql.SQL(
+                    "INSERT INTO {} (readme_id, text_json) VALUES (%s, %s) ON CONFLICT DO NOTHING"
+                ).format(_names(self._reader.build)["readme"]),
+                new_readmes(),
+            )
+        return metadata
 
     def _delete_ids(self, conn: _Conn, ids: list[int]) -> None:
         if not ids:

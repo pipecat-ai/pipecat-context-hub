@@ -193,6 +193,73 @@ def test_a_failed_upsert_writes_neither_chunk_nor_readme(index: FTSIndex, tmp_pa
     assert dump_index(tmp_path / "index.db") == before
 
 
+def _sweeps(index: FTSIndex, records: list[ChunkedRecord]) -> int:
+    """Upsert *records*. Returns how many sweeps that ran."""
+    statements: list[str] = []
+    index._conn.set_trace_callback(statements.append)
+    try:
+        index.upsert(records)
+    finally:
+        index._conn.set_trace_callback(None)
+    return statements.count(_SWEEP_READMES_SQL)
+
+
+def test_an_upsert_that_only_adds_rows_runs_no_sweep(index: FTSIndex, tmp_path: Path) -> None:
+    assert _sweeps(index, [_chunk("a", "one"), _chunk("b", "one"), _chunk("c")]) == 0
+    assert _sweeps(index, [_chunk("d", "two"), _chunk("e", "one"), _chunk("f", "")]) == 0
+    assert_readme_invariant(tmp_path / "index.db")
+
+
+# The row that an upsert meets: its README, whether that is still in the metadata (an older hub
+# wrote the row), the README that its `readme_id` names, and whether another row uses that one.
+_OLD_ROWS: dict[str, tuple[str | None, bool, str | None, bool] | None] = {
+    "absent": None,
+    "null": (None, False, None, False),
+    "null, inline": ("inline", True, None, False),
+    "null, new one inline": ("new", True, None, False),
+    "same": ("new", False, "new", False),
+    "same, used elsewhere": ("new", False, "new", True),
+    "other, used elsewhere": ("old", False, "old", True),
+    "other, used by nothing else": ("old", False, "old", False),
+    # An older hub replaced the row in place, so it kept its key.
+    "other, inline": ("inline", True, "old", False),
+    "other, used elsewhere, inline": ("inline", True, "old", True),
+}
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["once", "twice in the batch"])
+@pytest.mark.parametrize("new", ["new", "", None])
+@pytest.mark.parametrize("old", _OLD_ROWS)
+def test_an_upsert_leaves_no_readme_that_nothing_uses(
+    index: FTSIndex, tmp_path: Path, old: str, new: str | None, again: bool
+) -> None:
+    path = tmp_path / "index.db"
+    row = _OLD_ROWS[old]
+    expected: dict[str, str | None] = {"bystander": "kept", "row": new}
+    index.upsert([_chunk("bystander", "kept")])
+    if row is not None:
+        text, inline, key, elsewhere = row
+        index.upsert([_chunk("row", key)])
+        if elsewhere:
+            index.upsert([_chunk("elsewhere", key)])
+            expected["elsewhere"] = key
+        if inline:
+            old_hub_upsert(path, [_chunk("row", text)])
+        assert _lookup(index, "row").get("readme_content") == text
+        assert_readme_invariant(path)
+
+    # The first of two is gone when the second one is written.
+    batch = [_chunk("row", "passing"), _chunk("row", new)] if again else [_chunk("row", new)]
+    sweeps = _sweeps(index, batch)
+
+    assert_readme_invariant(path)
+    assert _stored(path) == {readme_key(text) for text in expected.values() if text}
+    assert {k: _lookup(index, k).get("readme_content") for k in expected} == expected
+    assert readme_copies(path) == []
+    replaced = row is not None and row[2] is not None and row[2] != (new or None)
+    assert sweeps == (replaced or again)
+
+
 def test_the_sweep_looks_each_readme_up_in_the_index(index: FTSIndex) -> None:
     plan = index._conn.execute(f"EXPLAIN QUERY PLAN {_SWEEP_READMES_SQL}").fetchall()
     assert any("chunks_readme_id" in row[-1] for row in plan), plan
@@ -511,7 +578,7 @@ def test_the_filter_of_the_conversion_finds_every_row_that_it_would_change(
         index.close()
 
 
-def test_a_shared_readme_is_in_memory_once(tmp_path: Path) -> None:
+def test_a_write_holds_one_stored_readme_at_a_time(tmp_path: Path) -> None:
     count = itertools.count()
 
     def upsert(records: list[ChunkedRecord]) -> Callable[[], object]:

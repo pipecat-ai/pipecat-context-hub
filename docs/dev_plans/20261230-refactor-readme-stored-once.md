@@ -427,6 +427,9 @@ calling", "voice bot".
 - An empty Postgres build never replaces a live one of another format, also if it is empty because its
   sources are excluded by now. Servers of the old version then still answer from those sources. The
   new version cannot read them. `refresh` says so in a warning.
+- Phase 2 says that every `upsert` sweeps. It now does so only if a row lost the README that it
+  referred to, because a sweep reads every README, and an `upsert` that only adds rows cannot leave
+  one that nothing uses. One that an older hub left stays until the next delete or conversion.
 - Not tested: a conversion that fails because the database is locked. It takes the same path as a
   full disk, which is tested.
 

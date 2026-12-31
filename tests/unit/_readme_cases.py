@@ -317,16 +317,26 @@ def readme_copies(path: Path) -> list[str]:
 def assert_one_readme_in_memory(
     prepare: Callable[[list[ChunkedRecord]], Callable[[], object]],
 ) -> None:
-    """The write that *prepare* returns needs no more memory for a README that many chunks share.
+    """The write that *prepare* returns holds one stored README at a time, whatever the batch.
 
     The records differ only in the README, so the difference of the peaks is what it costs.
     """
-    text = "😀" * 20_000
-    size = len(json.dumps(text))
+    count = 200
+    # Outside the Basic Multilingual Plane: twelve characters in the stored form for each.
+    shared = "😀" * 20_000
+    size = len(json.dumps(shared))
+    batches: dict[str, list[str | None]] = {
+        "one shared": [shared] * count,
+        "all different": [f"{i}{shared}" for i in range(count)],
+        "some without": [(None, "", shared, f"{i}{shared}")[i % 4] for i in range(count)],
+    }
 
-    def peak(readme: str | None) -> int:
+    def peak(readmes: list[str | None]) -> int:
         write = prepare(
-            [_make_record(f"c{i}", metadata={"readme_content": readme}) for i in range(200)]
+            [
+                _make_record(f"c{i}", metadata={"readme_content": readme})
+                for i, readme in enumerate(readmes)
+            ]
         )
         tracemalloc.start()
         try:
@@ -335,9 +345,11 @@ def assert_one_readme_in_memory(
         finally:
             tracemalloc.stop()
 
-    peak(text)  # what only the first write needs
-    # Copies while one row is written: at most 5, never 200.
-    assert peak(text) - peak(None) < 5 * size
+    peak([shared])  # what only the first write needs
+    without = peak([None] * count)
+    costs = {name: (peak(readmes) - without) / size for name, readmes in batches.items()}
+    # Copies while one README is written: at most 5, never one for each README.
+    assert max(costs.values()) < 5, costs
 
 
 def dump_index(path: Path) -> list[Any]:
