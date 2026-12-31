@@ -250,9 +250,10 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
     This is the one rule for what a refresh may publish, so it runs just before
     ``publish``. No revision that policy excludes is in either of the first two states.
 
-    The build began as a copy of the live one, or empty after ``--reset-index``, which also
-    leaves nothing to go back to. A repo is incomplete while it has its delete-pending
-    flag, set before anything of it is deleted and cleared after an ingest without errors.
+    The build began as a copy of the live one, or empty after ``--reset-index`` or beside a
+    live one of another format. Then there is nothing to go back to. A repo is incomplete
+    while it has its delete-pending flag, set before anything of it is deleted and cleared
+    after an ingest without errors.
     The docs have no marker from then until such an ingest. So only an error makes a source
     incomplete, never a count: a repo that has become empty is complete.
     """
@@ -1668,8 +1669,8 @@ def refresh(
 
     if reset_index and config.storage.database_url is not None:
         # The new build replaces the live one even if it lacks sources that failed, unless
-        # failures left it empty; a later plain `refresh` fetches them. The data dir may
-        # also hold an embedded index, which is not this one.
+        # it is empty and `_keep_live_index` says no; a later plain `refresh` fetches them.
+        # The data dir may also hold an embedded index, which is not this one.
         logger.warning(
             "Rebuilding the index from nothing; the live one stays in use until this refresh ends"
         )

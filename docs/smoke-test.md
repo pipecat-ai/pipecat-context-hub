@@ -748,10 +748,11 @@ the indexed pipecat version; re-verify against the current registry if they drif
 76. **READMEs are stored once.** Before a `refresh` with new index code, note what `get-example`
     answers for some examples with a README, such as a hit of `search-examples "voice bot"`. After it,
     also for repos that the `refresh` skipped, `metadata.readme_content` and `readme_truncated` are
-    the same. This command, which searches for what the conversion does, gives 0:
+    the same. This command, which searches for what the conversion does, gives 0. Put
+    the path of the data directory in place of `DATA_DIR`:
 
     ```bash
-    sqlite3 <data dir>/metadata.db "SELECT count(*) FROM chunks
+    sqlite3 "DATA_DIR/metadata.db" "SELECT count(*) FROM chunks
       WHERE metadata_json GLOB '*\"readme_content\": \"[^\"]*'"
     ```
 
