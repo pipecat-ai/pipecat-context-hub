@@ -31,7 +31,6 @@ from pipecat_context_hub.services.retrieval.example_file import (
     Excerpt,
     ExampleText,
     fit_example,
-    fit_names,
     fit_text,
     text_space,
 )
@@ -833,10 +832,15 @@ def _example_answer(
         value = chunk.metadata.get(key)
         return fit_text(value) if value else value
 
-    # The size limit holds only if every field but the file and the README is short: cut here,
-    # an ID of at most 256 characters, or a repo and commit of GitHub. The path and the URL are
-    # never cut, because then they would name another file.
+    # The size limit holds only if every field that `fit_example` does not cut is short: cut
+    # here, an ID of at most 256 characters, or a repo and commit of GitHub. The path and the
+    # URL are never cut, because then they would name another file.
+    names = [
+        chunk.metadata.get(key, []) for key in ("key_files", "capability_tags", "detected_symbols")
+    ]
+
     def answer(text: ExampleText) -> GetExampleOutput:
+        key_files, capability_tags, detected_symbols = text.names
         citation = build_citation(result).model_copy(
             update={"line_range": text.matched_lines, "section": short("section")}
         )
@@ -847,7 +851,7 @@ def _example_answer(
                 repo=chunk.repo or "",
                 path=chunk.path,
                 foundational_class=short("foundational_class"),
-                key_files=fit_names(chunk.metadata.get("key_files", [])),
+                key_files=key_files,
                 summary=chunk.content[:200],
                 readme_content=text.readme,
                 commit_sha=chunk.commit_sha,
@@ -867,16 +871,16 @@ def _example_answer(
                 )
             ],
             citation=citation,
-            capability_tags=fit_names(chunk.metadata.get("capability_tags", [])),
+            capability_tags=capability_tags,
             readme_truncated=text.readme_truncated,
-            detected_symbols=fit_names(chunk.metadata.get("detected_symbols", [])),
+            detected_symbols=detected_symbols,
             evidence=build_single_item_evidence(
                 result, input.example_id, "example", citation=citation, gap=gap
             ),
         )
 
-    # Everything but the texts, to know how much is left for them.
-    frame = answer(ExampleText(Excerpt("", "chunk"), None, None, False))
+    # Everything that is never cut, to know how much is left for the rest.
+    frame = answer(ExampleText(Excerpt("", "chunk"), None, None, False, [[] for _ in names]))
     text = fit_example(
         pieces,
         matched,
@@ -884,6 +888,7 @@ def _example_answer(
         line_start=input.line_start,
         readme=chunk.metadata.get("readme_content") if input.include_readme else None,
         space=text_space(len(json.dumps(frame.model_dump(mode="json")))),
+        names=names,
     )
     if gap is not None and text.file.chunk_cut:
         gap.reason += " The chunk was cut to fit."

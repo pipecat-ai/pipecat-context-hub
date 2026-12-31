@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import random
 import threading
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,17 @@ _NOTES = IndexNotes(
 )
 
 
-def file_records(text: str, path: str = "examples/bot.py", **metadata: Any) -> list[ChunkedRecord]:
+def _cut(text: str) -> list[str]:
+    return _cut_code(text, ChunkingConfig())
+
+
+def file_records(
+    text: str,
+    path: str = "examples/bot.py",
+    *,
+    cut: Callable[[str], list[str]] = _cut,
+    **metadata: Any,
+) -> list[ChunkedRecord]:
     """The records that the ingester makes of one example file; their ids are path#index."""
     return [
         _make_record(
@@ -67,7 +78,7 @@ def file_records(text: str, path: str = "examples/bot.py", **metadata: Any) -> l
             path=path,
             metadata={"chunk_index": i, "language": "python", **metadata},
         )
-        for i, chunk in enumerate(_cut_code(text, ChunkingConfig()))
+        for i, chunk in enumerate(cut(text))
     ]
 
 
@@ -420,6 +431,102 @@ async def test_no_answer_is_longer_than_the_limit(reader: _Reader, line: str, kn
         assert len(output.metadata.key_files) < 100
 
 
+def _answer(records: list[ChunkedRecord], known: bool, **options: Any) -> GetExampleOutput:
+    """The answer for the first record. If not *known*, the file cannot be rebuilt."""
+    request = GetExampleInput(example_id=records[0].chunk_id, **options)
+    read = records if known else [*records, records[0]]
+    return hybrid._example_answer(
+        request, IndexResult(chunk=records[0], score=1.0, match_type="keyword"), read
+    )
+
+
+def _length(output: GetExampleOutput) -> int:
+    return len(finish_response(output.model_dump_json(), _NOTES))
+
+
+def test_long_names_give_way_to_the_limit() -> None:
+    path = "/".join(["😀" * 60] * 10) + "/bot.py"
+    key_files = [f"{'😀' * 60}/{i}.py" for i in range(10)]
+    (first, *rest) = file_records("x = 1\n" * 20_000, path, key_files=key_files)
+    output = _answer([first.model_copy(update={"chunk_id": "a"}), *rest], True)
+    assert 49_000 < _length(output) <= MAX_RESPONSE_CHARS  # once 53,407
+    assert output.metadata.path == path and output.metadata.key_files == []
+    assert output.files[0].line_end and output.files[0].line_end > 300
+
+
+def test_a_readme_that_cannot_be_shown_takes_no_space() -> None:
+    records = file_records("x = 1\n" * 6000, readme_content="r" * 65_000)
+    output = _answer(records, True)
+    assert (output.files[0].scope, output.files[0].total_lines) == ("full_file", 6000)
+    assert (output.metadata.readme_content, output.readme_truncated) == ("", True)
+
+
+_LISTS = ("key_files", "capability_tags", "detected_symbols")
+
+
+def _lists(output: GetExampleOutput) -> list[list[str]]:
+    return [output.metadata.key_files, output.capability_tags, output.detected_symbols]
+
+
+def test_every_answer_shares_its_space_in_the_same_order() -> None:
+    """The path, then 5,000 for the file, 8,000 for the README, and the lists of names."""
+    line, readme_line, name = "x" * 98 + "\n", "# 12345\n", "n" * 75  # 100, 9 and 79 characters
+    readmes = {"none": None, "short": readme_line, "long": readme_line * 1100, "line": "r" * 65_000}
+    # Each path is in the answer six times. The last ones leave no space, or hardly any.
+    paths = [20, 2000, 4500, 5500, 6000, 7000, 7500, *range(7700, 7860, 8), 8200]
+    cells: Counter[str] = Counter()
+    for path, count, (kind, readme), names, known in itertools.product(
+        paths, [0, 1, 50, 405, 600], readmes.items(), [0, 5, 200], [True, False]
+    ):
+        if not known and count == 0:
+            continue
+        text = line * count
+        metadata: dict[str, Any] = dict.fromkeys(_LISTS, [name] * names)
+        cut = _cut if known else (lambda text: [text])
+        records = file_records(text, "p" * path, cut=cut, readme_content=readme, **metadata)
+        records[0] = records[0].model_copy(update={"chunk_id": "a"})
+        output = _answer(records, known)
+        (file,) = output.files
+        shown, lists = output.metadata.readme_content, _lists(output)
+
+        # What cannot be cut, counted in the answer itself.
+        bare = output.model_copy(deep=True)
+        bare.files[0].content, bare.metadata.readme_content = "", ""
+        bare.metadata.key_files = bare.capability_tags = bare.detected_symbols = []
+        room = 48_000 - len(json.dumps(bare.model_dump(mode="json")))
+        if room >= 12:
+            assert _length(output) <= MAX_RESPONSE_CHARS
+        assert output.metadata.path == file.path == "p" * path and bool(file.content) == bool(text)
+        if room < 12:
+            assert not any(lists) and not shown and escaped_size(file.content) <= 12
+            cells["no room"] += 1
+
+        content = escaped_size(file.content)
+        readme_size = escaped_size(shown or "")
+        cut_names = any(len(some) < min(names, 100) for some in lists)
+        # In lines of 100 and 9 characters; the README can take what is less than one of the file.
+        assert not shown or content > min(5_000, escaped_size(text), room) - 100
+        if any(lists):
+            assert content > min(5_000, escaped_size(text)) - 100
+            if kind in ("short", "long"):
+                assert readme_size > min(8_000, escaped_size(readme or "")) - 9
+        if cut_names or (file.content != text and room > 5_000):
+            # Nothing is given up while there is space: at most one name or line would fit, and
+            # the file and the README have at most 45,000.
+            used = content + readme_size + sum(len(json.dumps(some)) - 2 for some in lists)
+            assert room - used < 200 or content + readme_size > 45_000 - 100
+        if not shown:  # then it has cost nothing
+            without = _answer(records, known, include_readme=False)
+            assert (without.files, _lists(without)) == (output.files, lists)
+            cells["README without effect"] += kind != "none"
+        cells["names cut"] += cut_names and any(lists)
+        cells["all names gone"] += bool(names) and not any(lists) and room >= 12
+        cells["below the minimum"] += 12 <= room < 5_000 and file.content != text
+        cells["README below its part"] += kind == "long" and 0 < readme_size < 7_900
+        cells["whole"] += file.content == text and not cut_names and not output.readme_truncated
+    assert len(cells) == 7 and min(cells.values()) > 20, cells
+
+
 def _texts(value: Any, name: str = "") -> Iterator[tuple[str, str]]:
     """Every string in *value*, with the name of the field that holds it."""
     if isinstance(value, str):
@@ -639,7 +746,7 @@ def test_every_excerpt_keeps_the_contract() -> None:
         pieces = [text[a:b] for a, b in zip([0, *cuts], [*cuts, len(text)], strict=True)]
         matched = rng.randrange(len(pieces))
         start = sum(map(len, pieces[:matched]))
-        space = rng.randint(6, 400)
+        space = rng.randint(12, 400)
         line_start = rng.choice([None, None, rng.randint(1, 20)])
         file = fit_example(
             pieces, matched, "", line_start=line_start, readme=None, space=space

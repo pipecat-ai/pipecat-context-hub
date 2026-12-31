@@ -3,24 +3,39 @@
 Works on text only; reading the index is up to the caller. Sizes are counted as
 ``json.dumps`` writes text by default, because the staleness footer encodes a finished
 response again that way, and then a character that is not ASCII takes six or twelve.
+
+Who gets how much of an answer, first to last (``fit_example``):
+
+1. The fields that are never cut, such as the path. Only if they leave less than one character
+   is the answer longer than ``MAX_RESPONSE_CHARS``.
+2. ``_MIN_FILE_CHARS`` for the file.
+3. ``_README_CHARS`` for the README.
+4. ``_NAMES_CHARS`` for each list of names.
+5. The file gets the rest, and the README what the file leaves.
+
+Nothing is kept for a part that cannot use it.
 """
 
 from __future__ import annotations
 
 import json
 from bisect import bisect_right
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 # Claude Code moves a longer result to a file.
 MAX_RESPONSE_CHARS = 50_000
-# How it is shared out. What the other fields take beyond their part comes off the text's,
-# and the notes are added after the tool (``shared/response_finish.py``).
+# For the notes that are added after the tool (``shared/response_finish.py``), and for the line
+# numbers, which are not known when the other fields are counted.
 _NOTES_CHARS = 2_000
-_OTHER_FIELDS_CHARS = 3_000
+# The most that the file and the README get together.
+_TEXT_CHARS = 45_000
+_MIN_FILE_CHARS = 5_000
 _README_CHARS = 8_000
-# Without this the file would vanish beside absurdly long names.
-_MIN_TEXT_CHARS = 1_000
+_NAMES_CHARS = 8_000
+# The most that one character takes. With less the content could be empty.
+_ONE_CHAR = 12
 
 
 @dataclass(frozen=True)
@@ -44,6 +59,7 @@ class ExampleText:
     matched_lines: tuple[int, int] | None
     readme: str | None
     readme_truncated: bool
+    names: list[list[str]]
 
 
 def escaped_size(text: str) -> int:
@@ -52,12 +68,11 @@ def escaped_size(text: str) -> int:
 
 
 def text_space(other_fields_chars: int) -> int:
-    """What is left for the file and the README together."""
-    space = MAX_RESPONSE_CHARS - _NOTES_CHARS - max(_OTHER_FIELDS_CHARS, other_fields_chars)
-    return max(_MIN_TEXT_CHARS, space)
+    """What the fields that are never cut leave for the others. Can be below 0."""
+    return MAX_RESPONSE_CHARS - _NOTES_CHARS - other_fields_chars
 
 
-def fit_names(names: list[str], *, count: int = 100, chars: int = 8_000) -> list[str]:
+def fit_names(names: list[str], *, count: int = 100, chars: int = _NAMES_CHARS) -> list[str]:
     """The first of *names*, at most *count* of them in *chars* characters."""
     kept: list[str] = []
     for name in names[:count]:
@@ -83,8 +98,10 @@ def fit_example(
     line_start: int | None,
     readme: str | None,
     space: int,
+    names: Sequence[list[str]] = (),
 ) -> ExampleText:
-    """The file and the README in *space* characters.
+    """The file, the README and the lists of *names* in *space* characters, shared out as the
+    module says.
 
     *pieces* are the file, cut where its chunks begin, and *matched* is the index of the one
     that was asked for. Without *pieces* the answer is *chunk*. The README belongs to the
@@ -92,18 +109,29 @@ def fit_example(
     """
     if line_start is not None and line_start > 1:
         readme = None
-    reserved = min(_README_CHARS, escaped_size(readme), space // 2) if readme else 0
+    text = chunk if pieces is None else "".join(pieces)
+    file_min = min(_MIN_FILE_CHARS, escaped_size(text))
+    reserved = 0
+    if readme:  # what its whole lines use, which is nothing if the first one is too long
+        reserved = escaped_size(_cut_readme(readme, min(_README_CHARS, space - file_min))[0])
+    kept = []
+    for some in names:
+        fitting = fit_names(some, chars=min(_NAMES_CHARS, space - file_min - reserved))
+        space -= len(json.dumps(fitting)) - 2
+        kept.append(fitting)
+    space = min(space, _TEXT_CHARS)
+    file_space = max(_ONE_CHAR, space - reserved)
     if pieces is None:
         lines = None
-        file = _cut_chunk(chunk, space - reserved)
+        file = _cut_chunk(text, file_space)
     else:
         lines = _line_range(pieces, matched)
         start = len("".join(pieces[:matched]))
-        file = _cut_file("".join(pieces), start, pieces[matched], line_start, space - reserved)
+        file = _cut_file(text, start, pieces[matched], line_start, file_space)
     readme_truncated = False
     if readme:
         readme, readme_truncated = _cut_readme(readme, space - escaped_size(file.content))
-    return ExampleText(file, lines, readme, readme_truncated)
+    return ExampleText(file, lines, readme, readme_truncated, kept)
 
 
 def _split_lines(text: str) -> list[str]:
