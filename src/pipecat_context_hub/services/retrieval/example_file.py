@@ -13,7 +13,8 @@ Who gets how much of an answer, first to last (``fit_example``):
 4. ``_NAMES_CHARS`` for each list of names.
 5. The file gets the rest, and the README what the file leaves.
 
-Nothing is kept for a part that cannot use it.
+Nothing is kept for a part that cannot use it: steps 2 and 3 keep the size of the lines that
+would be shown in that space.
 """
 
 from __future__ import annotations
@@ -110,9 +111,18 @@ def fit_example(
     if line_start is not None and line_start > 1:
         readme = None
     text = chunk if pieces is None else "".join(pieces)
-    file_min = min(_MIN_FILE_CHARS, escaped_size(text))
+
+    def cut(chars: int) -> Excerpt:
+        chars = max(_ONE_CHAR, chars)
+        if pieces is None:
+            return _cut_chunk(text, chars)
+        start = len("".join(pieces[:matched]))
+        return _cut_file(text, start, pieces[matched], line_start, chars)
+
+    least = cut(min(_MIN_FILE_CHARS, space))
+    file_min = escaped_size(least.content)
     reserved = 0
-    if readme:  # what its whole lines use, which is nothing if the first one is too long
+    if readme:
         reserved = escaped_size(_cut_readme(readme, min(_README_CHARS, space - file_min))[0])
     kept = []
     for some in names:
@@ -120,14 +130,10 @@ def fit_example(
         space -= len(json.dumps(fitting)) - 2
         kept.append(fitting)
     space = min(space, _TEXT_CHARS)
-    file_space = max(_ONE_CHAR, space - reserved)
-    if pieces is None:
-        lines = None
-        file = _cut_chunk(text, file_space)
-    else:
-        lines = _line_range(pieces, matched)
-        start = len("".join(pieces[:matched]))
-        file = _cut_file(text, start, pieces[matched], line_start, file_space)
+    file = cut(space - reserved)
+    if escaped_size(file.content) < file_min:  # other lines around the match, which fit worse
+        file = least
+    lines = None if pieces is None else _line_range(pieces, matched)
     readme_truncated = False
     if readme:
         readme, readme_truncated = _cut_readme(readme, space - escaped_size(file.content))

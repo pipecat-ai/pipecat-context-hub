@@ -533,6 +533,94 @@ def test_every_answer_shares_its_space_in_the_same_order() -> None:
     assert len(cells) == 7 and min(cells.values()) > 20, cells
 
 
+def test_a_later_page_keeps_space_only_for_its_own_lines() -> None:
+    path = "/".join(["😀" * 60] * 10) + "/bot.py"
+    text = ("x" * 98 + "\n") * 1000 + "end\n"
+    (first, *rest) = file_records(text, path, key_files=["bot.py"], capability_tags=["tts"])
+    output = _answer([first.model_copy(update={"chunk_id": "a"}), *rest], True, line_start=1001)
+    assert output.files[0].content == "end\n"
+    assert (output.metadata.key_files, output.capability_tags) == (["bot.py"], ["tts"])
+
+
+def test_the_file_never_gets_less_than_its_minimum() -> None:
+    """With hardly more than the 3,950 characters that 5,000 give it, one line before the match
+    would no longer be in the first quarter, and a shorter one after it would take its place."""
+    before, match, after = "b" * 1238 + "\n", "m" * 8 + "\n", "a" * 2698 + "\n"
+    pieces = [before, match, after, "c" * 1053 + "\n"]
+    for names in ([], [["n" * 16] * 100]):
+        fitted = fit_example(pieces, 1, "", line_start=None, readme=None, space=5000, names=names)
+        assert fitted.file.content == before + match + after
+        assert (fitted.file.line_start, fitted.file.line_end) == (1, 3)
+
+
+_PART = "line 001\n"  # every line of the next test takes 10 characters when escaped
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["pieces", "chunk"])
+@pytest.mark.parametrize("readme_lines", [0, 30, 1200])
+@pytest.mark.parametrize(
+    ("match", "line_start"),
+    [(1, None), (300, None), (600, None), (300, 1), (1, 2), (1, 301), (1, 600), (1, 9999)],
+)
+def test_the_minimum_is_what_the_file_can_use(
+    match: int, line_start: int | None, readme_lines: int, known: bool
+) -> None:
+    def fitting(size: int, space: int) -> int:
+        return min(size, max(space, 0) // 10 * 10)
+
+    first = min(line_start or 1, 600) if known else 1
+    usable = (601 - first) * 10
+    readme = _PART * readme_lines or None
+    readme_size = 0 if line_start and line_start > 1 else readme_lines * 10
+    names = ["n" * 16] * 100  # 20 characters each, with quotes, comma and space
+    for space in (20, 300, 2000, 3400, 5000, 5400, 7000, 9000, 14_000, 20_000, 48_000):
+        # The order that the module gives, in numbers.
+        file_min = fitting(usable, min(5000, space))
+        readme_min = fitting(readme_size, min(8000, space - file_min))
+        left, counts = space, []
+        for _ in range(2):
+            counts.append(min(100, max(0, min(8000, left - file_min - readme_min)) // 20))
+            left -= max(0, counts[-1] * 20 - 2)
+        left = min(left, 45_000)
+        size = fitting(usable, left - readme_min)
+
+        fitted = fit_example(
+            [_PART] * 600 if known else None,
+            match - 1,
+            _PART * 600,
+            line_start=line_start,
+            readme=readme,
+            space=space,
+            names=[names, names],
+        )
+        assert [len(some) for some in fitted.names] == counts, space
+        assert fitted.file.content == _PART * (size // 10), space
+        if known and line_start:
+            assert fitted.file.line_start == first
+        shown = _PART * (fitting(readme_size, left - size) // 10)
+        assert fitted.readme == (shown if readme_size else None), space
+
+
+@pytest.mark.parametrize(
+    ("pieces", "matched", "line_start", "content"),
+    [
+        (["x" * 60_000, "end"], 1, None, "end"),  # the line is too long, its rest is not
+        (["x" * 60_000, "a", "b\n", "end"], 1, None, "ab\nend"),
+        (["a\n", "x" * 60_000], 0, 1, "a\n"),  # the next line does not fit
+        (["a\n", "x" * 60_000], 0, None, "a\n"),
+    ],
+)
+def test_nothing_is_kept_for_a_line_that_cannot_be_shown(
+    pieces: list[str], matched: int, line_start: int | None, content: str
+) -> None:
+    names = [["bot.py"], ["tts"]]
+    readme = "# Bot\n"
+    fitted = fit_example(
+        pieces, matched, "", line_start=line_start, readme=readme, space=5000, names=names
+    )
+    assert (fitted.file.content, fitted.names, fitted.readme) == (content, names, readme)
+
+
 @pytest.mark.parametrize(
     ("text", "scope"),
     [
