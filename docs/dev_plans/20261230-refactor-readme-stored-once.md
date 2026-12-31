@@ -7,7 +7,7 @@
 **Priority**: Medium
 **Branch**: refactor/readme-stored-once
 **Created**: 2026-12-30
-**Completed**: YYYY-MM-DD (fill when done)
+**Completed**: 2026-12-31
 
 ## Objective
 
@@ -205,7 +205,7 @@ Checked with #180's code and two values of `_FORMAT` against one database:
   release has.
 - **There is nothing to fall back on.** A source that cannot be fetched in that refresh is
   missing until the next one, where otherwise its live records are kept. If every source fails,
-  today's code would publish an empty build over the working one: `_only_failures_emptied` asks
+  today's code would publish an empty build over the working one: `_keep_live_index` asks
   the live build, and format 3 looks like none. New rule: an empty build never replaces a live
   build of another format.
 - **Order of an upgrade:** stop the scheduled refreshes of the old version on every machine; run
@@ -277,7 +277,7 @@ that it is set.
 - `publish` sweeps before its `VACUUM`. A build is invisible until then, so deletes need no
   sweep of their own.
 - The lookup by id joins the README, so one statement reads both.
-- `cli.py`: `_only_failures_emptied` gets the rule for a live build of another format.
+- `cli.py`: `_keep_live_index` gets the rule for a live build of another format.
 
 ### Phase 4: Documents and check on real data
 **Impl files:** `AGENTS.md, CHANGELOG.md, docs/CONTRIBUTING.md, docs/configuration.md, docs/smoke-test.md, docs/dev_plans/README.md`
@@ -381,7 +381,7 @@ container on a port of its own, never 5432, 55476 or 55991.
 - `without_readme` and the regular expression are gone from `src/`, and `json_remove` is not used.
 - `ruff`, `mypy` and the full suite pass, with the Postgres tests.
 
-<!-- reviewed: 2026-12-31 @ 8616409bfc6458b470f35c5b275a5ac286a30af1 -->
+<!-- reviewed: 2026-12-31 @ f4ec03edd82df4dd957d5d11049207d515aafe8d -->
 
 <!-- Everything below the marker line is the workspace. -->
 
@@ -432,4 +432,4 @@ calling", "voice bot".
 
 ## Final Results
 
-All four phases are done, and every size and memory limit under "Testing Notes" holds.
+All four phases are done, and every size and memory limit under "Acceptance Criteria" holds.

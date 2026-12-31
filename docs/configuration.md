@@ -169,8 +169,9 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   `refresh --reset-index` deletes the whole directory, the list of deprecated APIs too, even
   while a newer version is refreshing. Another `refresh` brings the list back.
 - **Upgrading.** A version of the hub can store the index in another way, and then neither version
-  reads what the other one wrote. The first case is an index that an unreleased version filled before
-  READMEs were stored once. In this order, searches stop only between steps 2 and 3:
+  reads what the other one wrote. So far, that is so only for an index in Postgres that an
+  unreleased version filled before READMEs were stored once. (An index in files needs no steps: the
+  next `refresh` converts it.) In this order, searches stop only between steps 2 and 3:
 
   1. Stop the scheduled refreshes of the old version, on every machine. One that runs later would
      replace the new index, and the new servers would have none.
@@ -178,10 +179,15 @@ are left as they were. The two are separate: a `refresh` updates only the one in
      from the old index. A source that fails is missing until a later `refresh`, because the old index
      cannot fill in for it, so check the summary at the end. If nothing could be indexed, the old
      index stays, and the old servers answer from it as before, also from repos that you exclude by now.
-  3. Restart the servers with the new version.
+     `refresh` then warns "The new index has no records, so the live one was not replaced", but its
+     exit code is 0.
+  3. Run `pipecat-context-hub status` with the new version and the same settings. Only if it shows
+     the index (exit code 0), restart the servers with the new version. If it says that the database
+     "holds no index yet" (exit code 2), leave the old servers running, correct what failed, and
+     repeat step 2.
 
-  Before step 2 is done, a server of the new version answers that there is no index yet. After it,
-  one of the old version does.
+  Until step 2 has published an index, a server of the new version answers that there is no index
+  yet. After that, one of the old version does.
 - **The [index metadata contract](index-contract.md) covers only the files.** Tools that read
   `metadata.db` directly do not see an index in Postgres.
 

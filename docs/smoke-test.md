@@ -748,9 +748,14 @@ the indexed pipecat version; re-verify against the current registry if they drif
 76. **READMEs are stored once.** Before a `refresh` with new index code, note what `get-example`
     answers for some examples with a README, such as a hit of `search-examples "voice bot"`. After it,
     also for repos that the `refresh` skipped, `metadata.readme_content` and `readme_truncated` are
-    the same. `sqlite3 <data dir>/metadata.db "SELECT count(*) FROM chunks WHERE metadata_json LIKE
-    '%\"readme_content\": \"_%' AND metadata_json NOT LIKE '%\"readme_content\": \"\"%'"` gives 0, and
-    `SELECT count(*) FROM readmes` a number far below that of the chunks. With `--tag rag`,
+    the same. This command, which searches for what the conversion does, gives 0:
+
+    ```bash
+    sqlite3 <data dir>/metadata.db "SELECT count(*) FROM chunks
+      WHERE metadata_json GLOB '*\"readme_content\": \"[^\"]*'"
+    ```
+
+    `SELECT count(*) FROM readmes` gives a number far below that of the chunks. With `--tag rag`,
     `search-examples` does not return chunks for a README that has "storage". Unit-side
     counterparts: `test_get_example_answers_as_frozen`,
     `test_a_tag_that_only_the_readme_names_is_not_found`.

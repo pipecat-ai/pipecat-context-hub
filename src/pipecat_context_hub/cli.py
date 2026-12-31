@@ -294,8 +294,9 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
             store.set_metadata(flags[-1], "1")
 
 
-def _only_failures_emptied(config: HubConfig, store: PostgresIndexStore) -> bool:
-    """Whether a settled build has no records and must not replace the live index.
+def _keep_live_index(config: HubConfig, store: PostgresIndexStore) -> bool:
+    """Whether the live index stays, because the settled build has no records and must not
+    replace it.
 
     An empty build never replaces a live one of another format, for whatever reason it is
     empty: it could copy nothing from that one, which servers of its version still read.
@@ -2530,7 +2531,7 @@ def refresh(
             _settle_sources(config, postgres)
             by_type = postgres.get_index_stats()["counts_by_type"]
             postgres.set_metadata("content_type_counts", json.dumps(by_type))
-        if postgres is not None and _only_failures_emptied(config, postgres):
+        if postgres is not None and _keep_live_index(config, postgres):
             postgres.discard()
         else:
             index_store.publish()

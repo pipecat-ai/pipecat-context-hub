@@ -78,7 +78,7 @@ shared hub is hosted are not.
   fetches them (owner's decision, 2026-12-28).
 - **An empty build** goes live like every other. Readers treat it as no index, with the same
   message and exit code, and the next refresh starts from it. There is one exception, decided right
-  after the sources are settled (`_only_failures_emptied`): the live index stays, and the empty
+  after the sources are settled (`_keep_live_index`): the live index stays, and the empty
   build is dropped, if the live one has records of a source that is still wanted and that this
   refresh failed to complete. This happens only with `--reset-index`, because otherwise such a
   source is taken back from the live build. A source that never was in the index, or that is
