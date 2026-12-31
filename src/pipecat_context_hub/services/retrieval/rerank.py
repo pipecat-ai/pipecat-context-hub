@@ -116,7 +116,8 @@ def compute_version_compatibility(
 
     Returns:
         A tuple of (compatibility_label, penalty):
-        - ``("unknown", 0.0)`` if no version pin or unparseable
+        - ``("unknown", 0.0)`` if no version pin or unparseable, or if ``is_source``,
+          the pin is a plain version and the user's version is older
         - ``("compatible", 0.0)`` if user version satisfies the constraint
         - ``("newer_required", VERSION_PENALTY)`` if user needs to upgrade
           (chunk's minimum version is above the user's)

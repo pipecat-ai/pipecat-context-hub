@@ -134,9 +134,9 @@ no longer isolates a `refresh`.
 - `refresh` in `cli.py` decides once, after the fetch, which release the framework commit is, or how
   many commits it is past one, as a `FrameworkVersion`. The tag that `clone_or_fetch` resolved counts
   before `describe_framework_checkout`, which finds the nearest tag that names a release. Both
-  ingesters, `indexed_framework_version` and the skip check get the whole answer, also when it is that
-  no release is known. The skip check compares it with the label stored under `_repo_version_key`,
-  because a tag can be added to a commit that is indexed already.
+  ingesters, `indexed_framework_version` and the skip check all use this one `FrameworkVersion`, also
+  if it says that no release is known. The skip check compares it with the label stored under
+  `_repo_version_key`, because a tag can be added to a commit that is indexed already.
 - `PipecatVersions` in `pipecat_versions.py` labels the chunks, for both ingesters. Of a checkout past a
   release, examples get that release and API source gets none. In other repos, a file gets the
   `pipecat-ai` requirement of the nearest dependency file, from its own directory up, and only one

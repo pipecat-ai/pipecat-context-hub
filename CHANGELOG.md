@@ -18,9 +18,9 @@ This changelog retains repository and Context Hub package history.
   changes: Chroma and SQLite stay the default. A refresh fills a separate copy of the index and
   switches to it in one step, so searches keep working meanwhile. Needs the new `postgres` extra:
   `pipecat-ai-context-hub[postgres]`. A project's `.env` cannot set this variable. If another
-  database user owns the schema or the tables that the hub needs, `refresh` refuses to use them. It
-  names the schema if that is one of them, and otherwise a table. See "Keeping the index in Postgres"
-  in `docs/configuration.md`.
+  database user, not a superuser, owns the schema or the tables that the hub needs, `refresh`
+  refuses to use them. It names the schema if that is one of them, and otherwise a table. See
+  "Keeping the index in Postgres" in `docs/configuration.md`.
 - **`serve --transport http`** serves MCP over stateless HTTP at `/mcp`, so one process can serve
   many clients, for both MCP 2026-07-28 and older handshake-based clients. It listens on
   `127.0.0.1:8000` by default, always checks `Host` and `Origin`, needs `--allowed-host` for a

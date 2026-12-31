@@ -715,7 +715,9 @@ the indexed pipecat version; re-verify against the current registry if they drif
 
 72. **Version of framework source.** Run `uv run pipecat-context-hub search-api "PipelineWorker"
     --pipecat-version <version>` with the `indexed_framework_version` that `status` shows, and
-    expect `version_compatibility` `"compatible"` for the hits from `pipecat-ai/pipecat`. With
+    expect `version_compatibility` `"compatible"` for the hits from `pipecat-ai/pipecat`. This needs
+    an index exactly at a release (`indexed_framework_commits_ahead` `0`, as with the default pin
+    `latest`): past one, as after a `head` refresh, they are `"unknown"`. With
     `0.0.95` they are `"unknown"`, also with `--compatible-only`: they are not left
     out. Every hit was once `"unknown"`. Unit-side counterparts:
     `test_records_name_the_pipecat_version`, and for a tag that is added to an indexed commit

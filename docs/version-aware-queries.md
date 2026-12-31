@@ -26,7 +26,8 @@ from the directory of the example up. A `package.json` below that directory, suc
 `client/package.json`, is not read. A requirement with an environment marker, such as
 `; python_version < '3.10'`, does not count, because the index does not know your environment. A
 result is `"newer_required"` if your version is below what the requirement allows, and
-`"older_targeted"` if it is above.
+`"older_targeted"` if it is above, which takes an upper bound or an exact version: a lower bound
+such as `>=1.19.0` never gives it.
 
 The framework repo is indexed at its newest release tag (`latest`), which
 re-resolves on every refresh — a plain incremental `refresh` picks up a new
