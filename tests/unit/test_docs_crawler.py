@@ -379,9 +379,26 @@ class TestCleanMintlifyTags:
     def test_code_at_the_start_of_an_admonition(self, block: str):
         """The label is not in front of the fence, where the fence would be text."""
         cleaned = _clean_mintlify_tags(f"<Tip>\n{block}\n</Tip>\n\n# Title")
-        quoted = "\n".join(f"> {line}" if line else ">" for line in block.strip().split("\n"))
+        quoted = "\n".join(f"> {line}" if line else ">" for line in block.split("\n"))
         assert cleaned == f"> **Tip:**\n{quoted}\n\n# Title"
         assert len(fenced_ranges(cleaned)) == 1
+
+    @pytest.mark.parametrize("indent", range(9))
+    @pytest.mark.parametrize("before", ["", "See:\n"])
+    @pytest.mark.parametrize("after", ["", "\n{}Then run it.", "\nThen run it.", "\n\n{}## Next"])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_code_in_an_admonition_ends_where_it_did(
+        self, indent: int, before: str, after: str, nested: bool
+    ):
+        space = " " * indent
+        lines = ["```python", "x = 1", "```"]
+        text = f"{before}{space}" + f"\n{space}".join(lines) + after.format(space)
+        page, quote = f"<Note>\n{text}\n</Note>", "> "
+        if nested:
+            page, quote = f"<Tip>\n{page}\nLast.\n</Tip>", "> > "
+        cleaned = _clean_mintlify_tags(page)
+        [(start, end)] = fenced_ranges(cleaned)
+        assert cleaned[start:end] == f"\n{quote}{space}".join(lines)
 
     def test_code_in_an_admonition_is_kept(self):
         code = '```mdx\n<Note>\n<ParamField path="a">\n</Note>\n```'

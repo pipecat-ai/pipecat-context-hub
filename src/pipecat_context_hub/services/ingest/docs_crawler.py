@@ -162,7 +162,7 @@ class _Fenced(str):
 
 def _make_admonition(tag_name: str, text: str) -> str:
     """Write the text of an admonition as a blockquote."""
-    text = text.strip()
+    text = _strip(text)
     fences = fenced_ranges(text)
     # A fence opens only at the start of a line, so the label cannot stand before it.
     fence_first = bool(fences) and "\n" not in text[: fences[0][0]]
