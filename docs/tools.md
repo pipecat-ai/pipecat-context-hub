@@ -34,7 +34,9 @@ it; the search can have matched in that overlap. `capability_tags` has the same 
 characters each (`detected_symbols` is empty for now, because the index does not hold any),
 or less if a very long path leaves too little room for the file. A `citation.section`,
 `metadata.foundational_class` or `files[0].language` of more than 500 characters is cut and ends
-with `…`. `readme_truncated` says that the README
+with `…`. These character limits, and the 50,000 of an answer, count text as it is escaped in JSON: a
+line end or a quote takes two, a character that is not ASCII six, or twelve like most emoji. Such text
+can be cut although it looks shorter than the limit. `readme_truncated` says that the README
 was cut to leave room for the file; `include_readme=false` (CLI `--no-readme`) leaves it out. For
 more lines of an example use `line_start` here, not `get_code_snippet` with a `path`: the line
 numbers that it has for example code can be wrong in files with more than one chunk.

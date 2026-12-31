@@ -705,12 +705,18 @@ async def test_no_field_is_too_long(reader: _Reader, kind: str) -> None:
 def test_a_short_text_is_not_cut() -> None:
     assert fit_text("a" * 500) == "a" * 500
     assert fit_text("a" * 501) == "a" * 494 + "…"
-    for field in (
-        GetExampleOutput.model_fields["citation"],
-        TaxonomyEntry.model_fields["foundational_class"],
-        ExampleFile.model_fields["language"],
+    assert fit_text("界" * 83) == "界" * 83
+    assert fit_text("界" * 84) == "界" * 82 + "…"  # six characters each when escaped
+    cut = "of more than 500 characters, counted as escaped in JSON, is cut and ends with '…'."
+    names = "at most the first 100, in 8,000 characters counted as escaped in JSON."
+    for field, says in (
+        (GetExampleOutput.model_fields["citation"], cut),
+        (TaxonomyEntry.model_fields["foundational_class"], cut),
+        (ExampleFile.model_fields["language"], cut),
+        (GetExampleOutput.model_fields["capability_tags"], names),
+        (TaxonomyEntry.model_fields["key_files"], names),
     ):
-        assert field.description and "more than 500 characters is cut" in field.description
+        assert field.description and says in field.description
 
 
 # ---------------------------------------------------------------------------

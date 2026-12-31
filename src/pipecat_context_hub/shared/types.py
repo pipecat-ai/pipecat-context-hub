@@ -131,7 +131,8 @@ class TaxonomyEntry(BaseModel):
             "examples/<topic>/<example>/ layout leaves this as None. Field remains "
             "readable for backward compatibility with persisted indexes and the "
             "hybrid.py filter path, but is no longer written for new-layout entries. In a "
-            "get_example answer, one of more than 500 characters is cut and ends with '…'."
+            "get_example answer, a value of more than 500 characters, counted as escaped in "
+            "JSON, is cut and ends with '…'."
         ),
     )
     capabilities: list[CapabilityTag] = Field(
@@ -145,7 +146,7 @@ class TaxonomyEntry(BaseModel):
         default_factory=list,
         description=(
             "Primary files in this example. get_example returns at most the first 100, in 8,000 "
-            "characters."
+            "characters counted as escaped in JSON."
         ),
     )
     summary: str = Field(default="", description="Short auto-generated summary.")
@@ -465,7 +466,10 @@ class ExampleFile(BaseModel):
     )
     language: str | None = Field(
         default=None,
-        description="One of more than 500 characters is cut and ends with '…'.",
+        description=(
+            "A value of more than 500 characters, counted as escaped in JSON, is cut and ends "
+            "with '…'."
+        ),
     )
     # No default, so that nobody can forget to say it.
     scope: Literal["full_file", "excerpt", "chunk"] = Field(
@@ -507,14 +511,14 @@ class GetExampleOutput(BaseModel):
         description=(
             "Its line_range gives the lines of the indexed chunk, without its overlap with the "
             "chunk before it. The search can have matched in that overlap. A section of more "
-            "than 500 characters is cut and ends with '…'."
+            "than 500 characters, counted as escaped in JSON, is cut and ends with '…'."
         )
     )
     capability_tags: list[str] = Field(
         default_factory=list,
         description=(
             "Capability tags, as in search_examples, but at most the first 100, in 8,000 "
-            "characters."
+            "characters counted as escaped in JSON."
         ),
     )
     readme_truncated: bool = Field(
