@@ -35,8 +35,9 @@ shared hub is hosted are not.
 
 ## Design
 
-- **A build for each refresh.** `chunk_<n>` (text and metadata), `vec_<n>` (vectors) and
-  `post_<n>` (words with positions) hold one complete index. A refresh first drops every
+- **A build for each refresh.** `chunk_<n>` (text and metadata), `vec_<n>` (vectors),
+  `post_<n>` (words with positions) and `readme_<n>` (the README of each example, once) hold one
+  complete index. A refresh first drops every
   build but the live one and the one before it, so that whatever an interrupted one left, published
   or not, never takes the space that the copy needs. Then it copies the live build,
   changes the copy and publishes it by updating one row (`live`) in one transaction. The
