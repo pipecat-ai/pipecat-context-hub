@@ -12,6 +12,11 @@ This changelog retains repository and Context Hub package history.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-31
+
+**After upgrading, run `pipecat-context-hub refresh --force` once.** An existing index works without
+it, but several fixes below, such as the names of fields in docs pages, only reach it that way.
+
 ### Added
 - **The index can live in Postgres.** Set `PIPECAT_HUB_DATABASE_URL` to a database with pgvector
   (tested on Postgres 18) and `refresh`, `serve` and every query command use it. Unset, nothing
