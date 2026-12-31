@@ -1,6 +1,6 @@
 # Task: Store each example README once
 
-**Status**: Not Started
+**Status**: In Progress
 **Component**: services/index
 **Plan format**: 2
 **Assigned to**: vr000m
@@ -21,12 +21,12 @@ The GitHub ingester puts the README of an example, cut to 65,536 characters, int
 `readme_content` in the metadata of every chunk of that example. Only `get_example` returns it,
 from the one chunk that it was asked for. Every keyword hit loads it too and discards it.
 
-**This plan builds on PR #180** (branch `fix/get-example-full-file`), which is not merged. The
-code that it describes is on that local branch, not on this one: read it with
-`git show fix/get-example-full-file:<path>`. PR #180 added `IndexQuery.without_readme`, so that
-reading a whole file skips the copies: `json_remove` in `fts.py` and a `regexp_replace` in
-`postgres.py`. Coding starts only when this plan is approved **and** #180 is merged. The first
-step is then to update this branch from `origin/main` and check the plan against the merged code.
+**This plan builds on PR #180**, merged on 2026-12-31 (`da94635`). It added
+`IndexQuery.without_readme`, so that reading a whole file skips the copies. `fts.py` reads the
+file row by row and drops each README in Python; `postgres.py` leaves them out with a
+`regexp_replace`. The plan was checked against the merged code on that day. When it was written,
+`fts.py` still used `json_remove`; #180 replaced that before the merge, because an SQLite can
+lack the JSON functions.
 
 **0.11.0 has to wait for this plan.** Once #180 is merged, `main` can be released with format 3
 at any time. Check before the start and before the merge that 0.11.0 is not tagged. If it is,
@@ -50,6 +50,9 @@ made-up vectors. Times are medians on an Apple M4 Max.
   one has 19,398 characters in 2,336 chunks: 46 MB.
 - The number of example folders is not known. The index does not store the folder.
 - Chroma does not hold the README (`_record_to_metadata` in `vector.py`).
+
+The column "Now (#180)" for SQLite is from the draft of #180 with `json_remove`. Phase 4 measures
+the merged code.
 
 | SQLite | Now (#180) | A: table | B: one per file | C: searches skip it |
 |---|---|---|---|---|
@@ -90,13 +93,13 @@ two or three builds, so it saves 210 to 315 MB there.
 B cannot keep one per example, only one per file, because a record does not name its example
 folder.
 
-**Recommendation: A.** The reasons are storage and simpler reads, not speed. It removes two
-pieces of SQL that cut a value out of the text of a JSON document, and it is the only option
+**Recommendation: A.** The reasons are storage and simpler reads, not speed. It removes the
+SQL that cuts a value out of the text of a JSON document, and it is the only option
 whose size does not grow with the number of chunks. Before 0.11.0, changing the Postgres format
 costs one full refresh and a restart for each database that was filled from an unreleased
 checkout; after it, the same for every Postgres user. If saving 190 MB (33 MB with the default
 repos) is not worth a new table and a conversion, C is the right choice, not B: phase 1 of this
-plan, and `json_remove` in the ranked search too.
+plan.
 
 ## Requirements
 
@@ -127,7 +130,7 @@ plan, and `json_remove` in the ranked search too.
 
 ### A change in search results
 
-**This needs a decision by the owner.** `search_examples(tags=...)` finds less. The keyword half
+The owner accepted this on 2026-12-30. `search_examples(tags=...)` finds less. The keyword half
 compares a tag with the whole text of the metadata (`metadata_json LIKE '%tag%'`), so today it
 also matches the README. The vector half compares only the tags. On the measured index, `code`
 chunks that match:
@@ -214,10 +217,9 @@ Checked with #180's code and two values of `_FORMAT` against one database:
 
 ### The workarounds of #180
 
-`without_readme` and its validator, `json_remove`, the check for SQLite's JSON functions, and
-the regular expression are all removed. Until its first refresh, an old SQLite index then reads
-a file with its copies again: 41 ms and 22.6 MB for the largest real one, 74 MB in the stress
-test of #180. That is accepted.
+`without_readme`, its part of the validator, and the regular expression are removed. In
+`fts.py`, reading a file row by row and dropping `readme_content` in Python stay, because an old
+SQLite index has the copies until its first refresh. So its reads cost as much as now, not more.
 
 ## Implementation Checklist
 
@@ -236,8 +238,9 @@ that it is set.
   SQLite, `test_postgres_index.py` on Postgres. They stay unchanged in all later phases.
 - Say in the docstring of `IndexReader.keyword_search` that only a lookup by `chunk_id` returns
   `readme_content`. Every other read drops it in Python, where the record is built.
-- Remove `IndexQuery.without_readme`. The SQL that it chose now serves every `filter_only` read.
-  No new SQL here: phases 2 and 3 delete it.
+- Remove `IndexQuery.without_readme`. In Postgres, the SQL that it chose now serves every
+  `filter_only` read. No new SQL here: phase 3 deletes it. The validator keeps its rule for
+  `source_url`.
 
 ### Phase 2: SQLite
 **Impl files:** `src/pipecat_context_hub/services/index/readmes.py, src/pipecat_context_hub/services/index/fts.py, src/pipecat_context_hub/services/index/store.py`
@@ -257,7 +260,6 @@ that it is set.
   row, its README. A server can have the file open while a refresh converts it.
 - `store.py`: call the conversion after the checks of `IndexStore`, only when it opens for
   writing. Correct its docstring, which says what an open may write.
-- Remove `json_remove` and the check for SQLite's JSON functions.
 - The tests that need a whole `refresh` on SQLite go into `test_cli.py`.
 
 ### Phase 3: Postgres
@@ -278,7 +280,7 @@ that it is set.
 - `cli.py`: `_only_failures_emptied` gets the rule for a live build of another format.
 
 ### Phase 4: Documents and check on real data
-**Impl files:** `AGENTS.md, CHANGELOG.md, docs/configuration.md, docs/smoke-test.md, docs/dev_plans/README.md`
+**Impl files:** `AGENTS.md, CHANGELOG.md, docs/CONTRIBUTING.md, docs/configuration.md, docs/smoke-test.md, docs/dev_plans/README.md`
 **Test files:** `tests/unit/test_readmes.py`
 **Test command:** `uv run pytest tests/ -q`
 **Goal:** The numbers above hold for the finished code.
@@ -376,10 +378,10 @@ container on a port of its own, never 5432, 55476 or 55991.
   README tables of a Postgres build together at most 115 MB.
 - The eight searches of the measurements, limit 50, peak under 1 MB each (`tracemalloc`). The
   query list goes into Findings.
-- `without_readme`, `json_remove` and the regular expression are gone from `src/`.
+- `without_readme` and the regular expression are gone from `src/`, and `json_remove` is not used.
 - `ruff`, `mypy` and the full suite pass, with the Postgres tests.
 
-<!-- reviewed: YYYY-MM-DD @ <hash> -->
+<!-- reviewed: 2026-12-31 @ 8616409bfc6458b470f35c5b275a5ac286a30af1 -->
 
 <!-- Everything below the marker line is the workspace. -->
 
