@@ -9,7 +9,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
+from collections.abc import Iterable
+from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, NamedTuple
 
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
@@ -269,3 +273,140 @@ def assert_frozen_answers(index: IndexReader) -> None:
 
     for got, expected in zip(asyncio.run(answers()), CASES, strict=True):
         assert got == expected
+
+
+def readme_key(text: str) -> str:
+    return hashlib.sha256(json.dumps(text).encode()).hexdigest()
+
+
+def readme_violations(conn: sqlite3.Connection) -> list[str]:
+    """What breaks "no chunk without its README, no README without a chunk" in *conn*."""
+    missing = conn.execute(
+        "SELECT chunk_id FROM chunks WHERE readme_id IS NOT NULL"
+        " AND readme_id NOT IN (SELECT readme_id FROM readmes)"
+    )
+    broken = [f"{chunk_id} has no README" for (chunk_id,) in missing]
+    orphans = conn.execute(
+        "SELECT readme_id FROM readmes WHERE readme_id NOT IN"
+        " (SELECT readme_id FROM chunks WHERE readme_id IS NOT NULL)"
+    )
+    return broken + [f"README {key} has no chunk" for (key,) in orphans]
+
+
+def assert_readme_invariant(path: Path) -> None:
+    """``readme_violations`` and the keys of the SQLite file at *path*."""
+    with closing(sqlite3.connect(path)) as conn:
+        assert readme_violations(conn) == []
+        for key, text_json in conn.execute("SELECT readme_id, text_json FROM readmes"):
+            text = json.loads(text_json)
+            assert isinstance(text, str) and text
+            assert (text_json, key) == (json.dumps(text), readme_key(text))
+
+
+def readme_copies(path: Path) -> list[str]:
+    """The chunks whose metadata still holds a README that is not empty."""
+    with closing(sqlite3.connect(path)) as conn:
+        rows = conn.execute("SELECT chunk_id, metadata_json FROM chunks")
+        return [
+            chunk_id
+            for chunk_id, metadata in rows
+            if json.loads(metadata).get("readme_content") not in (None, "")
+        ]
+
+
+def dump_index(path: Path) -> list[Any]:
+    """The schema and every row of the chunks and the READMEs."""
+    with closing(sqlite3.connect(path)) as conn:
+        schema = conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall()
+        rows = conn.execute("SELECT rowid, * FROM chunks ORDER BY rowid").fetchall()
+        readmes = []
+        if any(name == "readmes" for _, name, _ in schema):
+            readmes = conn.execute("SELECT * FROM readmes ORDER BY readme_id").fetchall()
+        return [schema, rows, readmes]
+
+
+# ``_SCHEMA_SQL`` of fts.py at v0.10.2, as it was: it must not follow today's schema.
+V0_10_2_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_id     TEXT PRIMARY KEY,
+    content      TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    source_url   TEXT NOT NULL,
+    repo         TEXT,
+    path         TEXT NOT NULL,
+    commit_sha   TEXT,
+    indexed_at   TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    content,
+    content='chunks',
+    content_rowid='rowid',
+    tokenize='porter unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS index_metadata (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Triggers to keep FTS in sync with the chunks table.
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+    INSERT INTO chunks_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+"""
+
+
+def old_hub_upsert(path: Path, records: Iterable[ChunkedRecord]) -> None:
+    """Write as a hub of v0.10.2 did: the README in the metadata, no ``readme_id``."""
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executemany(
+            """
+            INSERT INTO chunks (chunk_id, content, content_type, source_url,
+                                repo, path, commit_sha, indexed_at, metadata_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chunk_id) DO UPDATE SET
+                content = excluded.content,
+                content_type = excluded.content_type,
+                source_url = excluded.source_url,
+                repo = excluded.repo,
+                path = excluded.path,
+                commit_sha = excluded.commit_sha,
+                indexed_at = excluded.indexed_at,
+                metadata_json = excluded.metadata_json
+            """,
+            [
+                (
+                    r.chunk_id,
+                    r.content,
+                    r.content_type,
+                    r.source_url,
+                    r.repo,
+                    r.path,
+                    r.commit_sha,
+                    r.indexed_at.isoformat(),
+                    json.dumps(r.metadata),
+                )
+                for r in records
+            ],
+        )
+
+
+def write_old_index(path: Path, records: Iterable[ChunkedRecord]) -> None:
+    """A keyword database as v0.10.2 left it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(V0_10_2_SCHEMA)
+    old_hub_upsert(path, records)

@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pipecat_context_hub.services.index.errors import CorruptKeywordIndexError
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.index.vector import _CHROMA_BATCH_SIZE, VectorIndex
@@ -675,6 +676,7 @@ _OLD, _ZERO = {"a": "old", "b": "old"}, {"a": "0", "b": "0"}
 FTS_WRITES: dict[str, tuple[Callable[[FTSIndex], object], dict[str, str], dict[str, str]]] = {
     "clear": (lambda i: i.clear(), {}, _ZERO),
     "clear_metadata": (lambda i: i.clear_metadata(), _OLD, {}),
+    "convert_readmes": (lambda i: i.convert_readmes(), _OLD, _ZERO),
     "upsert": (
         lambda i: i.upsert([_fts_row("a", "new"), _fts_row("b", "new")]),
         {"a": "new", "b": "new"},
@@ -755,9 +757,23 @@ class TestFTSIndex:
         self, fts_index: FTSIndex, call: str, failure: str | None
     ):
         """And at once: a later write must not store what an earlier one has left."""
+        # Imported here: that module imports this one.
+        from tests.unit._readme_cases import (
+            assert_readme_invariant,
+            dump_index,
+            old_hub_upsert,
+            readme_copies,
+        )
+
         write, chunks, metadata = FTS_WRITES[call]
         fts_index.upsert([_fts_row("a"), _fts_row("b")])
         fts_index.set_metadata_batch({"a": "0", "b": "0"})
+        # Rows as an older hub writes them, so that there is something to convert.
+        path = fts_index._sqlite_path
+        old_hub_upsert(
+            path,
+            [_fts_row(key).model_copy(update={"metadata": {_README: key}}) for key in "ab"],
+        )
         conn = fts_index._conn
         other = sqlite3.connect(fts_index._sqlite_path, timeout=0)
 
@@ -769,11 +785,11 @@ class TestFTSIndex:
                 assert found == {key for key, text in texts.items() if text == word}
             return texts, dict(other.execute("SELECT key, value FROM index_metadata"))
 
-        before = stored()
+        before, rows_before = stored(), dump_index(path)
         assert before == ({"a": "old", "b": "old"}, {"a": "0", "b": "0"})
         if failure == "statement":  # at the row "b", which comes after another one
             for table, key in (("chunks", "chunk_id"), ("index_metadata", "key")):
-                for event, row in (("INSERT", "new"), ("DELETE", "old")):
+                for event, row in (("INSERT", "new"), ("DELETE", "old"), ("UPDATE", "old")):
                     conn.execute(
                         f"CREATE TEMP TRIGGER no_{event}_{table} BEFORE {event} ON main.{table}"
                         f" WHEN {row}.{key} = 'b' BEGIN SELECT RAISE(ABORT, 'refused'); END"
@@ -786,11 +802,19 @@ class TestFTSIndex:
                     else sqlite3.SQLITE_OK
                 )
             )
-        with pytest.raises(sqlite3.Error) if failure else contextlib.nullcontext():
+        # The conversion says of an error that is not of the moment that the file is unusable.
+        error = (sqlite3.Error, CorruptKeywordIndexError)
+        with pytest.raises(error) if failure else contextlib.nullcontext():
             write(fts_index)
         conn.set_authorizer(None)
         after = before if failure else (chunks, metadata)
         assert stored() == after
+        if failure:
+            assert dump_index(path) == rows_before
+        else:
+            assert_readme_invariant(path)
+            if call == "convert_readmes":
+                assert readme_copies(path) == []
         assert not conn.in_transaction
         other.execute("BEGIN IMMEDIATE")  # no lock is left either
         other.rollback()

@@ -19,7 +19,7 @@ from pipecat_context_hub.services.index.errors import (
     MissingKeywordIndexError,
     MissingVectorCollectionError,
 )
-from pipecat_context_hub.services.index.fts import FTSIndex
+from pipecat_context_hub.services.index.fts import FTSIndex, is_transient_open_error
 from pipecat_context_hub.services.index.vector import VectorIndex
 from pipecat_context_hub.shared.config import StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult
@@ -65,6 +65,11 @@ class IndexStore:
         the per-source bookkeeping that lets refresh find (and replace or
         prune) a source's vectors is gone, so only a reset recovers it. No
         vector record is written before it is raised.
+
+        Once both halves have passed, *create* also writes to the keyword half:
+        it moves the READMEs that an older hub left in its rows into their own
+        table (:meth:`FTSIndex.convert_readmes`). If that fails for a reason of
+        the moment, the open goes on; the rows stay readable as they are.
         """
         if rebuild and not create:
             raise ValueError("rebuild=True requires create=True")
@@ -103,6 +108,8 @@ class IndexStore:
             # since the keyword half is how refresh finds a source's records.
             if not indexed and not self.vector_empty:
                 raise LostKeywordIndexError(config.sqlite_path, config.chroma_path)
+            if create:
+                self._convert_readmes()
         except BaseException:
             # Close what came up so callers don't inherit a leaked Chroma
             # handle (or SQLite connection) on a half-constructed store.
@@ -116,6 +123,17 @@ class IndexStore:
             raise
         self._vector = vector
         logger.info("IndexStore initialized with data_dir=%s", config.data_dir)
+
+    def _convert_readmes(self) -> None:
+        try:
+            self._fts.convert_readmes()
+        except Exception as exc:
+            if not is_transient_open_error(exc):
+                raise
+            logger.warning(
+                "Could not move the READMEs into their own table (%s); the next refresh tries again",
+                exc,
+            )
 
     @staticmethod
     def _vector_half_has_records(config: StorageConfig) -> bool:

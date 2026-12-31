@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import os
 import re
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -7615,3 +7617,203 @@ class TestServeTransportOptions:
             "--port",
             "--allowed-host",
         }
+
+
+class TestRefreshReadmes:
+    """Whole refreshes of a real SQLite index; only the sources are mocked."""
+
+    FRAMEWORK = "pipecat-ai/pipecat"
+    OTHER = "daily-co/daily-python"
+
+    @pytest.fixture(autouse=True)
+    def _mock_sources(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        from pipecat_context_hub.shared.config import StorageConfig
+
+        data_dir = tmp_path / "hub"
+        monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(data_dir))
+        monkeypatch.chdir(tmp_path)
+        self.storage = StorageConfig(data_dir=data_dir)
+        self.ingested: list[str] = []
+        self.failing: set[str] = set()
+        self.sha = dict.fromkeys(_DEFAULT_REPOS, "abc123")
+        _, crawler, github, source = TestRefreshCommand()._make_mocks()
+        github.recovered_repos = set()
+        github.clone_or_fetch.side_effect = lambda slug, *_a, **_k: CloneResult(
+            Path("/tmp/repo"), self.sha[slug], None
+        )
+        github.ingest = AsyncMock(side_effect=self._ingest)
+        source.ingest.return_value = MagicMock(records_upserted=0, errors=[], unread={})
+        self.github = github
+        mocked = "pipecat_context_hub.services"
+        with (
+            patch(f"{mocked}.ingest.deprecation_map.build_deprecation_map_from_registry") as dep,
+            patch(f"{mocked}.embedding.EmbeddingService"),
+            patch(f"{mocked}.embedding.EmbeddingIndexWriter") as writer,
+            patch(f"{mocked}.ingest.docs_crawler.DocsCrawler", return_value=crawler),
+            patch(f"{mocked}.ingest.github_ingest.GitHubRepoIngester", return_value=github),
+            patch(f"{mocked}.ingest.github_ingest.repo_ref_is_tainted", return_value=False),
+            patch(f"{mocked}.ingest.source_ingest.SourceIngester", return_value=source),
+        ):
+            dep.return_value = MagicMock(entries={}, save=MagicMock())
+            self.writer = writer
+            yield
+
+    async def _ingest(self, *, repos: list[str], **_: Any) -> Any:
+        (slug,) = repos
+        self.ingested.append(slug)
+        await self.writer.call_args.args[0].upsert([self._record(slug, f"new {slug}")])
+        errors = ["a file could not be read"] if slug in self.failing else []
+        return MagicMock(records_upserted=1, errors=errors, unread={})
+
+    @staticmethod
+    def _record(slug: str, readme: str, path: str = "bot.py") -> Any:
+        from tests.unit.test_index_store import _make_record
+
+        return _make_record(
+            f"{slug}#0" if path == "bot.py" else path,
+            content_type="code",
+            repo=slug,
+            source_url=f"https://github.com/{slug}/blob/sha/{path}",
+            path=path,
+            metadata={"readme_content": readme, "language": "python"},
+        )
+
+    def _old_index(self, *extra: Any) -> None:
+        """Both halves, the keyword half as v0.10.2 left it: every repo is indexed at abc123."""
+        from pipecat_context_hub.services.index.vector import VectorIndex
+        from tests.unit._readme_cases import README_CASE_RECORDS, write_old_index
+
+        records = [
+            *README_CASE_RECORDS,
+            *(self._record(slug, f"old {slug}") for slug in _DEFAULT_REPOS),
+            *extra,
+        ]
+        vector = VectorIndex(self.storage.chroma_path, create=True)
+        vector.upsert(records)
+        vector.close()
+        write_old_index(self.storage.sqlite_path, records)
+        docs = b"# Page\nSource: https://example.com\nContent here"
+        meta = {
+            "docs:content_hash": hashlib.sha256(docs).hexdigest(),
+            **_sha_metadata("abc123"),
+            **{f"repo:{r.repo}:commit_sha": "abc123" for r in extra},
+        }
+        with contextlib.closing(sqlite3.connect(self.storage.sqlite_path)) as conn, conn:
+            conn.executemany("INSERT INTO index_metadata VALUES (?, ?, '')", meta.items())
+
+    def _readme(self, chunk_id: str) -> str | None:
+        from pipecat_context_hub.services.index.fts import FTSIndex
+        from pipecat_context_hub.shared.types import IndexQuery
+
+        index = FTSIndex(self.storage.sqlite_path)
+        try:
+            found = index.search(IndexQuery(query_text="", filters={"chunk_id": chunk_id}))
+        finally:
+            index.close()
+        return found[0].chunk.metadata.get("readme_content") if found else None
+
+    def _assert_converted(self) -> None:
+        from tests.unit._readme_cases import assert_readme_invariant, readme_copies
+
+        assert_readme_invariant(self.storage.sqlite_path)
+        assert readme_copies(self.storage.sqlite_path) == []
+
+    def test_refresh_that_skips_every_repo_converts_an_old_index(self) -> None:
+        from pipecat_context_hub.services.index.store import IndexStore
+        from tests.unit._readme_cases import assert_frozen_answers
+
+        self._old_index()
+        result = CliRunner().invoke(main, ["refresh"])
+
+        assert result.exit_code == 0, result.output
+        assert self.ingested == []
+        self._assert_converted()
+        store = IndexStore(self.storage)
+        try:
+            assert_frozen_answers(store)
+        finally:
+            store.close()
+        for slug in _DEFAULT_REPOS:
+            assert self._readme(f"{slug}#0") == f"old {slug}"
+
+    @pytest.mark.parametrize("why", ["pruned", "failed ingest", "excluded"])
+    def test_no_readme_outlives_its_repo(self, why: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tests.unit._readme_cases import readme_key
+
+        gone = "gone/repo" if why == "pruned" else self.OTHER
+        extra = [self._record(gone, f"old {gone}")] if why == "pruned" else []
+        # A chunk of a repo that stays keeps the README that both use.
+        extra += [
+            self._record(gone, "shared", "gone_shared.py"),
+            self._record(self.FRAMEWORK, "shared", "kept_shared.py"),
+        ]
+        self._old_index(*extra)
+        args = ["refresh"]
+        if why == "pruned":
+            args.append("--prune")
+        elif why == "failed ingest":
+            self.sha[gone] = "def456"
+            self.failing = {gone}
+        else:
+            monkeypatch.setenv("PIPECAT_HUB_TAINTED_REPOS", gone)
+
+        result = CliRunner().invoke(main, args)
+
+        assert result.exit_code == 0, result.output
+        self._assert_converted()
+        assert self._readme("gone_shared.py") is None
+        assert self._readme("kept_shared.py") == "shared"
+        with contextlib.closing(sqlite3.connect(self.storage.sqlite_path)) as conn:
+            keys = {k for (k,) in conn.execute("SELECT readme_id FROM readmes")}
+        assert readme_key("shared") in keys
+        assert keys.isdisjoint({readme_key(f"old {gone}"), readme_key(f"new {gone}")})
+
+    def test_full_disk_at_the_conversion_does_not_stop_the_refresh(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from tests.unit._readme_cases import assert_readme_invariant, readme_copies
+        from tests.unit.test_readmes import fail_conversion_with_a_full_disk
+
+        # Too big for the free space of any page, so the conversion has to grow the file.
+        self._old_index(self._record(self.FRAMEWORK, "b" * 60_000, "000_big.py"))
+        self.sha[self.OTHER] = "def456"
+        calls = fail_conversion_with_a_full_disk(monkeypatch)
+
+        with caplog.at_level("WARNING"):
+            result = CliRunner().invoke(main, ["refresh"])
+
+        assert result.exit_code == 0, result.output
+        assert calls and self.ingested == [self.OTHER]
+        assert self._readme(f"{self.OTHER}#0") == f"new {self.OTHER}"
+        assert self._readme("000_big.py") == "b" * 60_000
+        assert "000_big.py" in readme_copies(self.storage.sqlite_path)
+        assert_readme_invariant(self.storage.sqlite_path)
+
+    def test_damaged_keyword_database_exits_2(self, caplog: pytest.LogCaptureFixture) -> None:
+        from tests.unit.test_readmes import write_damaged_index
+
+        write_damaged_index(self.storage)
+
+        with caplog.at_level("ERROR", logger="pipecat_context_hub.cli"):
+            result = CliRunner().invoke(main, ["refresh"])
+
+        assert result.exit_code == 2, result.output
+        assert "refresh --force --reset-index" in caplog.text
+        self.github.clone_or_fetch.assert_not_called()
+
+    def test_failed_schema_step_stops_the_refresh_before_it_writes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.unit._readme_cases import dump_index
+        from tests.unit.test_readmes import deny_readme_index
+
+        self._old_index()
+        before = dump_index(self.storage.sqlite_path)
+        deny_readme_index(monkeypatch)
+
+        result = CliRunner().invoke(main, ["refresh", "--force"])
+
+        assert result.exit_code != 0, result.output
+        assert dump_index(self.storage.sqlite_path) == before
+        self.github.clone_or_fetch.assert_not_called()
+        assert self.ingested == []
