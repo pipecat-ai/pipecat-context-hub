@@ -76,13 +76,25 @@ def _braced_pattern() -> str:
     return braced
 
 
+def _without_groups(pattern: str) -> str:
+    """*pattern* with its named groups as plain ones, to repeat it possessively.
+
+    With a capturing group in a possessive repeat, ``re`` of Python 3.11 and early 3.12 can
+    raise ``SystemError: The span of capturing group is wrong``.
+    """
+    return re.sub(r"\(\?P<\w+>", "(?:", pattern)
+
+
 _BRACED = _braced_pattern()
-_ATTRIBUTE = rf"""([\w:-]++)(?:\s*+=\s*+("[^"]*+"|'[^']*+'|{_BRACED}))?+|{_BRACED}"""
+_ATTRIBUTE = (
+    rf"""(?P<name>[\w:-]++)(?:\s*+=\s*+(?P<value>"[^"]*+"|'[^']*+'|{_BRACED}))?+|{_BRACED}"""
+)
 _ATTRIBUTE_RE = re.compile(_ATTRIBUTE)
 
 _TAG_NAMES = "|".join(sorted(_STRIP_TAGS | _ADMONITION_TAGS))
 _TAG = (
-    rf"<(?P<open>{_TAG_NAMES})(?![\w:.-])(?P<attributes>(?:\s*+(?:{_ATTRIBUTE}))*+)\s*+(?P<empty>/)?+>"
+    rf"<(?P<open>{_TAG_NAMES})(?![\w:.-])(?P<attributes>(?:\s*+(?:{_without_groups(_ATTRIBUTE)}))*+)"
+    rf"\s*+(?P<empty>/?+)>"
     rf"|</(?P<close>{_TAG_NAMES})\s*+>"
 )
 _BACKTICKS_RE = re.compile(r"`++")
@@ -94,7 +106,7 @@ _MARK_RE = re.compile(rf"\\[\\`<]|(?P<ticks>`++)|{_TAG}")
 # tag can have line breaks, and each would be a start to read the rest of the row from again.
 _PARAGRAPH_END_RE = re.compile(
     r"\n[ \t>]*+(?:(?=$|#{1,6}\s|(?:[-*+]|\d{1,9}[.)])\s|\|)"
-    rf"|(?:(?:{_TAG})[ \t]*+)++(?:$|(?P<text>)))",
+    rf"|(?:(?:{_without_groups(_TAG)})[ \t]*+)++(?:$|(?P<text>)))",
     re.MULTILINE,
 )
 _LINE_ENDING_RE = re.compile(r"\r\n?")

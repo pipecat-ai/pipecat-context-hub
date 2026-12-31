@@ -13,7 +13,9 @@ import pytest
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
 from pipecat_context_hub.services.ingest.docs_crawler import (
     DocsCrawler,
+    _MARK_RE,
     _MAX_LLMS_TXT_BYTES,
+    _PARAGRAPH_END_RE,
     _clean_mintlify_tags,
     _make_chunk_id,
     _split_into_pages,
@@ -569,6 +571,14 @@ class TestCleanMintlifyTags:
         started = time.process_time()
         _clean_mintlify_tags(text)
         assert time.process_time() - started < 5
+
+    def test_no_group_is_repeated(self):
+        """Python 3.11 and early 3.12 raise a SystemError for some texts if one is, and CI
+        runs on neither. So a group in a repeated tag or attribute must fail here."""
+        assert list(_PARAGRAPH_END_RE.groupindex) == ["text"]
+        assert _PARAGRAPH_END_RE.groups == 1
+        assert list(_MARK_RE.groupindex) == ["ticks", "open", "attributes", "empty", "close"]
+        assert _MARK_RE.groups == 5
 
     def test_converts_note_to_blockquote(self):
         text = "<Note>Important info here.</Note>"
