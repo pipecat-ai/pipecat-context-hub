@@ -252,9 +252,13 @@ class FTSIndex:
 
     def _add_readme_schema(self) -> None:
         """Add what is missing of the table, column and index of the READMEs, all or none."""
+
+        def has_column() -> bool:
+            columns = self._conn.execute("PRAGMA table_info(chunks)")
+            return "readme_id" in {row[1] for row in columns}
+
         present = {row[0] for row in self._conn.execute("SELECT name FROM sqlite_master")}
-        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(chunks)")}
-        if {"readmes", "chunks_readme_id"} <= present and "readme_id" in columns:
+        if {"readmes", "chunks_readme_id"} <= present and has_column():
             return
         with self._conn:
             # Explicit: sqlite3 starts no transaction before CREATE or ALTER.
@@ -263,7 +267,9 @@ class FTSIndex:
                 "CREATE TABLE IF NOT EXISTS readmes "
                 "(readme_id TEXT PRIMARY KEY, text_json TEXT NOT NULL)"
             )
-            if "readme_id" not in columns:
+            # Asked again in the transaction: where files cannot be locked, another refresh can
+            # have added it since, and ADD COLUMN has no IF NOT EXISTS.
+            if not has_column():
                 self._conn.execute("ALTER TABLE chunks ADD COLUMN readme_id TEXT")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS chunks_readme_id ON chunks(readme_id) "

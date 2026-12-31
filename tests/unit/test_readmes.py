@@ -462,6 +462,36 @@ def test_a_schema_step_that_fails_leaves_the_old_schema(
     assert dump_index(path) == before
 
 
+def test_a_schema_step_that_another_refresh_overtakes_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where files cannot be locked, two refreshes can open one old index at once."""
+    path = tmp_path / "index.db"
+    write_old_index(path, README_CASE_RECORDS)
+    connect = sqlite3.connect
+    overtaken: list[bool] = []
+
+    def overtake(statement: str) -> None:
+        if statement == "BEGIN IMMEDIATE" and not overtaken:
+            overtaken.append(True)
+            FTSIndex(path, create=True).close()
+
+    def traced(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn: sqlite3.Connection = connect(database, *args, **kwargs)
+        conn.set_trace_callback(overtake)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    index = FTSIndex(path, create=True)
+    try:
+        assert overtaken
+        assert index.convert_readmes() > 0
+        assert_readme_invariant(path)
+        assert_frozen_answers(_Reader(index))
+    finally:
+        index.close()
+
+
 def deny_readme_index(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the last statement of the schema step fail on every keyword database."""
     connect = sqlite3.connect
