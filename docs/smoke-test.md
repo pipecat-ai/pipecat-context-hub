@@ -205,11 +205,13 @@ the indexed pipecat version; re-verify against the current registry if they drif
 38b. `get_hub_status()` after `refresh --framework-version head` —
     `framework_version` is `"head"`, `indexed_framework_version` is a release
     number and `indexed_framework_commits_ahead` is an integer. Cross-check both
-    against `git describe --tags --long` in
+    against `git describe --tags --long --match 'v[0-9]*'` in
     `~/.pipecat-context-hub/repos/pipecat-ai_pipecat`: `v1.6.0-55-g1ad34dd98`
-    must yield `("1.6.0", 55)`. Confirms the index records the revision it was
-    actually built from, not just an operator's pin — a `null`
-    `indexed_framework_version` after a successful pipecat ingest is the regression.
+    must yield `("1.6.0", 55)`. The hub ignores tags that name no release, and
+    without `--match` git can answer with one of those. Confirms the index
+    records the revision it was actually built from, not just an operator's
+    pin — a `null` `indexed_framework_version` after a successful pipecat ingest
+    is the regression.
     Run it on a fresh copy of the index (`PIPECAT_HUB_DATA_DIR`, with
     `PIPECAT_HUB_DATABASE_URL=` and `PIPECAT_HUB_CONFIG_FILE=` blank) with no other
     hub process open. Exit 139 (SIGSEGV in `chromadb_rust_bindings`) is the

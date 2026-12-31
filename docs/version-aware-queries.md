@@ -21,7 +21,9 @@ of the default branch (`head`) past the last release has no version for framewor
 
 Code of any other repo has the version that the repo asks for: the `pipecat-ai` requirement in the
 nearest `pyproject.toml` or `requirements.txt`, from the directory of the file up. An example file
-without one has the `@pipecat-ai/client-js` version that the example asks for, if any. A requirement with an environment marker, such as
+without one has the `@pipecat-ai/client-js` version in the nearest `package.json` that asks for it,
+from the directory of the example up. A `package.json` below that directory, such as
+`client/package.json`, is not read. A requirement with an environment marker, such as
 `; python_version < '3.10'`, does not count, because the index does not know your environment. A
 result is `"newer_required"` if your version is below what the requirement allows, and
 `"older_targeted"` if it is above.
