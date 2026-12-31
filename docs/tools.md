@@ -29,8 +29,9 @@ it holds:
 
 `citation.line_range` gives the lines of the indexed chunk, without its overlap with the chunk before
 it; the search can have matched in that overlap. `capability_tags` has the same tags as in
-`search_examples`; `metadata.capabilities` is always empty here. Of `capability_tags` and
-`metadata.key_files` only the first 100 are returned, in at most 8,000 characters each,
+`search_examples`; `metadata.capabilities` is always empty here. Of `capability_tags`,
+`metadata.key_files` and `detected_symbols` only the first 100 are returned, in at most 8,000
+characters each (`detected_symbols` is empty for now, because the index does not hold any),
 or less if a very long path leaves too little room for the file. A
 `citation.section` of more than 500 characters is cut and ends with `…`. `readme_truncated` says that the README
 was cut to leave room for the file; `include_readme=false` (CLI `--no-readme`) leaves it out. For
