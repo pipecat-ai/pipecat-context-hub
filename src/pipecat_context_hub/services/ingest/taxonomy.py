@@ -18,6 +18,7 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     is_plain_dir,
     is_plain_file,
     list_dir,
+    read_file,
     walk,
 )
 from pipecat_context_hub.shared.types import CapabilityTag, TaxonomyEntry
@@ -292,7 +293,7 @@ class TaxonomyBuilder:
     """
 
     def __init__(self, unlisted: Unlisted | None = None) -> None:
-        """*unlisted* receives the directories that cannot be listed (see ``list_dir``)."""
+        """*unlisted* receives what cannot be listed or read (see ``list_dir``)."""
         self._entries: list[TaxonomyEntry] = []
         self._unlisted = unlisted
 
@@ -554,14 +555,15 @@ class TaxonomyBuilder:
         summary = ""
         readme_path = example_dir / "README.md"
         if is_plain_file(readme_path):
-            readme_content = readme_path.read_text(encoding="utf-8", errors="replace")
+            readme_content = read_file(readme_path, self._unlisted)
+        if readme_content is not None:
             tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
         # Scan Python files for code-level tags
         for py_file in _scannable_py_files(example_dir, self._unlisted):
-            code = py_file.read_text(encoding="utf-8", errors="replace")
-            tags.extend(_infer_tags_from_code(code))
+            code = read_file(py_file, self._unlisted)
+            tags.extend(_infer_tags_from_code(code or ""))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -595,8 +597,8 @@ class TaxonomyBuilder:
         tags: list[CapabilityTag] = []
         tags.extend(_infer_tags_from_directory_name(stem))
 
-        code = py_file.read_text(encoding="utf-8", errors="replace")
-        tags.extend(_infer_tags_from_code(code))
+        code = read_file(py_file, self._unlisted)
+        tags.extend(_infer_tags_from_code(code or ""))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -694,14 +696,15 @@ class TaxonomyBuilder:
         summary = ""
         readme_path = example_dir / "README.md"
         if is_plain_file(readme_path):
-            readme_content = readme_path.read_text(encoding="utf-8", errors="replace")
+            readme_content = read_file(readme_path, self._unlisted)
+        if readme_content is not None:
             tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
         # Scan Python files (including subdirectories) for code-level tags.
         for py_file in _scannable_py_files(example_dir, self._unlisted, recursive=True):
-            code = py_file.read_text(encoding="utf-8", errors="replace")
-            tags.extend(_infer_tags_from_code(code))
+            code = read_file(py_file, self._unlisted)
+            tags.extend(_infer_tags_from_code(code or ""))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -745,14 +748,15 @@ class TaxonomyBuilder:
         summary = ""
         readme_path = example_dir / "README.md"
         if is_plain_file(readme_path):
-            readme_content = readme_path.read_text(encoding="utf-8", errors="replace")
+            readme_content = read_file(readme_path, self._unlisted)
+        if readme_content is not None:
             tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
         # Scan Python files (including subdirectories) for code-level tags
         for py_file in _scannable_py_files(example_dir, self._unlisted, recursive=True):
-            code = py_file.read_text(encoding="utf-8", errors="replace")
-            tags.extend(_infer_tags_from_code(code))
+            code = read_file(py_file, self._unlisted)
+            tags.extend(_infer_tags_from_code(code or ""))
 
         return TaxonomyEntry(
             example_id=example_id,

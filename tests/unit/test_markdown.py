@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from pipecat_context_hub.shared.markdown import (
     extract_section,
     fenced_ranges,
@@ -30,6 +32,53 @@ class TestFencedRanges:
         ranges = fenced_ranges(md)
         assert len(ranges) == 1
         assert ranges[0][1] == len(md)
+
+    @pytest.mark.parametrize(
+        ("markdown", "blocks"),
+        [
+            # A fence can stand after the mark of a quote or list item, or under its text.
+            ("- ```\n  # x\n  ```\n# y", ["```\n  # x\n  ```"]),
+            ("1. a\n\n   ```\n   # x\n   ```\n# y", ["```\n   # x\n   ```"]),
+            ("> 1. ~~~\n>    # x\n>    ~~~\n# y", ["~~~\n>    # x\n>    ~~~"]),
+            ("-\t```\n\tx\n\t```\n# y", ["```\n\tx\n\t```"]),
+            # Without a closing fence, the block ends with what holds it.
+            ("> ```\n> x\n# y", ["```\n> x"]),
+            ("- ```\n\n  x\n# y", ["```\n\n  x"]),
+            ("- ```\n  x\n- ```\n  y\n  ```", ["```\n  x", "```\n  y\n  ```"]),
+            # Only a line that has nothing else closes it.
+            ("```\n```py\n``\n~~~\n``` x\n````  \n# y", ["```\n```py\n``\n~~~\n``` x\n````  "]),
+            ("```\r\nx\r\n```\r\n# y", ["```\r\nx\r\n```\r"]),
+            # These open none.
+            ("``` a`b\n# y", []),
+            ("a ```\n# y", []),
+            ("-```\n# y", []),
+            ("\\```\n# y", []),
+        ],
+    )
+    def test_where_a_block_starts_and_ends(self, markdown: str, blocks: list[str]):
+        ranges = fenced_ranges(markdown)
+        assert [markdown[start:end] for start, end in ranges] == blocks
+        assert heading_titles(markdown) == (["y"] if "# y" in markdown else [])
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    @pytest.mark.parametrize(
+        ("before", "container"), [("", ""), ("- a\n\n", "  "), ("> a\n", "> "), ("> - a\n", ">   ")]
+    )
+    @pytest.mark.parametrize("opening", range(6))
+    @pytest.mark.parametrize("closing", range(10))
+    def test_how_far_a_closing_fence_may_be_indented(
+        self, fence: str, before: str, container: str, opening: int, closing: int
+    ):
+        """At most three columns more than the opening one, inside what holds both."""
+        first = f"{fence}\n{container}x\n{container}{' ' * closing}{fence}"
+        rest = f"\n{container}x\n{container}{fence}"
+        markdown = f"{before}{container}{' ' * opening}{first}{rest}"
+        start, end = fenced_ranges(markdown)[0]
+        assert markdown[start:end] == (first if closing <= opening + 3 else first + rest)
+
+    def test_a_tab_before_a_closing_fence_counts_as_its_columns(self):
+        assert len(fenced_ranges("```\nx\n\t```\n```\n")) == 1
+        assert len(fenced_ranges("\t```\n\tx\n\t```\n```\n")) == 2
 
     def test_inside_fence_binary_search_multiple_ranges(self):
         # inside_fence binary-searches sorted, non-overlapping ranges; verify it

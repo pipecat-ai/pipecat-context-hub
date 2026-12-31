@@ -17,6 +17,7 @@ import builtins
 import contextlib
 import contextvars
 import hashlib
+import io
 import itertools
 import json
 import logging
@@ -47,7 +48,7 @@ from pipecat_context_hub.services.index import reopening
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.services.index.vector import EXACT_FILTER_KEYS, POST_FILTER_KEYS
-from pipecat_context_hub.services.ingest import github_ingest
+from pipecat_context_hub.services.ingest import github_ingest, pipecat_versions
 from pipecat_context_hub.services.ingest.deprecation_map import (
     REGISTRY_RELATIVE_PATH,
     REMOVALS_RELATIVE_PATH,
@@ -2001,7 +2002,7 @@ class _World:
         async def ingest(self: Any, repos: Any = None, prefetched: Any = None, **_: Any) -> Any:
             return await world._ingest(repos[0], prefetched[repos[0]][1], self._writer)
 
-        async def ingest_source(self: SourceIngester) -> IngestResult:
+        async def ingest_source(self: SourceIngester, **_: Any) -> IngestResult:
             return IngestResult(source="")
 
         patch.setattr(DocsCrawler, "fetch_llms_txt", fetch_docs)
@@ -2011,9 +2012,9 @@ class _World:
         patch.setattr(GitHubRepoIngester, "ingest", ingest)
         patch.setattr(SourceIngester, "ingest", ingest_source)
         patch.setattr(
-            github_ingest,
+            pipecat_versions,
             "describe_framework_checkout",
-            lambda path: (_VERSIONS[world.online[slugs[path.name]]], 0),
+            lambda path, commit: pipecat_versions.FrameworkVersion(_VERSIONS[commit], 0),
         )
         patch.setattr(EmbeddingService, "ensure_model", lambda self: None)
         patch.setattr(EmbeddingService, "embed_records", lambda self, records: records)
@@ -2221,10 +2222,16 @@ class _World:
             found[source] = revision
             if source != _DOCS:
                 assert markers.pop(f"repo:{source}:commit_sha") == revision
+            if source == _FRAMEWORK:
+                label = markers.pop(f"repo:{source}:pipecat_version")
+                assert label == f"{_VERSIONS[revision]}+0"
         docs = found.get(_DOCS)
         assert metadata.get("docs:content_hash") == (
             docs and hashlib.sha256(docs.encode()).hexdigest()
         )
+        if _FRAMEWORK not in found and f"repo:{_FRAMEWORK}:commit_sha" in markers:
+            label = markers.pop(f"repo:{_FRAMEWORK}:pipecat_version")  # complete, but empty
+            assert label == f"{_VERSIONS[_NEW]}+0"
         for key, value in markers.items():
             assert key.endswith(":commit_sha") and value == _NEW, key
             found[key.split(":")[1]] = _EMPTY
@@ -2712,9 +2719,11 @@ class TestRefreshOnEachStorage:
         _World._make_clone(repo)
         (repo / ".git/HEAD").write_text(_NEW + "\n")
 
-        def run() -> tuple[str, dict[str, int], dict[str, str]]:
+        def run(*options: str) -> tuple[str, dict[str, int], dict[str, str]]:
             result = CliRunner().invoke(
-                cli.main, ["refresh", "--framework-version", "head"], catch_exceptions=False
+                cli.main,
+                ["refresh", "--framework-version", "head", *options],
+                catch_exceptions=False,
             )
             assert result.exit_code == 0, result.output
             store: Any
@@ -2751,6 +2760,74 @@ class TestRefreshOnEachStorage:
         assert re.search(rf"^{_REPO} +updated ", output, re.M), output
         assert counts[_REPO] > 0
         assert re.search(rf"^{_REPO} +skipped ", refresh()[0], re.M)
+
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            ["examples/bot/bot.py", "examples/bot/web/app.ts"],
+            ["bot/bot.py", "bot/web/app.ts"],
+            ["bot.py", "web/app.ts"],
+        ],
+        ids=["examples", "directories", "root"],
+    )
+    @pytest.mark.parametrize("reason", ["the same", "another"])
+    def test_what_cannot_be_read_is_reported_once(
+        self,
+        refresh: Callable[..., tuple[str, dict[str, int], dict[str, str]]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        layout: list[str],
+        reason: str,
+    ) -> None:
+        """However many readers it has: up to three in one ingester, and the other one."""
+        repo = tmp_path / "repos/org_repo"
+        example = Path(layout[0]).parent
+        files = [
+            *layout,
+            *(
+                str(directory / name)
+                for directory in {Path(), example, Path("src/pkg")}
+                for name in ("README.md", "package.json", "pyproject.toml", "requirements.txt")
+            ),
+            "src/pkg/__init__.py",
+            "stub.pyi",
+            "docs/types.rst",
+        ]
+        for name in files:
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text("{}" if name.endswith("json") else f"# {name}\n")
+        offline = len(HubConfig().sources.effective_repos)  # the docs, and every repo but this
+        assert refresh()[2]["last_refresh_error_count"] == str(offline)
+
+        asked: list[str] = []
+        opened = io.open
+
+        def fail(path: Any, *args: Any, **options: Any) -> Any:
+            if path != repo / lost:
+                return opened(path, *args, **options)
+            asked.append(str(path))
+            raise OSError("disk error" if reason == "the same" else f"disk error {len(asked)}")
+
+        monkeypatch.setattr("io.open", fail)  # what `Path.open` calls
+        several = set()
+        for lost in files:
+            asked.clear()
+            caplog.clear()
+            output, _, metadata = refresh("--force")
+            if not asked:
+                assert lost == "README.md" or lost.startswith("src/pkg/")
+                continue
+            if len(asked) > 1:
+                several.add(lost)
+            assert re.search(rf"^{_REPO} +error ", output, re.M), (lost, output)
+            about = [m for m in caplog.messages if f"Error reading {lost}: disk error" in m]
+            assert len(about) == 1, (lost, about)
+            assert metadata["last_refresh_error_count"] == str(offline + 1), lost
+        shared = {layout[0], str(example / "package.json"), "requirements.txt"}
+        if layout[0] != "examples/bot/bot.py":  # no source is read below `examples/`
+            shared.add(layout[1])
+        assert shared <= several
 
     @pytest.mark.parametrize("options", [(), ("--reset-index",)])
     @pytest.mark.parametrize("ends", ["well", "no such tag", "bug", "index lost", "stopped"])
@@ -2963,6 +3040,219 @@ class TestIndexesThatShareADataDir:
         output, *found = refresh(None, pin)
         assert re.search(rf"^{_FRAMEWORK} +skipped ", output, re.M), output
         assert tuple(found) == self._PINS[pin]
+
+    @pytest.mark.parametrize("kind", ["files", pytest.param("postgres", marks=needs_server)])
+    def test_every_record_names_the_release_that_status_shows(
+        self,
+        refresh: Callable[..., Any],
+        request: pytest.FixtureRequest,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: str,
+    ) -> None:
+        """Whatever tags its commit has or gets, and whichever of them the pin selects.
+
+        The commit is the same from the second refresh on. So only the version can tell that
+        the records have to be made again.
+        """
+        database = None
+        if kind == "postgres":
+            address = request.getfixturevalue("storage").database_url
+            database = address.get_secret_value()
+        with GitRepo(tmp_path / "origin") as origin:
+            example = tmp_path / "origin/examples/bot/bot.py"
+            example.parent.mkdir(parents=True)
+            example.write_text("def bot():\n    return 1\n")
+            origin.git.add("-A")
+            origin.index.commit("an example")
+            with origin.config_writer() as config:  # an annotated tag names its author
+                config.set_value("user", "name", "Test User")
+                config.set_value("user", "email", "test@example.com")
+
+        def tag(*args: str) -> Callable[[], None]:
+            def add() -> None:
+                with GitRepo(tmp_path / "origin") as origin:
+                    origin.git.tag("--no-sign", *args)
+
+            return add
+
+        def forget() -> None:
+            """As in an index that a hub made before it labelled source."""
+            storage = StorageConfig()
+            index = IndexStore(storage) if database is None else pg.PostgresIndexStore(storage)
+            index.delete_metadata(f"repo:{_FRAMEWORK}:pipecat_version")
+            index.publish()
+            index.close()
+
+        def unsaved() -> None:
+            monkeypatch.setattr(DeprecationMap, "save", fail_to_save)
+
+        def saved() -> None:
+            monkeypatch.setattr(DeprecationMap, "save", save)
+
+        def fail_to_save(*_: Any) -> None:
+            raise OSError("no space left")
+
+        save = DeprecationMap.save
+
+        def withdraw() -> None:
+            """In the clone too, where only `latest` removes the tags that the origin has not."""
+            for place in ("origin", "data/repos/pipecat-ai_pipecat"):
+                with GitRepo(tmp_path / place) as repo:
+                    repo.git.tag("-d", "v1.1.0")
+
+        # `git describe` prefers an annotated tag to v1.1.0, and this one is no release.
+        nightly = tag("-a", "nightly-build", "-m", "x")
+        released = ("1.1.0", "1.1.0", ("1.1.0", "0"))
+        past = ("1.0.0", None, ("1.0.0", "2"))
+        nothing = ("1.1.0", "1.1.0", (None, None))  # without its map, status says no release
+        for what, change, pin, status, expected in (
+            ("past a release", None, "head", "updated", past),
+            ("again", None, "head", "skipped", past),
+            ("released", tag("v1.1.0"), "latest", "updated", released),
+            ("again", None, "latest", "skipped", released),
+            ("by its tag", None, "v1.1.0", "skipped", released),
+            ("another tag", nightly, "latest", "skipped", released),
+            ("by what git says", None, "head", "skipped", released),
+            ("a tag that names no release", None, "nightly-build", "skipped", released),
+            ("an older hub", forget, "latest", "updated", released),
+            ("no map", unsaved, "latest", "skipped", released),
+            ("no map of an older hub", forget, "head", "updated", nothing),
+            ("the map again", saved, "nightly-build", "skipped", released),
+            ("no release any more", withdraw, "nightly-build", "updated", past),
+            ("again", None, "head", "skipped", past),
+        ):
+            if change is not None:
+                change()
+            if database is None:
+                monkeypatch.delenv("PIPECAT_HUB_DATABASE_URL", raising=False)
+            else:
+                monkeypatch.setenv("PIPECAT_HUB_DATABASE_URL", database)
+            result = CliRunner().invoke(
+                cli.main, ["refresh", "--framework-version", pin], catch_exceptions=False
+            )
+            assert result.exit_code == 0, result.output
+            assert re.search(rf"^{_FRAMEWORK} +{status} ", result.output, re.M), (
+                what,
+                result.output,
+            )
+            index: Any
+            if database is None:
+                index = IndexStore(StorageConfig())
+            else:
+                index = pg.PostgresServingIndex(StorageConfig())
+            try:
+                metadata = index.get_all_metadata()
+                pins = {
+                    kind: {
+                        found.chunk.metadata.get("pipecat_version_pin")
+                        for found in _keyword(
+                            index, "", filters={"content_type": kind}, filter_only=True, limit=50
+                        )
+                    }
+                    for kind in ("code", "source")
+                }
+            finally:
+                index.close()
+            stamp = tuple(
+                metadata.get(f"indexed_framework_{name}") for name in ("version", "commits_ahead")
+            )
+            assert pins == {"code": {expected[0]}, "source": {expected[1]}}, what
+            assert stamp == expected[2], what
+
+    _CANDIDATE = ("head", pipecat_versions.FrameworkVersion("1.1.0rc1", 0))
+    _FINAL = ("head", pipecat_versions.FrameworkVersion("1.1.0", 0))
+    _UNKNOWN = ("head", pipecat_versions.FrameworkVersion())
+    _OLD_COMMIT = ("v1.0.0", pipecat_versions.FrameworkVersion("1.0.0", 0))
+
+    @pytest.mark.parametrize(
+        ("before", "after", "options"),
+        [
+            (_CANDIDATE, _FINAL, []),
+            (_CANDIDATE, _UNKNOWN, []),
+            (_UNKNOWN, _FINAL, []),
+            (_OLD_COMMIT, _FINAL, []),
+            (_FINAL, _FINAL, ["--force"]),
+        ],
+        ids=["another release", "none any more", "a first one", "another commit", "the same"],
+    )
+    def test_a_refresh_that_is_interrupted(
+        self,
+        refresh: Callable[..., Any],
+        monkeypatch: pytest.MonkeyPatch,
+        before: tuple[str, pipecat_versions.FrameworkVersion],
+        after: tuple[str, pipecat_versions.FrameworkVersion],
+        options: list[str],
+    ) -> None:
+        """After any of its writes, a flag asks for the framework again, or the stored label is
+        the one of the records. So the next refresh never keeps records of another release."""
+        writes = stop_after = 0
+
+        def watch(name: str) -> None:
+            write = getattr(IndexStore, name)
+
+            def count() -> None:
+                nonlocal writes
+                writes += 1
+                if writes == stop_after:
+                    raise KeyboardInterrupt
+
+            def watched(*args: Any, **kwargs: Any) -> Any:
+                result = write(*args, **kwargs)
+                if not asyncio.iscoroutine(result):
+                    count()
+                    return result
+
+                async def wait() -> Any:
+                    found = await result
+                    count()
+                    return found
+
+                return wait()
+
+            monkeypatch.setattr(IndexStore, name, watched)
+
+        for name in (
+            "upsert",
+            "delete_by_repo",
+            "set_metadata",
+            "delete_metadata",
+            "set_metadata_batch",
+        ):
+            watch(name)
+
+        def run(
+            wanted: tuple[str, pipecat_versions.FrameworkVersion], *options: str, stop: int = 0
+        ) -> tuple[bool, dict[str, str], set[Any]]:
+            """Whether it came to its end, and the metadata and versions in the index then."""
+            nonlocal writes, stop_after
+            writes, stop_after = 0, stop
+            pin, decided = wanted
+            monkeypatch.setattr(pipecat_versions, "describe_framework_checkout", lambda *_: decided)
+            ended = CliRunner().invoke(cli.main, ["refresh", "--framework-version", pin, *options])
+            assert ended.exit_code == (1 if stop and writes >= stop else 0), ended.output
+            index = IndexStore(StorageConfig())
+            try:
+                found = _keyword(
+                    index, "", filters={"content_type": "source"}, filter_only=True, limit=50
+                )
+                pins = {result.chunk.metadata.get("pipecat_version_pin") for result in found}
+                return ended.exit_code == 0, index.get_all_metadata(), pins
+            finally:
+                index.close()
+
+        monkeypatch.delenv("PIPECAT_HUB_DATABASE_URL", raising=False)
+        assert run(before)[2] == {before[1].version}
+        for stop in itertools.count(1):
+            ended, metadata, pins = run(after, *options, stop=stop)
+            if not metadata.keys() & set(cli._repo_reingest_flag_keys(_FRAMEWORK)):
+                label = metadata.get(cli._repo_version_key(_FRAMEWORK))
+                assert pins == {label and label.removesuffix("+0")}, stop
+            if ended:
+                assert pins == {after[1].version}
+                break
+            assert run(before)[2] == {before[1].version}, stop
+        assert stop > 6
 
     def test_a_commit_that_cannot_be_checked_out(
         self,

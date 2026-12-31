@@ -36,6 +36,10 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     unlisted_errors,
     walk,
 )
+from pipecat_context_hub.services.ingest.pipecat_versions import (
+    FrameworkVersion,
+    PipecatVersions,
+)
 from pipecat_context_hub.services.ingest.rst_type_parser import parse_rst_types
 from pipecat_context_hub.services.ingest.ts_tree_sitter_parser import (
     TsDeclaration,
@@ -131,8 +135,12 @@ class SourceIngester:
         self._writer = writer
         self._repo_slug = repo_slug
 
-    async def ingest(self) -> IngestResult:
-        """Extract API metadata from repo source and index it."""
+    async def ingest(self, framework_version: FrameworkVersion | None = None) -> IngestResult:
+        """Extract API metadata from repo source and index it.
+
+        Args:
+            framework_version: See ``GitHubRepoIngester.ingest``.
+        """
         start = time.monotonic()
         errors: list[str] = []
         records: list[ChunkedRecord] = []
@@ -146,8 +154,8 @@ class SourceIngester:
         # 1. Locate the repo clone
         clone_dir = self._repos_dir / _sanitize_slug(self._repo_slug)
 
-        # Every directory below is listed through this, so that one that cannot be is an
-        # error of this repo, never a repo with less in it.
+        # Every directory and file below is read through this, so that one that cannot be is
+        # an error of this repo, never a repo with less in it.
         unlisted: Unlisted = {}
         root_entries = list_dir(clone_dir, unlisted) if clone_dir.is_dir() else []
 
@@ -186,9 +194,11 @@ class SourceIngester:
 
         # Nothing to index
         if not pkg_dirs and not pyi_files and not rst_files and not ts_files:
+            unread = unlisted_errors(unlisted, clone_dir)
             return IngestResult(
                 source=f"source:{self._repo_slug}",
-                errors=unlisted_errors(unlisted, clone_dir),
+                errors=list(unread.values()),
+                unread=unread,
             )
 
         if pyi_files and not pkg_dirs:
@@ -208,6 +218,21 @@ class SourceIngester:
             )
 
         now = datetime.now(tz=UTC)
+
+        versions = PipecatVersions(
+            self._repo_slug,
+            clone_dir,
+            unlisted,
+            framework_version=framework_version,
+            api_source=True,
+        )
+
+        def add(new_records: list[ChunkedRecord], file: Path) -> None:
+            """Collect the records of ``file``, each with the Pipecat version it is for."""
+            if (version := versions.of(file.parent)) is not None:
+                for record in new_records:
+                    record.metadata["pipecat_version_pin"] = version
+            records.extend(new_records)
 
         # 4. Walk each package directory
         total_files = 0
@@ -230,8 +255,7 @@ class SourceIngester:
                     py_file.resolve().relative_to(clone_dir.resolve())
                     source = py_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    rel = py_file.relative_to(clone_dir).as_posix()
-                    errors.append(f"Error reading {rel}: {exc}")
+                    unlisted[py_file] = exc
                     continue
 
                 # Skip files byte-identical to one already processed this run
@@ -267,7 +291,7 @@ class SourceIngester:
                     now=now,
                     repo_slug=self._repo_slug,
                 )
-                records.extend(file_records)
+                add(file_records, py_file)
 
         # 4b. Index .pyi stubs (fallback path for repos without Python packages)
         # Resolve type map once before the loop.
@@ -279,7 +303,7 @@ class SourceIngester:
                 pyi_file.resolve().relative_to(clone_dir.resolve())
                 source = pyi_file.read_text(encoding="utf-8", errors="replace")
             except Exception as exc:
-                errors.append(f"Error reading {pyi_file.name}: {exc}")
+                unlisted[pyi_file] = exc
                 continue
 
             rel_path = pyi_file.name  # e.g., "daily.pyi"
@@ -304,7 +328,7 @@ class SourceIngester:
                 type_map=pyi_type_map,
                 is_stub=True,
             )
-            records.extend(file_records)
+            add(file_records, pyi_file)
 
         # 4c. Index RST type definitions from docs/
         for rst_file in rst_files:
@@ -316,7 +340,7 @@ class SourceIngester:
             try:
                 type_defs = parse_rst_types(rst_file)
             except OSError as exc:
-                errors.append(f"Error reading {rst_file.relative_to(clone_dir).as_posix()}: {exc}")
+                unlisted[rst_file] = exc
                 continue
             if not type_defs:
                 continue
@@ -372,19 +396,18 @@ class SourceIngester:
                 if typedef.rst_refs:
                     metadata["rst_refs"] = typedef.rst_refs
 
-                records.append(
-                    ChunkedRecord(
-                        chunk_id=chunk_id,
-                        content=content,
-                        content_type="source",
-                        source_url=source_url,
-                        repo=self._repo_slug,
-                        path=rel_path,
-                        commit_sha=commit_sha,
-                        indexed_at=now,
-                        metadata=metadata,
-                    )
+                typedef_record = ChunkedRecord(
+                    chunk_id=chunk_id,
+                    content=content,
+                    content_type="source",
+                    source_url=source_url,
+                    repo=self._repo_slug,
+                    path=rel_path,
+                    commit_sha=commit_sha,
+                    indexed_at=now,
+                    metadata=metadata,
                 )
+                add([typedef_record], rst_file)
 
             logger.info(
                 "RST type ingest (%s): file=%s types=%d",
@@ -416,8 +439,7 @@ class SourceIngester:
                         continue
                     ts_source = ts_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    rel = ts_file.relative_to(clone_dir).as_posix()
-                    errors.append(f"Error reading TS file {rel}: {exc}")
+                    unlisted[ts_file] = exc
                     continue
 
                 # Skip files byte-identical to one already processed this run
@@ -449,7 +471,7 @@ class SourceIngester:
                     now=now,
                     repo_slug=self._repo_slug,
                 )
-                records.extend(ts_records)
+                add(ts_records, ts_file)
 
             logger.info(
                 "TypeScript source ingest (%s): files=%d chunks=%d",
@@ -465,7 +487,8 @@ class SourceIngester:
                 self._repo_slug,
             )
 
-        errors.extend(unlisted_errors(unlisted, clone_dir))
+        unread = unlisted_errors(unlisted, clone_dir)
+        errors.extend(unread.values())
 
         # 5. Batch upsert
         upserted = 0
@@ -493,6 +516,7 @@ class SourceIngester:
             source=f"source:{self._repo_slug}",
             records_upserted=upserted,
             errors=errors,
+            unread=unread,
             duration_seconds=duration,
         )
 

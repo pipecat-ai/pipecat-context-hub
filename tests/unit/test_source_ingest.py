@@ -10,9 +10,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from git import Repo as GitRepo
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
 from pipecat_context_hub.services.ingest.ast_extractor import extract_module_info
+from pipecat_context_hub.services.ingest.github_ingest import GitHubRepoIngester
+from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
 from pipecat_context_hub.services.ingest.source_ingest import (
     _SKIP_DIRS,
     _TS_SKIP_DIRS,
@@ -25,6 +28,7 @@ from pipecat_context_hub.services.ingest.source_ingest import (
     _make_source_url,
     _sanitize_slug,
 )
+from pipecat_context_hub.shared.config import ChunkingConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
 
 # Synthetic-repo scaffolding is shared with the offline smoke-layout tests
@@ -559,6 +563,133 @@ class TestSourceIngester:
         chunk_types = {rec.metadata["chunk_type"] for rec in records}
         assert "module_overview" in chunk_types
         assert "class_overview" in chunk_types
+
+    @pytest.mark.parametrize(
+        ("slug", "files", "tag", "extra_commit", "expected"),
+        [
+            ("pipecat-ai/pipecat", {}, "v1.19.0", False, "1.19.0"),
+            # Past the tag, the checkout has APIs that no release has.
+            ("pipecat-ai/pipecat", {}, "v1.19.0", True, None),
+            ("pipecat-ai/pipecat", {}, None, False, None),
+            (
+                "acme/bot",
+                {"pyproject.toml": '[project]\nname = "bot"\ndependencies = ["pipecat-ai>=1.3"]\n'},
+                "v9.0.0",  # its own release, not Pipecat's
+                False,
+                ">=1.3",
+            ),
+            ("acme/bot", {}, None, False, None),
+            # The client library has version numbers of its own.
+            *(
+                (
+                    "acme/bot",
+                    {"package.json": f'{{"dependencies": {{"@pipecat-ai/client-js": "{pin}"}}}}'},
+                    None,
+                    False,
+                    None,
+                )
+                for pin in ("1.16.0", ">=1.13.0")
+            ),
+        ],
+    )
+    async def test_records_name_the_pipecat_version(
+        self,
+        tmp_path: Path,
+        slug: str,
+        files: dict[str, str],
+        tag: str | None,
+        extra_commit: bool,
+        expected: str | None,
+    ):
+        clone_dir = tmp_path / "repos" / slug.replace("/", "_")
+        code = {
+            "src/pkg/__init__.py": "",
+            "src/pkg/sub/a.py": "class A:\n    pass\n",
+            "stub.pyi": "class B: ...\n",
+            "docs/types.rst": ".. _C:\n\nC\n-----\n\n.. list-table::\n",
+            "package.json": "{}",
+            "web/app.ts": "export class D {}\n",
+        }
+        _create_git_repo(clone_dir, code | files)
+        repo = GitRepo(str(clone_dir))
+        if tag:
+            repo.git.tag("--no-sign", tag)  # a developer may sign tags by default
+        if extra_commit:
+            repo.index.commit("later")
+        writer = _make_mock_writer()
+
+        result = await SourceIngester(self._make_config(tmp_path), writer, slug).ingest()
+
+        assert result.errors == []
+        records: list[ChunkedRecord] = writer.upsert.call_args[0][0]
+        assert {"src/pkg/sub/a.py", "stub.pyi", "web/app.ts"} <= {r.path for r in records}
+        assert {r.metadata.get("pipecat_version_pin") for r in records} == {expected}
+
+    @pytest.mark.parametrize(
+        "given, of_an_example, of_source",
+        [
+            (FrameworkVersion("1.4.0", 0), "1.4.0", "1.4.0"),
+            (FrameworkVersion("1.4.0", 3), "1.4.0", None),
+            # `refresh` found none, so the tag that is there now does not count.
+            (FrameworkVersion(), None, None),
+            (None, "1.5.0", "1.5.0"),
+        ],
+    )
+    async def test_what_refresh_decided_counts(
+        self,
+        tmp_path: Path,
+        given: FrameworkVersion | None,
+        of_an_example: str | None,
+        of_source: str | None,
+    ):
+        """In both ingesters, and not what git says of the checkout."""
+        clone_dir = tmp_path / "repos" / "pipecat-ai_pipecat"
+        files = {"src/pipecat/__init__.py": "x = 1\n", "examples/bot/bot.py": "y = 1\n"}
+        _create_git_repo(clone_dir, files)
+        repo = GitRepo(str(clone_dir))
+        repo.git.tag("--no-sign", "v1.5.0")
+        config = self._make_config(tmp_path)
+        config.chunking = ChunkingConfig()
+        slug = "pipecat-ai/pipecat"
+
+        def pins() -> set[str | None]:
+            records: list[ChunkedRecord] = writer.upsert.call_args[0][0]
+            return {r.metadata.get("pipecat_version_pin") for r in records}
+
+        writer = _make_mock_writer()
+        result = await SourceIngester(config, writer, slug).ingest(framework_version=given)
+        assert (result.errors, pins()) == ([], {of_source})
+        writer = _make_mock_writer()
+        result = await GitHubRepoIngester(config, writer).ingest(
+            repos=[slug],
+            prefetched={slug: (clone_dir, repo.head.commit.hexsha)},
+            framework_version=given,
+        )
+        assert (result.errors, pins()) == ([], {of_an_example})
+
+    async def test_an_unreadable_version_is_one_error_of_the_repo(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        clone_dir = tmp_path / "repos" / "acme_bot"
+        _create_git_repo(
+            clone_dir, {"src/a/__init__.py": "x = 1\n", "src/b/__init__.py": "y = 1\n"}
+        )
+        (clone_dir / "pyproject.toml").write_text("")
+
+        read_bytes = Path.read_bytes
+
+        def refuse(path: Path) -> bytes:
+            if path.name == "pyproject.toml":
+                raise OSError("no access")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", refuse)
+        writer = _make_mock_writer()
+
+        result = await SourceIngester(self._make_config(tmp_path), writer, "acme/bot").ingest()
+
+        assert result.errors == ["Error reading pyproject.toml: no access"]
+        assert len(writer.upsert.call_args[0][0]) == 2
 
     async def test_ingest_dedupes_byte_identical_vendored_python_file(self, tmp_path: Path):
         """A byte-identical file vendored under a second package path is only

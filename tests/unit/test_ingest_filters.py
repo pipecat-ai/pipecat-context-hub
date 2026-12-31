@@ -179,7 +179,9 @@ class TestListing:
         found = walk(tmp_path, unlisted)
         assert [p.name for p in found] == ["open", "1.py", "shut"]
         assert list(unlisted) == [tmp_path / "shut"]
-        assert unlisted_errors(unlisted, tmp_path)[0].startswith("Error listing shut: ")
+        assert unlisted_errors(unlisted, tmp_path)[tmp_path / "shut"].startswith(
+            "Error reading shut: "
+        )
         with pytest.raises(PermissionError):
             walk(tmp_path)
         with pytest.raises(PermissionError):
@@ -211,8 +213,10 @@ class TestListing:
         looking_fails(lost, code)
         expected = [p for p in everything if p != lost and lost not in p.parents]
         assert list_all(tmp_path, unlisted) == expected
-        assert {path: exc.errno for path, exc in unlisted.items()} == {lost: code}
-        assert unlisted_errors(unlisted, tmp_path)[0].startswith(f"Error listing {name}: ")
+        assert {path: getattr(exc, "errno", None) for path, exc in unlisted.items()} == {lost: code}
+        assert unlisted_errors(unlisted, tmp_path)[tmp_path / name].startswith(
+            f"Error reading {name}: "
+        )
         with pytest.raises(OSError) as raised:
             list_all(tmp_path)
         assert raised.value.errno == code
@@ -335,7 +339,7 @@ class TestUnlistedDirectories:
             (repo / folder).chmod(0o755)
 
             def named(errors: list[str], folder: str = folder) -> bool:
-                return any(error.startswith(f"Error listing {folder}: ") for error in errors)
+                return any(error.startswith(f"Error reading {folder}: ") for error in errors)
 
             assert named(source) is (folder in read_as_source), (folder, source)
             assert (named(code) or named(source)) is (folder in read), (folder, code)
@@ -354,7 +358,7 @@ class TestUnlistedDirectories:
         assert self._ingest(config, repo, sha) == ([], [])
         looking_fails(repo / lost, errno.EIO)
         for errors in self._ingest(config, repo, sha):
-            assert [error.split(": ")[0] for error in errors] == [f"Error listing {lost}"]
+            assert [error.split(": ")[0] for error in errors] == [f"Error reading {lost}"]
 
     @pytest.mark.parametrize(
         "files",

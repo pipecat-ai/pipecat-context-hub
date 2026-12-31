@@ -7,6 +7,7 @@ are defined here so parallel agents can code against stable types.
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
@@ -248,6 +249,10 @@ class IngestResult(BaseModel):
     records_upserted: int = 0
     records_deleted: int = 0
     errors: list[str] = Field(default_factory=list)
+    unread: dict[Path, str] = Field(
+        default_factory=dict,
+        description="Those of `errors` that say which file or directory could not be read.",
+    )
     duration_seconds: float = 0.0
 
 
