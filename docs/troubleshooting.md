@@ -198,7 +198,8 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   could not be fetched, the next `refresh` that can fetch it decides again. Name a commit in
   `PIPECAT_HUB_TAINTED_REFS` instead of a tag to avoid the second case.
 - **`The index database took too long to answer`** — one read ran into the limit of 8 seconds, or
-  into the `statement_timeout` you set, or a whole search took more than 15 seconds. Search for fewer or less common words, or check the load
+  into the `statement_timeout` you set, or a whole search took more than 15 seconds, or
+  `get_example` waited longer than that for its turn to read the file. Search for fewer or less common words, or check the load
   of the server.
 - **`An old copy of the index could not be deleted yet`** — this does not stop the `refresh`.
   Something still reads that copy, and the next `refresh` deletes it.
