@@ -119,6 +119,18 @@ def _make_chunk_id(source_url: str, section_path: str, chunk_index: int) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def _strip(text: str) -> str:
+    """Strip *text*, but keep the indentation of a line that opens a fenced code block.
+
+    The closing fence is indented as much, and closes only a fence near its own column.
+    """
+    stripped = text.strip()
+    if not fenced_ranges(stripped.split("\n", 1)[0]):
+        return stripped
+    before = text[: text.index(stripped)]
+    return before[before.rfind("\n") + 1 :] + stripped
+
+
 def _split_into_pages(full_text: str) -> list[tuple[str, str, str]]:
     """Split llms-full.txt into ``(title, source_url, body)`` tuples.
 
@@ -138,7 +150,7 @@ def _split_into_pages(full_text: str) -> list[tuple[str, str, str]]:
         source_url = lines[start + 1][len("Source: ") :].strip()
         body_start = start + 2
         body_end = boundary_indices[idx + 1] if idx + 1 < len(boundary_indices) else len(lines)
-        body = "\n".join(lines[body_start:body_end]).strip()
+        body = _strip("\n".join(lines[body_start:body_end]))
         pages.append((title, source_url, body))
 
     return pages
@@ -240,10 +252,14 @@ class _Page:
 
     def text(self) -> str:
         """The page without the blank lines that the tags left, but with those of code."""
-        return "".join(
-            "".join(pieces) if is_code else _COLLAPSE_BLANKS_RE.sub("\n\n", "".join(pieces))
-            for is_code, pieces in groupby(self._pieces, lambda piece: isinstance(piece, _Fenced))
-        ).strip()
+        return _strip(
+            "".join(
+                "".join(pieces) if is_code else _COLLAPSE_BLANKS_RE.sub("\n\n", "".join(pieces))
+                for is_code, pieces in groupby(
+                    self._pieces, lambda piece: isinstance(piece, _Fenced)
+                )
+            )
+        )
 
 
 def _clean_mintlify_tags(text: str) -> str:
@@ -316,14 +332,14 @@ def _split_into_sections(markdown: str) -> list[tuple[str, str]]:
         if inside_fence(match.start(), fences):
             continue
         # Content before this heading belongs to the previous section
-        content_before = markdown[last_end : match.start()].strip()
+        content_before = _strip(markdown[last_end : match.start()])
         if content_before or last_heading:
             parts.append((last_heading, content_before))
         last_heading = match.group(2).strip()
         last_end = match.end()
 
     # Remaining content after the last heading
-    remaining = markdown[last_end:].strip()
+    remaining = _strip(markdown[last_end:])
     if remaining or last_heading:
         parts.append((last_heading, remaining))
 

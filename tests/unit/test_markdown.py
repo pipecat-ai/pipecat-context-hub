@@ -60,6 +60,26 @@ class TestFencedRanges:
         assert [markdown[start:end] for start, end in ranges] == blocks
         assert heading_titles(markdown) == (["y"] if "# y" in markdown else [])
 
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    @pytest.mark.parametrize(
+        ("before", "container"), [("", ""), ("- a\n\n", "  "), ("> a\n", "> "), ("> - a\n", ">   ")]
+    )
+    @pytest.mark.parametrize("opening", range(6))
+    @pytest.mark.parametrize("closing", range(10))
+    def test_how_far_a_closing_fence_may_be_indented(
+        self, fence: str, before: str, container: str, opening: int, closing: int
+    ):
+        """At most three columns more than the opening one, inside what holds both."""
+        first = f"{fence}\n{container}x\n{container}{' ' * closing}{fence}"
+        rest = f"\n{container}x\n{container}{fence}"
+        markdown = f"{before}{container}{' ' * opening}{first}{rest}"
+        start, end = fenced_ranges(markdown)[0]
+        assert markdown[start:end] == (first if closing <= opening + 3 else first + rest)
+
+    def test_a_tab_before_a_closing_fence_counts_as_its_columns(self):
+        assert len(fenced_ranges("```\nx\n\t```\n```\n")) == 1
+        assert len(fenced_ranges("\t```\n\tx\n\t```\n```\n")) == 2
+
     def test_inside_fence_binary_search_multiple_ranges(self):
         # inside_fence binary-searches sorted, non-overlapping ranges; verify it
         # is correct across several blocks and at range boundaries (half-open).

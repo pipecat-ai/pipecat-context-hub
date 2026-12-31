@@ -37,14 +37,16 @@ def fenced_ranges(markdown: str) -> list[tuple[int, int]]:
     least as many of the same character. Without one, the block ends with the quote or item
     that holds it, or with the document.
 
-    A fence may be indented by any width, as in MDX: the docs indent what is inside a tag.
+    An opening fence may be indented by any width, as in MDX: the docs indent what is inside a
+    tag. A closing one may be indented by at most three columns more than that, so a fence in
+    an indented string of a code sample does not end the sample.
 
     A range goes from the fence to the end of the last line. The ranges are sorted by start
     offset and do not overlap — :func:`inside_fence` relies on this for its binary search.
     """
     ranges: list[tuple[int, int]] = []
     containers: list[int] = []  # the columns that a list item indents its text by; 0: a quote
-    fence, start = "", 0
+    fence, fence_indent, start = "", 0, 0
     line_start = 0
     for line in markdown.split("\n"):
         columns = line.expandtabs(4)
@@ -61,8 +63,13 @@ def fenced_ranges(markdown: str) -> list[tuple[int, int]]:
             still_open += 1
 
         if fence and still_open == len(containers):
-            closing = columns[at:].strip()
-            if len(closing) >= len(fence) and not closing.strip(fence[0]):
+            text = columns[at:].lstrip()
+            closing = text.rstrip()
+            if (
+                len(closing) >= len(fence)
+                and not closing.strip(fence[0])
+                and len(columns) - at - len(text) <= fence_indent + 3
+            ):
                 ranges.append((start, line_start + len(line)))
                 fence = ""
         else:
@@ -85,7 +92,7 @@ def fenced_ranges(markdown: str) -> list[tuple[int, int]]:
                 else:
                     break
             if opening := _FENCE_RE.match(columns, at):
-                fence = opening[1]
+                fence, fence_indent = opening[1], opening.start(1) - at
                 start = line_start + line.index(fence)
         line_start += len(line) + 1
     if fence:

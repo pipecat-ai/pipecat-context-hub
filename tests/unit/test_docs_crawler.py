@@ -21,7 +21,7 @@ from pipecat_context_hub.services.ingest.docs_crawler import (
     chunk_markdown,
 )
 from pipecat_context_hub.shared.config import ChunkingConfig, SourceConfig
-from pipecat_context_hub.shared.markdown import fenced_ranges
+from pipecat_context_hub.shared.markdown import fenced_ranges, heading_titles
 from pipecat_context_hub.shared.types import ChunkedRecord, IngestResult
 
 
@@ -283,7 +283,7 @@ class TestCleanMintlifyTags:
         example = f'<{tag} path="a" required>\n{fence[:-1]}\nText\n</{tag}>\n<Note>\n<Tip>x</Tip>'
         lines = [fence + info, *example.split("\n"), *([fence] if closed else [])]
         block = "\n".join(indent + line for line in lines)
-        assert _clean_mintlify_tags(block) == block.strip()
+        assert _clean_mintlify_tags(block) == block
         after = "\n\n<Card>Text</Card>" if closed else ""
         cleaned = _clean_mintlify_tags(f"{self._FIELD}\n\n{block}{after}")
         assert cleaned == f"**id** `str` *required*\n  The id.\n\n{block}" + after.replace(
@@ -346,6 +346,32 @@ class TestCleanMintlifyTags:
         assert len(records) > 1
         whole = "\n\n".join(record.content for record in records)
         assert whole == f"## Code\n\n{('Text. ' * 60)}\n\n{code}\n\nEnd."
+
+    def test_a_fence_in_an_indented_string_does_not_end_the_code(self):
+        code = (
+            '```python\ndef template():\n    return """\n    ```mdx\n'
+            '    <ParamField path="timeout" type="float">\n    ```\n    """\n```'
+        )
+        assert _clean_mintlify_tags(f"{code}\n\n<Card>x</Card>") == f"{code}\n\nx"
+
+    @pytest.mark.parametrize(
+        "code", ["    ```toml\n    # a\n    ```", "    - ~~~\n      # a\n      ~~~"]
+    )
+    @pytest.mark.parametrize("before", ["", "## First\n\n", "Text.\n\n## First\n\n  \n"])
+    @pytest.mark.parametrize("tag", ["", "<Tabs>\n  <Tab>\n"])
+    def test_an_indented_block_at_the_start_ends_where_it_did(
+        self, code: str, before: str, tag: str
+    ):
+        """Of a page or section, where the space around the text is removed."""
+        text = (
+            f"# Page\nSource: https://x.org/a\n\n{before}{tag}{code}\n\n## Next\n\n<Card>x</Card>"
+        )
+        [(title, url, body)] = _split_into_pages(text)
+        records = chunk_markdown(f"# {title}\n\n{_clean_mintlify_tags(body)}", url)
+        page = "\n\n".join(record.content for record in records)
+        assert heading_titles(page) == ["Page", *(["First"] if before else []), "Next"]
+        assert code in page
+        assert page.endswith("## Next\n\nx")
 
     @pytest.mark.parametrize(
         "block", ["```mdx\n<Card>\n\n\nx\n```", "    ~~~\n    x\n    ~~~", "1. ```\n   x\n   ```"]
