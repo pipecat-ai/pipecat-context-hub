@@ -48,13 +48,6 @@ def test_the_404_answer_names_every_address() -> None:
     assert set(re.findall(r"/[\w.]+/mcp", answer)) == _map().keys()
 
 
-@pytest.mark.parametrize(
-    ("release", "expected"), [("1.19.0", True), ("1.19.1", True), ("1.1.9", False), ("None", False)]
-)
-def test_is_release_of(rehearse: ModuleType, release: str, expected: bool) -> None:
-    assert rehearse.is_release_of("1.19", release) is expected
-
-
 @pytest.mark.skipif(shutil.which("haproxy") is None, reason="haproxy is not installed")
 def test_haproxy_accepts_the_settings() -> None:
     result = subprocess.run(

@@ -31,14 +31,18 @@ FRONT = "http://127.0.0.1:8080"
 STATS = "http://127.0.0.1:8404"
 # Name in haproxy.cfg, version, port.
 HUBS = (
-    ("hub_1_18/a", "1.18", 8118),
+    ("hub_latest/a", "latest", 8121),
+    ("hub_latest/b", "latest", 8122),
+    ("hub_head/a", "head", 8120),
     ("hub_1_19/a", "1.19", 8119),
-    ("hub_1_19/b", "1.19", 8129),
+    ("hub_1_18/a", "1.18", 8118),
 )
-ROUTES = {"/1.18/mcp": "1.18", "/1.19/mcp": "1.19", "/latest/mcp": "1.19"}
+ROUTES = {"/latest/mcp": "latest", "/head/mcp": "head", "/1.19/mcp": "1.19", "/1.18/mcp": "1.18"}
+DATABASE_URL_ENV = "PIPECAT_HUB_DATABASE_URL"
 # A class that Pipecat 1.19 added.
 NEW_IN_1_19 = "S3RecordingStorage"
 START_SECS = 120
+HUB = str(Path(sys.executable).with_name("pipecat-context-hub"))
 
 
 # -- calling a hub -------------------------------------------------------------
@@ -69,18 +73,37 @@ def call(client: httpx.Client, url: str, tool: str, arguments: dict[str, Any]) -
     return json.loads(text)
 
 
-def indexed_version(client: httpx.Client, url: str) -> str:
-    """The Pipecat release that the hub at *url* has indexed, such as ``1.19.0``."""
+def indexed_release(client: httpx.Client, url: str) -> tuple[str, bool]:
+    """The Pipecat release that the hub at *url* answers from, and whether it is past it."""
     status = call(client, url, "get_hub_status", {})
-    return str(status["indexed_framework_version"]).removeprefix("v")
+    release = str(status["indexed_framework_version"]).removeprefix("v")
+    return release, bool(status["indexed_framework_commits_ahead"])
 
 
-def is_release_of(version: str, release: str) -> bool:
-    return release.split(".")[:2] == version.split(".")
+def published_releases(run_dir: Path) -> dict[str, str]:
+    """The Pipecat release of each version in the database, ``latest`` included."""
+    result = subprocess.run(
+        [HUB, "builds", "show", "--json"],
+        cwd=run_dir,
+        env=hub_environment(run_dir),
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise SystemExit("Cannot read the versions in the database.")
+    listed = json.loads(result.stdout)
+    releases = {
+        name: str(entry["pipecat_version"])
+        for name, entry in listed["versions"].items()
+        if entry["build"] is not None
+    }
+    if listed["latest"] is not None:
+        releases["latest"] = releases[listed["latest"]]
+    return releases
 
 
 def server_states(client: httpx.Client) -> dict[str, str]:
-    """What HAProxy thinks of each hub, such as ``{"hub_1_19/a": "UP"}``."""
+    """What HAProxy thinks of each hub, such as ``{"hub_latest/a": "UP"}``."""
     rows = csv.DictReader(io.StringIO(client.get(f"{STATS}/;csv").text.removeprefix("# ")))
     return {
         f"{row['pxname']}/{row['svname']}": row["status"]
@@ -105,24 +128,27 @@ def wait_until(condition: Callable[[], bool], what: str, secs: float = START_SEC
 # -- up ------------------------------------------------------------------------
 
 
-def hub_environment(index: Path, run_dir: Path) -> dict[str, str]:
-    """This environment, without any hub setting of the user's, for a hub on *index*."""
+def hub_environment(run_dir: Path, version: str | None = None) -> dict[str, str]:
+    """This environment, with no hub setting of the user's except the database."""
+    url = os.environ.get(DATABASE_URL_ENV)
+    if not url:
+        raise SystemExit(f"Set {DATABASE_URL_ENV} to the database that `builds create` filled.")
     env = {key: value for key, value in os.environ.items() if not key.startswith("PIPECAT_HUB_")}
-    env["PIPECAT_HUB_DATA_DIR"] = str(index)
+    env[DATABASE_URL_ENV] = url
+    env["PIPECAT_HUB_DATA_DIR"] = str(run_dir / "data")
     env["PIPECAT_HUB_CONFIG_FILE"] = str(run_dir / "no-config.toml")
+    if version is not None:
+        env["PIPECAT_HUB_INDEX_VERSION"] = version
     return env
 
 
-def start_hub(name: str, port: int, index: Path, run_dir: Path) -> subprocess.Popen[bytes]:
+def start_hub(name: str, version: str, port: int, run_dir: Path) -> subprocess.Popen[bytes]:
     file_name = name.replace("/", "_")
     with (run_dir / f"{file_name}.log").open("ab") as log:
         process = subprocess.Popen(
-            [
-                str(Path(sys.executable).with_name("pipecat-context-hub")),
-                *("serve", "--transport", "http", "--port", str(port)),
-            ],
+            [HUB, "serve", "--transport", "http", "--port", str(port)],
             cwd=run_dir,  # no .env here
-            env=hub_environment(index, run_dir),
+            env=hub_environment(run_dir, version),
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=log,
@@ -143,17 +169,15 @@ def stop_all(processes: list[subprocess.Popen[bytes]]) -> None:
             process.kill()
 
 
-def up(indexes: dict[str, Path], run_dir: Path) -> None:
-    missing = {version for _, version, _ in HUBS} - indexes.keys()
-    if missing:
-        raise SystemExit(f"Pass --index VERSION=DIR for: {', '.join(sorted(missing))}")
-    for version, index in indexes.items():
-        if not index.is_dir():
-            raise SystemExit(f"The {version} index {index} is not a directory.")
+def up(run_dir: Path) -> None:
     haproxy = shutil.which("haproxy")
     if haproxy is None:
         raise SystemExit("haproxy is not installed (macOS: brew install haproxy).")
     run_dir.mkdir(parents=True, exist_ok=True)
+    releases = published_releases(run_dir)
+    missing = {version for _, version, _ in HUBS} - releases.keys()
+    if missing:
+        raise SystemExit(f"Not in the database yet: {', '.join(sorted(missing))}")
 
     def stop(_sig: int, _frame: object) -> None:
         raise KeyboardInterrupt
@@ -163,20 +187,17 @@ def up(indexes: dict[str, Path], run_dir: Path) -> None:
     proxy: subprocess.Popen[bytes] | None = None
     try:
         for name, version, port in HUBS:
-            hubs[name] = start_hub(name, port, indexes[version], run_dir)
+            hubs[name] = start_hub(name, version, port, run_dir)
         with httpx.Client(timeout=30) as client:
             for name, version, port in HUBS:
 
                 def answers(name: str = name, port: int = port) -> bool:
                     if hubs[name].poll() is not None:
                         raise SystemExit(f"{name} exited. See the logs in {run_dir}.")
-                    return bool(indexed_version(client, f"http://127.0.0.1:{port}/mcp"))
+                    return bool(indexed_release(client, f"http://127.0.0.1:{port}/mcp"))
 
                 wait_until(answers, name)
-                release = indexed_version(client, f"http://127.0.0.1:{port}/mcp")
-                if not is_release_of(version, release):
-                    raise SystemExit(f"The {version} index holds Pipecat {release}.")
-                print(f"{name}: Pipecat {release} on port {port}")
+                print(f"{name}: answers for {version} on port {port}")
             # The map's path in haproxy.cfg is relative to the working directory.
             proxy = subprocess.Popen(
                 [haproxy, "-db", "-f", "haproxy.cfg"],
@@ -192,7 +213,7 @@ def up(indexes: dict[str, Path], run_dir: Path) -> None:
             for name, version, port in HUBS:
                 if hubs[name].poll() is not None:
                     print(f"{name} exited ({hubs[name].returncode}); starting it again", flush=True)
-                    hubs[name] = start_hub(name, port, indexes[version], run_dir)
+                    hubs[name] = start_hub(name, version, port, run_dir)
             time.sleep(1)
         raise SystemExit(f"HAProxy exited ({proxy.returncode}).")
     except KeyboardInterrupt:
@@ -206,14 +227,18 @@ def up(indexes: dict[str, Path], run_dir: Path) -> None:
 # -- check ---------------------------------------------------------------------
 
 
-def check_routes(client: httpx.Client) -> None:
+def check_routes(client: httpx.Client, releases: dict[str, str]) -> None:
     for route, version in ROUTES.items():
-        release = indexed_version(client, FRONT + route)
-        assert is_release_of(version, release), f"{route} answered from Pipecat {release}"
+        release, ahead = indexed_release(client, FRONT + route)
+        expected = (releases[version], version == "head")
+        assert (release, ahead) == expected, f"{route}: {(release, ahead)}, not {expected}"
+        if version not in ("latest", "head"):
+            assert release.split(".")[:2] == version.split("."), f"{route}: Pipecat {release}"
         hits = call(client, FRONT + route, "search_api", {"query": NEW_IN_1_19})["hits"]
         found = any(NEW_IN_1_19 in json.dumps(hit) for hit in hits)
-        assert found == (version == "1.19"), f"{route}: {NEW_IN_1_19} found: {found}"
-        print(f"ok  {route} is Pipecat {release}; finds {NEW_IN_1_19}: {found}")
+        assert found == (version != "1.18"), f"{route}: {NEW_IN_1_19} found: {found}"
+        past = ", and newer code" if ahead else ""
+        print(f"ok  {route} is Pipecat {release}{past}; finds {NEW_IN_1_19}: {found}")
     for path in ("/1.17/mcp", "/mcp", "/", "/1.19/mcp/x"):
         status = client.post(FRONT + path, json={}).status_code
         assert status == 404, f"{path} gave {status}"
@@ -221,7 +246,7 @@ def check_routes(client: httpx.Client) -> None:
 
 
 def check_losing_a_hub(client: httpx.Client, run_dir: Path, sig: signal.Signals) -> None:
-    """Stop one of the two 1.19 hubs while four clients search through the proxy."""
+    """Stop one of the two hubs of /latest while four clients search through the proxy."""
     results: Counter[str] = Counter()
     stop = threading.Event()
 
@@ -239,11 +264,11 @@ def check_losing_a_hub(client: httpx.Client, run_dir: Path, sig: signal.Signals)
         thread.start()
     try:
         wait_until(lambda: results["answered"] >= 8, "searches to run")
-        os.kill(int((run_dir / "hub_1_19_a.pid").read_text()), sig)
-        wait_until(lambda: server_states(client)["hub_1_19/a"] != "UP", "the hub to go down", 30)
+        os.kill(int((run_dir / "hub_latest_a.pid").read_text()), sig)
+        wait_until(lambda: server_states(client)["hub_latest/a"] != "UP", "the hub to go down", 30)
         during = results["answered"]
         wait_until(lambda: results["answered"] >= during + 8, "the other hub to answer")
-        wait_until(lambda: server_states(client)["hub_1_19/a"] == "UP", "the hub to come back")
+        wait_until(lambda: server_states(client)["hub_latest/a"] == "UP", "the hub to come back")
         back = results["answered"]
         wait_until(lambda: results["answered"] >= back + 8, "searches with both hubs")
     finally:
@@ -258,9 +283,10 @@ def check_losing_a_hub(client: httpx.Client, run_dir: Path, sig: signal.Signals)
 
 
 def check(run_dir: Path) -> None:
+    releases = published_releases(run_dir)
     with httpx.Client(timeout=90) as client:
         try:
-            check_routes(client)
+            check_routes(client, releases)
             check_losing_a_hub(client, run_dir, signal.SIGTERM)
             check_losing_a_hub(client, run_dir, signal.SIGKILL)
             metrics = client.get(f"{STATS}/metrics").text
@@ -270,22 +296,14 @@ def check(run_dir: Path) -> None:
             raise SystemExit(f"FAILED  {exc}") from exc
 
 
-def index_argument(text: str) -> tuple[str, Path]:
-    version, separator, path = text.partition("=")
-    if not separator or not path:
-        raise argparse.ArgumentTypeError("use VERSION=DIR")
-    return version, Path(path).expanduser().resolve()
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("command", choices=("up", "check"))
-    parser.add_argument("--index", action="append", type=index_argument, default=[])
     parser.add_argument("--run-dir", type=Path, default=HERE / ".run", help="logs and pid files")
     args = parser.parse_args()
     run_dir = args.run_dir.resolve()
     if args.command == "up":
-        up(dict(args.index), run_dir)
+        up(run_dir)
     else:
         check(run_dir)
 
