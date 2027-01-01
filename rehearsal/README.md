@@ -53,8 +53,8 @@ claude mcp add --transport http hub-rehearsal http://127.0.0.1:8080/latest/mcp
 `up` uses `PIPECAT_HUB_DATABASE_URL` and ignores your other `PIPECAT_HUB_*` settings. It
 restarts a hub that exits, as Kubernetes would. Logs are in `rehearsal/.run/`. `check`
 compares each address with the version list in the database, then stops one of the two
-`/latest` hubs under load, first cleanly and then by force. Don't run it while someone
-uses the setup.
+`/latest` hubs under load: first as a deployment should, then by force. Don't run it
+while someone uses the setup.
 
 HAProxy's view of each hub is at <http://127.0.0.1:8404/>, and its Prometheus metrics at
 `/metrics` there.
@@ -66,6 +66,11 @@ HAProxy's view of each hub is at <http://127.0.0.1:8404/>, and its Prometheus me
 | Finding releases (plan 2, phase 2) | A schedule runs `builds update`, which refreshes the newest version and `/head`, never a frozen one. `/latest` then moves to 1.20 by itself |
 | Hosted mode (plan 3) | Each hub answers for every version. `versions.map`, the 404 rule, the path rewrite and the separate backends go; one backend holds all hubs |
 | Docker, then Kubernetes | The hubs and the schedule move into containers; the load balancer does what `haproxy.cfg` does |
+
+**Take a hub out of the load balancer before stopping it.** A hub that only gets SIGTERM
+finishes its running searches, but the proxy can still send one on an open connection while
+the hub closes, and that search fails. In Kubernetes this means a `preStop` wait that is
+longer than the load balancer needs to stop using the pod.
 
 Unlike an ALB, HAProxy tries another hub when it can't connect to the first. It never
 resends a request that a hub has received.

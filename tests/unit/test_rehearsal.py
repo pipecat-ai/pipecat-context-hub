@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import shutil
 import subprocess
@@ -49,8 +50,12 @@ def test_the_404_answer_names_every_address() -> None:
 
 
 @pytest.mark.skipif(shutil.which("haproxy") is None, reason="haproxy is not installed")
-def test_haproxy_accepts_the_settings() -> None:
+def test_haproxy_accepts_the_settings(tmp_path: Path) -> None:
     result = subprocess.run(
-        ["haproxy", "-c", "-f", "haproxy.cfg"], cwd=REHEARSAL, capture_output=True, text=True
+        ["haproxy", "-c", "-f", "haproxy.cfg"],
+        cwd=REHEARSAL,
+        env={**os.environ, "REHEARSAL_RUN_DIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
     )
     assert result.returncode == 0, result.stderr

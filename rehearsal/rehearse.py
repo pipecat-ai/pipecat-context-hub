@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -102,14 +103,23 @@ def published_releases(run_dir: Path) -> dict[str, str]:
     return releases
 
 
-def server_states(client: httpx.Client) -> dict[str, str]:
-    """What HAProxy thinks of each hub, such as ``{"hub_latest/a": "UP"}``."""
+def servers(client: httpx.Client) -> dict[str, dict[str, str]]:
+    """HAProxy's figures for each hub, by its name in haproxy.cfg."""
     rows = csv.DictReader(io.StringIO(client.get(f"{STATS}/;csv").text.removeprefix("# ")))
     return {
-        f"{row['pxname']}/{row['svname']}": row["status"]
+        f"{row['pxname']}/{row['svname']}": row
         for row in rows
         if row["svname"] not in ("FRONTEND", "BACKEND")
     }
+
+
+def set_state(run_dir: Path, hub: str, state: str) -> None:
+    """Tell HAProxy to send *hub* no new requests (``drain``), or to use it (``ready``)."""
+    with socket.socket(socket.AF_UNIX) as control:
+        control.connect(str(run_dir / "haproxy.sock"))
+        control.sendall(f"set server {hub} state {state}\n".encode())
+        if answer := control.recv(1000).strip():
+            raise RuntimeError(answer.decode())
 
 
 def wait_until(condition: Callable[[], bool], what: str, secs: float = START_SECS) -> None:
@@ -202,11 +212,13 @@ def up(run_dir: Path) -> None:
             proxy = subprocess.Popen(
                 [haproxy, "-db", "-f", "haproxy.cfg"],
                 cwd=HERE,
+                env={**os.environ, "REHEARSAL_RUN_DIR": str(run_dir)},
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
             )
             wait_until(
-                lambda: set(server_states(client).values()) == {"UP"}, "HAProxy to see every hub"
+                lambda: {row["status"] for row in servers(client).values()} == {"UP"},
+                "HAProxy to see every hub",
             )
         print(f"Ready: {', '.join(FRONT + route for route in ROUTES)}", flush=True)
         while proxy.poll() is None:
@@ -245,8 +257,20 @@ def check_routes(client: httpx.Client, releases: dict[str, str]) -> None:
     print("ok  an address that does not exist gets 404")
 
 
-def check_losing_a_hub(client: httpx.Client, run_dir: Path, sig: signal.Signals) -> None:
-    """Stop one of the two hubs of /latest while four clients search through the proxy."""
+def check_losing_a_hub(client: httpx.Client, run_dir: Path, *, planned: bool) -> None:
+    """Stop one of the two hubs of /latest while four clients search through the proxy.
+
+    *planned*: as a deployment does, which takes the hub out of service first. A hub that
+    just gets SIGTERM can still be sent a request on an open connection while it closes.
+    """
+    hub = "hub_latest/a"
+
+    def pid() -> int:
+        return int((run_dir / "hub_latest_a.pid").read_text())
+
+    def is_up() -> bool:
+        return servers(client)[hub]["status"] == "UP"
+
     results: Counter[str] = Counter()
     stop = threading.Event()
 
@@ -264,11 +288,18 @@ def check_losing_a_hub(client: httpx.Client, run_dir: Path, sig: signal.Signals)
         thread.start()
     try:
         wait_until(lambda: results["answered"] >= 8, "searches to run")
-        os.kill(int((run_dir / "hub_latest_a.pid").read_text()), sig)
-        wait_until(lambda: server_states(client)["hub_latest/a"] != "UP", "the hub to go down", 30)
+        stopped = pid()
+        if planned:
+            set_state(run_dir, hub, "drain")
+            wait_until(lambda: servers(client)[hub]["scur"] == "0", "its searches to end", 30)
+        os.kill(stopped, signal.SIGTERM if planned else signal.SIGKILL)
+        wait_until(lambda: servers(client)[hub]["status"].startswith("DOWN"), "it to go down", 30)
         during = results["answered"]
         wait_until(lambda: results["answered"] >= during + 8, "the other hub to answer")
-        wait_until(lambda: server_states(client)["hub_latest/a"] == "UP", "the hub to come back")
+        wait_until(lambda: pid() != stopped, "the hub to start again")
+        if planned:
+            set_state(run_dir, hub, "ready")
+        wait_until(is_up, "the hub to come back")
         back = results["answered"]
         wait_until(lambda: results["answered"] >= back + 8, "searches with both hubs")
     finally:
@@ -277,9 +308,10 @@ def check_losing_a_hub(client: httpx.Client, run_dir: Path, sig: signal.Signals)
             thread.join()
     failed = {text: count for text, count in results.items() if text != "answered"}
     # A killed hub loses the searches it was running: at most one for each client.
-    allowed = 0 if sig == signal.SIGTERM else len(clients)
-    assert sum(failed.values()) <= allowed, f"{sig.name}: failed searches: {failed}"
-    print(f"ok  {sig.name} to a hub under load: {results['answered']} answered, failed: {failed}")
+    allowed = 0 if planned else len(clients)
+    what = "a planned stop of a hub" if planned else "a hub killed"
+    assert sum(failed.values()) <= allowed, f"{what}: failed searches: {failed}"
+    print(f"ok  {what} under load: {results['answered']} answered, failed: {failed}")
 
 
 def check(run_dir: Path) -> None:
@@ -287,8 +319,8 @@ def check(run_dir: Path) -> None:
     with httpx.Client(timeout=90) as client:
         try:
             check_routes(client, releases)
-            check_losing_a_hub(client, run_dir, signal.SIGTERM)
-            check_losing_a_hub(client, run_dir, signal.SIGKILL)
+            check_losing_a_hub(client, run_dir, planned=True)
+            check_losing_a_hub(client, run_dir, planned=False)
             metrics = client.get(f"{STATS}/metrics").text
             assert "haproxy_server_status" in metrics, "no metrics"
             print("ok  HAProxy serves metrics for Prometheus")
