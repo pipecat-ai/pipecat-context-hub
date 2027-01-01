@@ -139,9 +139,8 @@ def _copy_filtered(src: Path, dst: Path) -> None:
         _copy_filtered(entry, dst / entry.name)
 
 
-# Top-level dirs that must never be vendored even in root-layout repos —
-# mirrors ``TaxonomyBuilder.build_from_examples_repo`` packaged-project skip
-# list so the fixture never captures source/tests/CI trees.
+# Top-level dirs that are never vendored from a root-layout repo, so the fixture
+# holds no source, test or CI trees. Discovery has a list of its own.
 _ROOT_LAYOUT_SKIP: frozenset[str] = frozenset(
     {"src", "tests", "docs", "scripts", "dashboard", ".github", ".claude", ".git"}
 )
@@ -165,9 +164,7 @@ def _rebuild_fixture(repo_slug: str, fixture_name: str, clone_root: Path) -> Non
         return
 
     # Root-level layout (pipecat-ai/pipecat-examples): each top-level
-    # directory IS an example. Mirror ``build_from_examples_repo``'s
-    # packaged-project skip list so we don't vendor source trees, CI
-    # config, or hidden metadata.
+    # directory holds one example or more.
     for entry in clone_root.iterdir():
         if not entry.is_dir():
             continue

@@ -35,7 +35,8 @@ tests/fixtures/smoke/
 ├── pipecat-examples/           # pipecat-ai/pipecat-examples — root-level layout
 │   ├── simple-chatbot/…        # examples live directly at the root
 │   ├── storytelling/…
-│   ├── twilio-chatbot/inbound/…  # code only in a subfolder, as in most of upstream's
+│   ├── twilio-chatbot/inbound/…  # a folder that only groups examples
+│   ├── push-to-talk/server/…   # one example whose code is in the folders of its parts
 │   ├── pyproject.toml
 │   └── README.md
 └── FIXTURE_PINS.json           # upstream SHA + capture date per repo

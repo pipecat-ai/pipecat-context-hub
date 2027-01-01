@@ -26,12 +26,12 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     _CODE_EXTENSIONS,
     _NON_EXAMPLE_ROOT_DIRS,
     _SKIP_DIRS,
+    _SOURCE_EXTENSIONS,
     _find_example_dirs,
+    _is_code_file,
 )
-from pipecat_context_hub.services.ingest.ingest_filters import is_plain_dir, is_plain_file
+from pipecat_context_hub.services.ingest.ingest_filters import is_plain_dir
 from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
-
-_SOURCE_SUFFIXES = frozenset({".py", ".js", ".ts", ".jsx", ".tsx"})
 
 
 def _iter_discovered_dirs(repo_root: Path) -> list[Path]:
@@ -47,12 +47,7 @@ def _iter_discovered_dirs(repo_root: Path) -> list[Path]:
 
 
 def _dir_contains_code_file(directory: Path) -> bool:
-    # ``is_plain_file`` (not ``Path.is_file``, which follows links) so a symlinked
-    # code file does not count: the ingesters refuse it, and this must agree.
-    for entry in directory.rglob("*"):
-        if is_plain_file(entry) and entry.suffix in _CODE_EXTENSIONS:
-            return True
-    return False
+    return any(_is_code_file(entry) for entry in directory.rglob("*"))
 
 
 def assert_discovery_yields_code_files(repo_root: Path) -> None:
@@ -75,23 +70,31 @@ def assert_no_example_dir_missed(repo_root: Path) -> None:
     """Every source file in an example folder must be under a discovered dir.
 
     The other invariants check only what discovery returns, so they passed while
-    26 of the 41 folders of pipecat-examples were missing. This one looks for the
-    files itself, without the discovery code.
+    26 of the 41 folders of pipecat-examples were missing. What ingest reads as source
+    code is ingest's own rule here. Only the choice of the folders is checked without
+    the discovery code.
+
+    Of a root-level folder that was split into its subfolders, the hidden ones are
+    left out on purpose.
     """
     examples = repo_root / "examples"
     base = examples if is_plain_dir(examples) else repo_root
     discovered = _iter_discovered_dirs(repo_root)
+    split = {d.parent for d in discovered if d.parent.parent == repo_root}
     missed: set[str] = set()
     for path in base.rglob("*"):
         parts = path.relative_to(base).parts
         if len(parts) < 2 or parts[0].startswith("."):
             continue  # Not in an example folder.
-        if base == repo_root and parts[0] in _NON_EXAMPLE_ROOT_DIRS:
+        if base == repo_root and (
+            parts[0] in _NON_EXAMPLE_ROOT_DIRS
+            or (repo_root / parts[0] in split and parts[1].startswith("."))
+        ):
             continue
-        if path.suffix not in _SOURCE_SUFFIXES or _SKIP_DIRS.intersection(parts):
+        if path.suffix not in _SOURCE_EXTENSIONS or _SKIP_DIRS.intersection(parts):
             continue
         # ``examples/`` itself is discovered only for the files directly in it.
-        if is_plain_file(path) and not any(
+        if _is_code_file(path) and not any(
             path.is_relative_to(d) for d in discovered if d != examples
         ):
             missed.add(path.relative_to(repo_root).as_posix())

@@ -26,9 +26,9 @@ from packaging.version import InvalidVersion, Version
 from pipecat_context_hub.services.ingest.ingest_filters import (
     Unlisted,
     hash_source,
+    is_lockfile,
     is_plain_dir,
     is_plain_file,
-    is_lockfile,
     is_storybook_file,
     list_dir,
     read_file,
@@ -342,6 +342,14 @@ _NON_EXAMPLE_ROOT_DIRS: frozenset[str] = frozenset(
     }
 )
 
+# Names of folders that are parts of one project, so their parent is the example.
+_PROJECT_PART_DIRS: frozenset[str] = _NON_EXAMPLE_ROOT_DIRS | {
+    "client",
+    "server",
+    "frontend",
+    "backend",
+}
+
 # Top-level directories to skip when the repo root IS the single example.
 # Only checked against the FIRST path component relative to the scan root —
 # nested dirs with the same name (e.g. ``src/pkg/config/``) are NOT excluded.
@@ -380,7 +388,8 @@ def _find_example_dirs(repo_root: Path, unlisted: Unlisted | None = None) -> lis
       etc.). When a category/topic dir contains code files directly (flat
       file layout), it's returned as-is.
     - **No examples/ dir** (e.g. ``pipecat-ai/pipecat-examples``): falls back
-      to the root-level directories that hold code, at any depth.
+      to the root-level directories that hold code, at any depth. One that only
+      groups examples is replaced by its subdirectories.
     """
     examples_dir = repo_root / "examples"
     if is_plain_dir(examples_dir):
@@ -414,15 +423,14 @@ def _discover_under_examples(examples_dir: Path, unlisted: Unlisted | None = Non
     has_flat_code = False
 
     for child in list_dir(examples_dir, unlisted):
-        if is_plain_file(child) and child.suffix in _CODE_EXTENSIONS:
+        if _is_code_file(child):
             has_flat_code = True
             continue
         if child.name in _SKIP_DIRS or not is_plain_dir(child):
             continue
         # Check if this dir directly contains code files.
         entries = list_dir(child, unlisted)
-        sub_has_code = any(f.suffix in _CODE_EXTENSIONS for f in entries if is_plain_file(f))
-        if sub_has_code:
+        if any(_is_code_file(f) for f in entries):
             result.append(child)
         else:
             # Category/topic dir without direct code files — descend one level.
@@ -443,9 +451,10 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
     """Discover example dirs at the repo root (no ``examples/`` dir).
 
     A directory with a code file directly in it is an example. If the repo has
-    one, its other directories are examples too when they hold source code
-    further down (``twilio-chatbot/inbound/bot.py``). Nested config and data
-    alone do not count: a folder such as ``spec/2.5.0/*.json`` is no example.
+    one, its other directories count too when they hold source code further down.
+    Nested config and data alone do not count: a folder such as
+    ``spec/2.5.0/*.json`` is no example. ``_split_group`` decides whether such a
+    directory is one example or a group of them.
 
     When no directory has a code file directly in it (e.g. single-project repos
     where all code lives under ``src/``), falls back to returning the repo
@@ -460,20 +469,58 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
         if child.name.startswith(".") or child.name in _NON_EXAMPLE_ROOT_DIRS:
             continue
         candidates.append(child)
-        entries = list_dir(child, unlisted)
-        if any(f.suffix in _CODE_EXTENSIONS for f in entries if is_plain_file(f)):
+        if any(_is_code_file(f) for f in list_dir(child, unlisted)):
             direct.add(child)
 
     # Fallback: treat the whole repo as a single example (e.g. src/-layout packages).
     if not direct:
         return [repo_root]
 
-    return [
-        child
-        for child in candidates
-        if child in direct
-        or any(f.suffix in _SOURCE_EXTENSIONS for f in _iter_code_files(child, unlisted))
+    result: list[Path] = []
+    for child in candidates:
+        if child in direct:
+            result.append(child)
+            continue
+        code_files = _iter_code_files(child, unlisted)
+        if any(f.suffix in _SOURCE_EXTENSIONS for f in code_files):
+            result.extend(_split_group(child, code_files))
+    return result
+
+
+def _split_group(folder: Path, code_files: list[Path]) -> list[Path]:
+    """The examples in *folder*, whose *code_files* are all in its subfolders.
+
+    Each subfolder with code is an example (``twilio-chatbot/inbound``), unless one
+    has the name of a part of a project (``simple-chatbot/server``): then *folder* is
+    one example. Hidden subfolders count as neither. If only they hold source code,
+    *folder* is one example. A subfolder with only config counts, or its files would
+    be in no example.
+    """
+    visible = [
+        (name, f.suffix)
+        for f in code_files
+        if not (name := f.relative_to(folder).parts[0]).startswith(".")
     ]
+    names = {name for name, _ in visible}
+    has_source = any(suffix in _SOURCE_EXTENSIONS for _, suffix in visible)
+    if not has_source or not _PROJECT_PART_DIRS.isdisjoint(names):
+        return [folder]
+    return [folder / name for name in sorted(names)]
+
+
+def _is_code_file(path: Path) -> bool:
+    """True for a file that the example ingest reads, wherever it is.
+
+    Discovery and iteration both ask this, so that a file that is never indexed
+    (a lockfile, say) cannot make its folder an example.
+    """
+    return (
+        path.suffix in _CODE_EXTENSIONS
+        and is_plain_file(path)
+        and not is_storybook_file(path)
+        and not is_lockfile(path)
+        and path.stat().st_size <= _MAX_FILE_BYTES
+    )
 
 
 def _iter_code_files(
@@ -500,24 +547,14 @@ def _iter_code_files(
 
     files: list[Path] = []
     for p in walk(directory, unlisted, skip=skip):
-        if not is_plain_file(p):
-            continue
         if any(part in _SKIP_DIRS for part in p.parts):
             continue
         if skip_root_dirs:
             first_component = p.relative_to(directory).parts[0]
             if first_component in skip_root_dirs:
                 continue
-        if p.suffix not in _CODE_EXTENSIONS:
-            continue
-        # Storybook CSF fixtures: shared with source_ingest.py's TS walk via
-        # is_storybook_file() -- see ingest_filters.py for why this can't be
-        # a check local to just one ingester.
-        if is_storybook_file(p) or is_lockfile(p):
-            continue
-        if p.stat().st_size > _MAX_FILE_BYTES:
-            continue
-        files.append(p)
+        if _is_code_file(p):
+            files.append(p)
     return files
 
 
@@ -527,18 +564,7 @@ def _iter_root_level_code_files(directory: Path, unlisted: Unlisted | None = Non
     Captures entry-point files (e.g. ``sidekick.py``, config YAMLs) that
     sit at the repo root alongside subdirectory examples.
     """
-    files: list[Path] = []
-    for p in list_dir(directory, unlisted):
-        if not is_plain_file(p):
-            continue
-        if p.suffix not in _CODE_EXTENSIONS:
-            continue
-        if is_storybook_file(p) or is_lockfile(p):
-            continue
-        if p.stat().st_size > _MAX_FILE_BYTES:
-            continue
-        files.append(p)
-    return files
+    return [p for p in list_dir(directory, unlisted) if _is_code_file(p)]
 
 
 # ---------------------------------------------------------------------------

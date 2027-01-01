@@ -310,3 +310,29 @@ def test_check_repo_reports_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert name == "git_clone"
     assert not passed
     assert message is not None and "timed out" in message
+
+
+def test_no_example_dir_missed_leaves_out_what_ingest_never_reads(tmp_path: Path) -> None:
+    """Else the drift check opens an issue for a folder that is left out on purpose."""
+    for path in ("bot/bot.py", "ui/src/a.stories.ts", "data/src/large.js", "group/one/bot.py"):
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_text("x = 1\n")
+    (tmp_path / "data/src/large.js").write_text("x" * 512_001)
+    (tmp_path / "group/.claude").mkdir()
+    (tmp_path / "group/.claude/hook.py").write_text("x = 1\n")
+
+    invariants.assert_no_example_dir_missed(tmp_path)
+
+
+def test_no_example_dir_missed_reports_a_folder_that_discovery_drops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for path in ("bot/bot.py", "group/one/bot.py", "group/two/bot.py"):
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_text("x = 1\n")
+    monkeypatch.setattr(
+        invariants, "_find_example_dirs", lambda root: [root / "bot", root / "group/one"]
+    )
+
+    with pytest.raises(AssertionError, match="group/two/bot.py"):
+        invariants.assert_no_example_dir_missed(tmp_path)

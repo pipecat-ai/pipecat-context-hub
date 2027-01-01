@@ -31,6 +31,7 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     repo_ref_is_tainted,
 )
 from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO, FrameworkVersion
+from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 from pipecat_context_hub.shared.code_chunks import (
     _chunk_by_boundaries,
     _chunk_by_lines,
@@ -39,6 +40,7 @@ from pipecat_context_hub.shared.code_chunks import (
 )
 from pipecat_context_hub.shared.config import ChunkingConfig, HubConfig, StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
+from tests.smoke.invariants import assert_no_example_dir_missed
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1536,31 +1538,74 @@ class TestGitHubRepoIngester:
         assert any("chatbot" in p for p in paths)
         assert any("storytelling" in p for p in paths)
 
-    async def test_an_example_with_code_only_in_subfolders(self, tmp_path: Path):
-        """It is indexed, with the metadata of its folder."""
+    async def _records_of(self, tmp_path: Path, files: dict[str, str]) -> dict[str, ChunkedRecord]:
+        """The record of each path, of files that are one chunk each."""
         repo_dir = _create_fake_repo(
             tmp_path / "data" / "repos",
             "test-org_test-examples",
-            {
-                "websocket/bot.py": "def run(): pass\n",
-                "twilio-chatbot/README.md": "# Twilio\n\nA phone bot.\n",
-                "twilio-chatbot/inbound/bot.py": "def inbound(): pass\n",
-            },
+            {"solo/bot.py": "x = 1\n", **files},
         )
         writer = _make_mock_writer()
         config = self._make_config(tmp_path, repos=["test-org/test-examples"])
         ingester = GitHubRepoIngester(config, writer)
-
         with patch.object(
             ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, "a" * 40, None)
         ):
             result = await ingester.ingest()
-
         assert result.errors == []
-        records: list[ChunkedRecord] = writer.upsert.call_args[0][0]
-        [record] = [r for r in records if r.path == "twilio-chatbot/inbound/bot.py"]
-        assert "twilio" in record.metadata["capability_tags"]
-        assert record.metadata["readme_content"].startswith("# Twilio")
+        return {r.path: r for r in writer.upsert.call_args[0][0]}
+
+    async def test_an_example_in_a_group_has_metadata_of_its_own(self, tmp_path: Path):
+        """Frozen from pipecat-examples: as one example, all of open-telemetry was "cloud",
+        because one of its seven bots imports google."""
+        records = await self._records_of(
+            tmp_path,
+            {
+                "twilio-chatbot/README.md": "# Twilio\n\nA phone bot with Daily.\n",
+                "twilio-chatbot/inbound/bot.py": "def inbound(): pass\n",
+                "twilio-chatbot/outbound/bot.py": "def outbound(): pass\n",
+                "twilio-chatbot/outbound/README.md": "# Outbound\n\nIt calls you.\n",
+                "open-telemetry/arize/bot.py": "from pipecat.services.google import G\n",
+                "open-telemetry/jaeger/bot.py": "from pipecat.services.openai import O\n",
+            },
+        )
+
+        inbound = records["twilio-chatbot/inbound/bot.py"].metadata
+        outbound = records["twilio-chatbot/outbound/bot.py"].metadata
+        assert "twilio" in inbound["capability_tags"] and "twilio" in outbound["capability_tags"]
+        assert "daily" not in inbound["capability_tags"]  # The README of the group says it.
+        assert inbound["readme_content"].startswith("# Twilio")
+        assert outbound["readme_content"].startswith("# Outbound")
+        assert inbound["key_files"] == ["bot.py"]
+        assert records["open-telemetry/arize/bot.py"].metadata["execution_mode"] == "cloud"
+        assert records["open-telemetry/jaeger/bot.py"].metadata["execution_mode"] == "local"
+
+    async def test_equal_files_of_two_examples_in_a_group_are_both_indexed(self, tmp_path: Path):
+        """Frozen from pipecat-examples: p2p-webrtc/voice-agent had no code in the index."""
+        records = await self._records_of(
+            tmp_path,
+            {
+                "p2p-webrtc/docker/bot.py": "def run(): pass\n",
+                "p2p-webrtc/voice-agent/bot.py": "def run(): pass\n",
+            },
+        )
+
+        assert {"p2p-webrtc/docker/bot.py", "p2p-webrtc/voice-agent/bot.py"} <= set(records)
+
+    async def test_one_example_in_the_folders_of_its_parts(self, tmp_path: Path):
+        records = await self._records_of(
+            tmp_path,
+            {
+                "simple-chatbot/README.md": "# Simple\n\nA bot and its client.\n",
+                "simple-chatbot/server/bot.py": "from pipecat.services.openai import O\n",
+                "simple-chatbot/client/src/app.ts": "export const x = 1;\n",
+            },
+        )
+
+        client = records["simple-chatbot/client/src/app.ts"].metadata
+        assert "openai" in client["capability_tags"]
+        assert client["readme_content"].startswith("# Simple")
+        assert client["key_files"] == ["README.md", "server/bot.py"]
 
     async def test_a_nul_is_a_space_before_the_code_is_cut(self, tmp_path: Path):
         """Postgres stores a space for it. "def" and a space start a function, "def" and NUL
@@ -1639,40 +1684,79 @@ class TestDiscoverRootLevelExamples:
         assert result == [bot]
         assert tmp_path not in result
 
-    def test_finds_examples_whose_code_is_in_subfolders(self, tmp_path: Path):
-        """The layout of pipecat-examples: most folders have only a README at their top."""
-        for path in [
-            "websocket/bot.py",
-            "twilio-chatbot/inbound/bot.py",
-            "simple-chatbot/client/web/src/app.ts",
-        ]:
-            (tmp_path / path).parent.mkdir(parents=True)
-            (tmp_path / path).write_text("pass")
 
-        result = _discover_root_level_examples(tmp_path)
-        assert {r.name for r in result} == {"websocket", "twilio-chatbot", "simple-chatbot"}
+def _lay_out(root: Path, paths: list[str]) -> None:
+    for path in paths:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("{}")
 
-    def test_nested_config_data_and_skipped_folders_are_no_examples(self, tmp_path: Path):
-        for path in [
-            "bot/bot.py",
-            "spec/2.5.0/rtvi.json",
-            "prompts/default/config.yaml",
-            "client/node_modules/pkg/index.js",
-            "scripts/release/run.py",
-            "images/icons/logo.png",
-        ]:
-            (tmp_path / path).parent.mkdir(parents=True)
-            (tmp_path / path).write_text("{}")
 
-        assert _discover_root_level_examples(tmp_path) == [tmp_path / "bot"]
+class TestRootLevelLayouts:
+    """Every layout of a folder at the root of a repo without ``examples/``."""
 
-    def test_nested_code_alone_keeps_the_root_fallback(self, tmp_path: Path):
-        """Else ``src/`` would leave the index as soon as another folder has nested code."""
-        for path in ["src/pkg/main.py", "clients/web/app.ts"]:
-            (tmp_path / path).parent.mkdir(parents=True)
-            (tmp_path / path).write_text("pass")
+    # The paths in the folder "x", and the examples they make beside another example.
+    LAYOUTS: dict[str, tuple[list[str], list[str]]] = {
+        "direct code": (["bot.py"], ["x"]),
+        "direct config": (["pyproject.toml"], ["x"]),
+        "direct code and nested": (["bot.py", "one/bot.py", "two/bot.py"], ["x"]),
+        "group": (["README.md", "one/bot.py", "two/deep/app.ts"], ["x/one", "x/two"]),
+        "group of one": (["one/bot.py"], ["x/one"]),
+        "group with a config-only child": (["one/bot.py", "two/a.yaml"], ["x/one", "x/two"]),
+        "group with a child without code": (["one/bot.py", "images/a.png"], ["x/one"]),
+        "group with a lockfile": (["package-lock.json", "one/bot.py"], ["x/one"]),
+        "group with a skipped child": (["one/bot.py", "node_modules/p/i.js"], ["x/one"]),
+        "group with a hidden child": (["one/bot.py", ".claude/h.py"], ["x/one"]),
+        **{
+            f"part {part}": ([f"{part}/main.py", "other/main.py"], ["x"])
+            for part in ("client", "server", "frontend", "backend")
+            + ("src", "lib", "tests", "docs", "scripts")
+        },
+        "part with only config": (["client/package.json", "bot/bot.py"], ["x"]),
+        "part without code": (["docs/a.md", "one/bot.py"], ["x/one"]),
+        "part one level further down": (["one/server/bot.py"], ["x/one"]),
+        "hidden only": ([".claude/h.py"], ["x"]),
+        "hidden source and a config-only child": ([".claude/h.py", "one/a.yaml"], ["x"]),
+        "nested config only": (["spec/2.5.0/a.json", "prompts/a.yaml"], []),
+        "lockfile only": (["package-lock.json"], []),
+        "nested lockfile only": (["one/pnpm-lock.yaml"], []),
+        "storybook only": (["a.stories.ts"], []),
+        "too large only": (["large.js"], []),
+        "skipped folders only": (["node_modules/p/i.js", "dist/i.js"], []),
+        "no code": (["README.md", "images/a.png"], []),
+    }
 
-        assert _discover_root_level_examples(tmp_path) == [tmp_path]
+    @pytest.mark.parametrize("beside_an_example", [True, False])
+    @pytest.mark.parametrize("layout", LAYOUTS)
+    def test_discovery_and_taxonomy(self, tmp_path: Path, layout: str, beside_an_example: bool):
+        paths, examples = self.LAYOUTS[layout]
+        junk = ["src/p/m.py", "tests/t.py", "docs/conf.py", "scripts/s.py", ".github/w.yml"]
+        _lay_out(tmp_path, [f"x/{path}" for path in paths] + junk)
+        if "large.js" in paths:
+            (tmp_path / "x/large.js").write_text("x" * 512_001)
+        if beside_an_example:
+            _lay_out(tmp_path, ["bot/bot.py"])
+            expected = ["bot", *examples]
+        else:
+            # Only a folder with direct code ends the fallback to the repo root.
+            expected = ["x"] if layout.startswith("direct") else ["."]
+
+        found = [d.relative_to(tmp_path).as_posix() for d in _find_example_dirs(tmp_path)]
+        entries = TaxonomyBuilder().build_from_directory(tmp_path)
+
+        assert found == expected
+        assert [e.path for e in entries] == [path for path in expected if path != "."]
+        assert len({e.example_id for e in entries}) == len(entries)
+        assert_no_example_dir_missed(tmp_path)
+
+    @pytest.mark.parametrize("name", ["package-lock.json", "a.stories.ts", "large.js"])
+    def test_a_file_that_is_never_indexed_makes_no_example_under_examples(
+        self, tmp_path: Path, name: str
+    ):
+        _lay_out(tmp_path, [f"examples/{name}", f"examples/topic/{name}", "examples/topic/a/b.py"])
+        for path in tmp_path.rglob("large.js"):
+            path.write_text("x" * 512_001)
+
+        assert _find_example_dirs(tmp_path) == [tmp_path / "examples/topic/a"]
 
 
 # ---------------------------------------------------------------------------

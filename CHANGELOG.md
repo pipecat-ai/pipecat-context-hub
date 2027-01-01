@@ -17,13 +17,19 @@ This changelog retains repository and Context Hub package history.
   the folders with a code file directly in them counted as examples. 26 of the 41 folders of
   `pipecat-ai/pipecat-examples` keep their code in subfolders, so `simple-chatbot`,
   `twilio-chatbot`, `phone-chatbot` and others were missing from `search_examples`. They are indexed
-  now. **Run `pipecat-context-hub refresh --force` once after upgrading**: without it, a repo with no
-  new commits is skipped and its missing folders stay missing.
+  now. A folder that only groups examples is split, so each of them has its own tags,
+  `execution_mode` and README: `twilio-chatbot/inbound` is one example, and `simple-chatbot`, with
+  its `client` and `server`, is one too. **Run `pipecat-context-hub refresh --force` once after
+  upgrading**: without it, a repo with no new commits is skipped and its missing folders stay
+  missing.
 
 ### Changed
 - **Lockfiles are no longer indexed as examples** (`package-lock.json`, `npm-shrinkwrap.json`,
   `pnpm-lock.yaml`). They are generated, and with the folders above they would have been more than
-  half of the chunks of `pipecat-examples`.
+  half of the chunks of `pipecat-examples`. A lockfile alone does not make its folder an
+  example.
+- **`key_files` names files in subfolders** when an example has no Python file directly in its
+  folder, as paths relative to that folder (`server/bot.py`), at most 20.
 
 ## [0.11.0] - 2026-12-31
 

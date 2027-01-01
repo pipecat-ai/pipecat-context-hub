@@ -765,8 +765,13 @@ the indexed pipecat version; re-verify against the current registry if they drif
     `uv run pipecat-context-hub search-examples "twilio inbound call" --repo pipecat-ai/pipecat-examples`
     and `search-examples "simple chatbot client and server" --repo pipecat-ai/pipecat-examples`.
     Expect hits under `twilio-chatbot/` and `simple-chatbot/`. Both folders were missing from the
-    index, as were 24 others of the 41, because no code file sits directly in them. Offline
-    counterpart: `assert_no_example_dir_missed` in `tests/smoke/invariants.py`.
+    index, as were 24 others of the 41, because no code file sits directly in them.
+    `twilio-chatbot/inbound` and `twilio-chatbot/outbound` are examples of their own, and
+    `simple-chatbot` is one: its `key_files` name `server/` files. Then
+    `search-examples "tracing" --repo pipecat-ai/pipecat-examples --execution-mode local` must
+    find examples under `open-telemetry/`, and `p2p-webrtc/voice-agent/bot.py` must be indexed.
+    Offline counterparts: `assert_no_example_dir_missed` in `tests/smoke/invariants.py` and
+    `TestRootLevelLayouts` in `tests/unit/test_github_ingest.py`.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.

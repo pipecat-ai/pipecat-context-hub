@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from pipecat_context_hub.services.ingest.taxonomy import (
+    _find_key_files,
     TaxonomyBuilder,
     _dedup_tags,
     _extract_summary_from_readme,
@@ -1127,8 +1128,6 @@ def test_no_junk_entries_from_repo_root(tmp_path: Path):
     yield exactly one entry for ``examples/foo`` and zero entries for the
     non-example root siblings.
     """
-    # Packaged-project markers: src/ + pyproject.toml trigger
-    # require_example_markers=True in the fallback.
     (tmp_path / "pyproject.toml").write_text("[project]\nname = 'pkg'\n")
 
     src = tmp_path / "src" / "pkg"
@@ -1167,95 +1166,103 @@ def test_no_junk_entries_from_repo_root(tmp_path: Path):
         assert junk not in paths, f"Fallback emitted junk entry for {junk!r}; paths={sorted(paths)}"
 
 
-class TestBuildFromExamplesRepoExampleMarkers:
-    """Phase 2: ``build_from_examples_repo(require_example_markers=...)``.
+@pytest.mark.parametrize("packaged", [True, False])
+def test_examples_repo_has_no_junk_entries(tmp_path: Path, packaged: bool):
+    """Folders that discovery leaves out have no entry, in a packaged project or not."""
+    junk = ("src", "tests", "docs", "scripts", ".github", ".claude")
+    for name in ("real-example", *junk):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "main.py").write_text("x = 1\n")
+    if packaged:
+        (tmp_path / "pyproject.toml").write_text("[project]\nname = 'pkg'\n")
 
-    When ``require_example_markers=True``, well-known non-example root dirs
-    (``src``, ``tests``, ``docs``, ``scripts``, ``dashboard``, ``.github``,
-    ``.claude``) are skipped in addition to the existing hidden/pycache
-    rules. Default (``False``) preserves backward compatibility — those
-    dirs are **not** skipped.
-    """
-
-    @pytest.fixture
-    def repo_with_non_example_siblings(self, tmp_path: Path) -> Path:
-        """Root containing a real example plus many junk sibling dirs."""
-        root = tmp_path / "packaged-repo"
-        root.mkdir()
-
-        # Real example sibling
-        real = root / "real-example"
-        real.mkdir()
-        (real / "main.py").write_text("from pipecat.services.openai import OpenAILLMService\n")
-        (real / "README.md").write_text("# Real\n\nReal example.\n")
-
-        # Non-example sibling dirs that Phase 2 should skip when
-        # ``require_example_markers=True``.
-        for junk in ("src", "tests", "docs", "scripts", "dashboard"):
-            d = root / junk
-            d.mkdir()
-            (d / "placeholder.py").write_text("# placeholder\n")
-
-        # Dotdir non-example siblings — already skipped by the existing
-        # ``.*`` rule, but we want them to stay skipped under the new
-        # ``require_example_markers=True`` path too.
-        for dotdir in (".github", ".claude"):
-            d = root / dotdir
-            d.mkdir()
-            (d / "placeholder.yml").write_text("x: 1\n")
-
-        return root
-
-    def test_require_example_markers_true_skips_packaged_project_dirs(
-        self, repo_with_non_example_siblings: Path
+    for build in (
+        TaxonomyBuilder().build_from_examples_repo,
+        TaxonomyBuilder().build_from_directory,
     ):
-        builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(
-            repo_with_non_example_siblings,
-            repo="org/packaged-repo",
-            require_example_markers=True,
+        assert [e.path for e in build(tmp_path)] == ["real-example"]
+
+
+def test_examples_repo_root_fallback_has_no_entries(tmp_path: Path):
+    """The ingester indexes the root as one example, so an entry for a folder is junk."""
+    for path in ("src/pkg/main.py", "clients/web/app.ts", "tests/unit/test_a.py"):
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_text("x = 1\n")
+
+    assert TaxonomyBuilder().build_from_directory(tmp_path) == []
+
+
+class TestExampleInAGroup:
+    def _entries(self, root: Path, files: dict[str, str]) -> dict[str, TaxonomyEntry]:
+        for path, text in {"solo/bot.py": "x = 1\n", **files}.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        return {e.path: e for e in TaxonomyBuilder().build_from_directory(root)}
+
+    def test_readme_and_summary_of_the_group_stand_in(self, tmp_path: Path):
+        entries = self._entries(
+            tmp_path,
+            {
+                "twilio-chatbot/README.md": "# Twilio\n\nPhone bots on LiveKit.\n",
+                "twilio-chatbot/inbound/bot.py": "x = 1\n",
+                "twilio-chatbot/outbound/bot.py": "x = 1\n",
+                "twilio-chatbot/outbound/README.md": "# Out\n\nIt calls you.\n",
+            },
         )
-        ids = {e.example_id for e in entries}
-        paths = {e.path for e in entries}
 
-        # Real example still emitted.
-        assert "example-real-example" in ids
+        inbound = entries["twilio-chatbot/inbound"]
+        outbound = entries["twilio-chatbot/outbound"]
+        assert inbound.summary == "Phone bots on LiveKit."
+        assert outbound.summary == "It calls you."
+        for entry in (inbound, outbound):
+            assert {t.name for t in entry.capabilities} == {"twilio", "chatbot"}
 
-        # Well-known non-example dirs are skipped.
-        for junk in ("src", "tests", "docs", "scripts", "dashboard", ".github", ".claude"):
-            assert f"example-{junk}" not in ids, (
-                f"{junk!r} must be skipped with require_example_markers=True"
-            )
-            assert junk not in paths
+    def test_a_group_without_a_readme(self, tmp_path: Path):
+        entries = self._entries(tmp_path, {"moq/agent-server/bot.py": "x = 1\n"})
+        entry = entries["moq/agent-server"]
+        assert (entry.readme_content, entry.summary) == (None, "")
 
-    def test_require_example_markers_default_keeps_backward_compat(
-        self, repo_with_non_example_siblings: Path
-    ):
-        """Default ``require_example_markers=False`` must NOT skip the new
-        list — backward compat with existing ``pipecat-examples`` callers.
-        """
-        builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(
-            repo_with_non_example_siblings,
-            repo="org/packaged-repo",
+
+class TestKeyFiles:
+    @staticmethod
+    def _lay_out(root: Path, *paths: str) -> None:
+        for path in paths:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text("x = 1\n")
+
+    def test_direct_python_files_are_enough(self, tmp_path: Path):
+        self._lay_out(tmp_path, "b.py", "README.md", "a.py", "app.ts", "sub/c.py")
+        assert _find_key_files(tmp_path) == ["README.md", "a.py", "b.py"]
+
+    def test_nested_files_the_shallowest_first(self, tmp_path: Path):
+        self._lay_out(
+            tmp_path,
+            "README.md",
+            "a/deep/z.py",
+            "server/bot.py",
+            "server/requirements.txt",
+            "client/README.md",
+            "client/app.ts",
+            "node_modules/p/i.py",
+            ".claude/h.py",
+            "server/venv/v.py",
         )
-        ids = {e.example_id for e in entries}
+        assert _find_key_files(tmp_path) == [
+            "README.md",
+            "client/README.md",
+            "server/bot.py",
+            "server/requirements.txt",
+            "a/deep/z.py",
+        ]
 
-        # Real example still emitted.
-        assert "example-real-example" in ids
+    def test_at_most_twenty(self, tmp_path: Path):
+        self._lay_out(tmp_path, *(f"a/{i:02}.py" for i in range(30)), "z.txt", "z/0.py")
+        assert _find_key_files(tmp_path) == [f"a/{i:02}.py" for i in range(20)]
 
-        # The non-dotdir siblings are treated as examples by default
-        # (backward-compatible behaviour).
-        for junk in ("src", "tests", "docs", "scripts", "dashboard"):
-            assert f"example-{junk}" in ids, (
-                f"Default (require_example_markers=False) must not skip "
-                f"{junk!r} — backward compat broken"
-            )
-
-        # Dotdirs remain skipped by the pre-existing rule regardless of the
-        # new flag.
-        assert "example-.github" not in ids
-        assert "example-.claude" not in ids
+    def test_the_repo_root_lists_only_its_own_files(self, tmp_path: Path):
+        self._lay_out(tmp_path, "README.md", "src/pkg/main.py")
+        entry = TaxonomyBuilder().build_entry_for_repo_root(tmp_path)
+        assert entry.key_files == ["README.md"]
 
 
 class TestTaxonomyEntryRoundTrip:

@@ -14,8 +14,8 @@ Part of the [Pipecat Context Hub documentation](README.md). For terminal usage, 
 | `get_hub_status` | Index health, reranker runtime state, record counts, framework version, commit SHAs, repo coverage (`indexed_repos`, `configured_no_records`, `catalog_groups_not_indexed`) |
 
 `get_example` returns one file, the one of the hit; `metadata.key_files` names others of the
-example. In `files[0].content` a NUL character of the file is a space, and `files[0].scope` says what
-it holds:
+example, as paths relative to its folder. In `files[0].content` a NUL character of the file is a
+space, and `files[0].scope` says what it holds:
 
 - `full_file`: the whole file.
 - `excerpt`: lines `line_start` to `line_end` of `total_lines`. An answer has at most 50,000

@@ -12,7 +12,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from pipecat_context_hub.services.ingest.github_ingest import _discover_under_examples
+from pipecat_context_hub.services.ingest.github_ingest import (
+    _SKIP_DIRS,
+    _discover_root_level_examples,
+    _discover_under_examples,
+)
 from pipecat_context_hub.services.ingest.ingest_filters import (
     Unlisted,
     is_plain_dir,
@@ -125,6 +129,9 @@ _DIR_TAG_MAP: dict[str, str] = {
     "chatbot": "chatbot",
     "storytelling": "storytelling",
 }
+
+# An example can have hundreds of nested files, and each of its chunks carries this list.
+_MAX_NESTED_KEY_FILES = 20
 
 # Regex to detect a numbered foundational directory like "07-interruptible".
 _FOUNDATIONAL_DIR_RE = re.compile(r"^\d{2,}-")
@@ -260,15 +267,34 @@ def _extract_summary_from_readme(readme_text: str) -> str:
     return summary
 
 
-def _find_key_files(example_dir: Path, unlisted: Unlisted | None = None) -> list[str]:
-    """Return list of notable files in an example directory."""
-    key_files: list[str] = []
-    for p in list_dir(example_dir, unlisted):
-        if is_plain_file(p):
-            name = p.name
-            if name.endswith(".py") or name == "README.md" or name == "requirements.txt":
-                key_files.append(name)
-    return key_files
+def _is_key_file(path: Path) -> bool:
+    return (path.suffix == ".py" or path.name in ("README.md", "requirements.txt")) and (
+        is_plain_file(path)
+    )
+
+
+def _find_key_files(
+    example_dir: Path, unlisted: Unlisted | None = None, *, nested: bool = True
+) -> list[str]:
+    """The notable files of an example, as POSIX paths relative to *example_dir*.
+
+    These are the files directly in it. If no Python file is among them and *nested*
+    is set, those in its subfolders follow, the shallowest first.
+    """
+    direct = [p for p in list_dir(example_dir, unlisted) if _is_key_file(p)]
+    if not nested or any(p.suffix == ".py" for p in direct):
+        return [p.name for p in direct]
+
+    def skip(entered: Path) -> bool:
+        return entered.name in _SKIP_DIRS or entered.name.startswith(".")
+
+    found = [
+        p.relative_to(example_dir)
+        for p in walk(example_dir, unlisted, skip=skip)
+        if _is_key_file(p)
+    ]
+    found.sort(key=lambda p: (len(p.parts), p.as_posix()))
+    return [p.as_posix() for p in found[:_MAX_NESTED_KEY_FILES]]
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +315,8 @@ class TaxonomyBuilder:
       an entry; ``foundational_class`` stays ``None``. Capability tags are
       derived from the topic dir name (see ``_TOPIC_TAG_OVERRIDES``).
     - **pipecat-examples** (contains project-level examples):
-      each top-level subdirectory becomes an entry with capability tags.
+      each top-level subdirectory becomes an entry with capability tags, or,
+      if it only groups examples, each of its own subdirectories does.
     """
 
     def __init__(self, unlisted: Unlisted | None = None) -> None:
@@ -353,6 +380,7 @@ class TaxonomyBuilder:
             root,
             repo=repo,
             commit_sha=commit_sha,
+            nested_key_files=False,
         )
         entry = entry.model_copy(update={"path": "."})
         self._entries.append(entry)
@@ -364,49 +392,33 @@ class TaxonomyBuilder:
         *,
         repo: str = "pipecat-ai/pipecat-examples",
         commit_sha: str | None = None,
-        require_example_markers: bool = False,
     ) -> list[TaxonomyEntry]:
         """Scan a pipecat-examples repo root and produce entries.
+
+        ``github_ingest._discover_root_level_examples`` names the examples, so
+        that each one it returns has an entry. Of its fallback, the repo root
+        itself, there is no entry here: see ``build_entry_for_repo_root``.
 
         Args:
             root: Path to the repo root directory.
             repo: GitHub repo slug.
             commit_sha: Optional commit SHA for provenance.
-            require_example_markers: When ``True``, skip well-known
-                non-example root dirs (``src``, ``tests``, ``docs``,
-                ``scripts``, ``dashboard``, ``.github``, ``.claude``) in
-                addition to the baseline ``.*``/``__pycache__``/
-                ``node_modules`` filters. Used by ``build_from_directory``
-                when falling back at the root of a packaged project
-                (i.e. a repo that also contains ``src/`` or
-                ``pyproject.toml``) to avoid emitting junk taxonomy
-                entries for source/test/doc trees.
 
         Returns:
-            List of TaxonomyEntry objects, one per subdirectory.
+            List of TaxonomyEntry objects, one per example.
         """
-        entries: list[TaxonomyEntry] = []
         if not is_plain_dir(root):
-            return entries
-        packaged_project_skip = {
-            "src",
-            "tests",
-            "docs",
-            "scripts",
-            "dashboard",
-            ".github",
-            ".claude",
-        }
-        for child in list_dir(root, self._unlisted):
-            if not is_plain_dir(child):
-                continue
-            # Skip hidden dirs and common non-example dirs
-            if child.name.startswith(".") or child.name in ("__pycache__", "node_modules"):
-                continue
-            if require_example_markers and child.name in packaged_project_skip:
-                continue
-            entry = self._build_entry_for_example(child, repo=repo, commit_sha=commit_sha)
-            entries.append(entry)
+            return []
+        entries = [
+            self._build_entry_for_example(
+                ex_dir,
+                repo=repo,
+                commit_sha=commit_sha,
+                group=ex_dir.parent if ex_dir.parent != root else None,
+            )
+            for ex_dir in _discover_root_level_examples(root, self._unlisted)
+            if ex_dir != root
+        ]
         self._entries.extend(entries)
         return entries
 
@@ -459,8 +471,8 @@ class TaxonomyBuilder:
            treated as absent) with any real subdirs, treat as a pure
            topic-based layout (current pipecat main).
         3. Else fall back to ``build_from_examples_repo(root)`` for the
-           ``pipecat-examples`` layout where top-level dirs are each an
-           independent example.
+           ``pipecat-examples`` layout where each top-level dir is an
+           example or a group of them.
 
         Args:
             root: Path to the repo root.
@@ -498,17 +510,7 @@ class TaxonomyBuilder:
             is_plain_dir(p) for p in list_dir(examples_dir, self._unlisted)
         ):
             return self.build_from_topic_dirs(examples_dir, repo=repo, commit_sha=commit_sha)
-        # Root-level fallback (``pipecat-examples`` layout). When the repo
-        # root also looks like a packaged project (contains ``src/`` or
-        # ``pyproject.toml``), require_example_markers=True keeps junk
-        # entries for ``src``/``tests``/``docs``/etc. out of the taxonomy.
-        require_markers = is_plain_dir(root / "src") or is_plain_file(root / "pyproject.toml")
-        return self.build_from_examples_repo(
-            root,
-            repo=repo,
-            commit_sha=commit_sha,
-            require_example_markers=require_markers,
-        )
+        return self.build_from_examples_repo(root, repo=repo, commit_sha=commit_sha)
 
     @property
     def entries(self) -> list[TaxonomyEntry]:
@@ -725,7 +727,8 @@ class TaxonomyBuilder:
         *,
         repo: str,
         commit_sha: str | None,
-        path_prefix: str = "",
+        group: Path | None = None,
+        nested_key_files: bool = True,
     ) -> TaxonomyEntry:
         """Build a TaxonomyEntry for an example subdirectory.
 
@@ -733,16 +736,17 @@ class TaxonomyBuilder:
             example_dir: The example directory to scan.
             repo: GitHub repo slug.
             commit_sha: Optional commit SHA for provenance.
-            path_prefix: Optional prefix for the entry path (e.g. ``"examples"``
-                for dirs under ``examples/`` in mixed-layout repos).  When empty,
-                the path is just the directory name.
+            group: The root-level folder that holds this example and its siblings.
+                Its name gives tags too, and its README stands in for a missing one.
+                That README gives no tags, because it describes the siblings as well.
+            nested_key_files: See ``nested`` of ``_find_key_files``.
         """
         dirname = example_dir.name
-        example_id = f"example-{dirname}"
-        rel_path = f"{path_prefix}/{dirname}" if path_prefix else dirname
+        rel_path = f"{group.name}/{dirname}" if group else dirname
+        example_id = f"example-{rel_path.replace('/', '-')}"
 
         tags: list[CapabilityTag] = []
-        tags.extend(_infer_tags_from_directory_name(dirname))
+        tags.extend(_infer_tags_from_directory_name(rel_path))
 
         readme_content: str | None = None
         summary = ""
@@ -751,6 +755,9 @@ class TaxonomyBuilder:
             readme_content = read_file(readme_path, self._unlisted)
         if readme_content is not None:
             tags.extend(_infer_tags_from_readme(readme_content))
+        elif group is not None and is_plain_file(group / "README.md"):
+            readme_content = read_file(group / "README.md", self._unlisted)
+        if readme_content is not None:
             summary = _extract_summary_from_readme(readme_content)
 
         # Scan Python files (including subdirectories) for code-level tags
@@ -764,7 +771,7 @@ class TaxonomyBuilder:
             path=rel_path,
             foundational_class=None,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(example_dir, self._unlisted),
+            key_files=_find_key_files(example_dir, self._unlisted, nested=nested_key_files),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,
