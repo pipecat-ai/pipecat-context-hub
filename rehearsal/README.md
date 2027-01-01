@@ -17,25 +17,34 @@ Each hub answers for one version and needs up to 1 GB of memory.
 ## Prepare
 
 Install HAProxy and Postgres 18 with pgvector, then make a database of its own for this.
-On macOS:
+On macOS (the steps for Linux are the same, except where noted below):
 
 ```bash
 brew install haproxy postgresql@18 pgvector
 W=~/.pipecat-context-hub-rehearsal && mkdir -p $W
 PG=$(brew --prefix postgresql@18)/bin
-export LC_ALL=en_US.UTF-8   # Postgres doesn't start on macOS without a locale
-$PG/initdb -D $W/pg -U hub --auth=trust
-$PG/pg_ctl -D $W/pg -l $W/pg.log -o "-p 5418 -c listen_addresses=127.0.0.1" start
-$PG/createdb -h 127.0.0.1 -p 5418 -U hub hub
+export LC_ALL=en_US.UTF-8
+(umask 077 && openssl rand -hex 24 > $W/password)
+$PG/initdb -D $W/pg -U hub --auth=scram-sha-256 --pwfile=$W/password
+$PG/pg_ctl -D $W/pg -l $W/pg.log -o "-p 5418 -c listen_addresses=127.0.0.1 -c unix_socket_directories=" start
+PGPASSWORD=$(cat $W/password) $PG/createdb -h 127.0.0.1 -p 5418 -U hub hub
 ```
 
-It has no password, so every user of this machine can open it. Keep only public data there.
+Postgres doesn't start on macOS without a locale, hence `LC_ALL`.
+
+The password matters: `hub` is the superuser of this Postgres, and a superuser can run
+commands as you. Only you can read the password file.
+
+On Linux, install `haproxy`, and Postgres 18 and pgvector from your distribution or from the
+[PostgreSQL repositories](https://www.postgresql.org/download/linux/). On Debian and Ubuntu
+the packages are `postgresql-18` and `postgresql-18-pgvector`, and `PG` is
+`/usr/lib/postgresql/18/bin`. Skip `LC_ALL`. We have run these steps on macOS only.
 
 Then build the versions, one after the other. Each takes 10 to 20 minutes. The docs commit
 is the one that 1.18 was released with.
 
 ```bash
-export PIPECAT_HUB_DATABASE_URL=postgresql://hub@127.0.0.1:5418/hub
+export PIPECAT_HUB_DATABASE_URL="postgresql://hub:$(cat ~/.pipecat-context-hub-rehearsal/password)@127.0.0.1:5418/hub"
 export PIPECAT_HUB_DATA_DIR=$W/clones
 uv sync --extra postgres
 uv run --extra postgres pipecat-context-hub builds create --version 1.19
@@ -45,20 +54,29 @@ uv run --extra postgres pipecat-context-hub builds create --version head
 
 ## Run it
 
-Both commands need `PIPECAT_HUB_DATABASE_URL`, so export it in the second terminal too.
+Start the setup. Ctrl-C stops everything except Postgres.
 
 ```bash
-uv run --extra postgres rehearsal/rehearse.py up      # Ctrl-C stops everything except Postgres
-uv run --extra postgres rehearsal/rehearse.py check   # in a second terminal
+uv run --extra postgres rehearsal/rehearse.py up
+```
+
+Then use it from a second terminal. `check` needs `PIPECAT_HUB_DATABASE_URL` too, so run
+that `export` line there first.
+
+```bash
+uv run --extra postgres rehearsal/rehearse.py check
 claude mcp add --transport http hub-rehearsal http://127.0.0.1:8080/latest/mcp
 ```
 
-`up` uses `PIPECAT_HUB_DATABASE_URL` and ignores your other `PIPECAT_HUB_*` settings. It
-restarts a hub that exits, and doesn't start if one of its ports is in use. Closing its
-terminal stops everything, as Ctrl-C does. Logs are in `rehearsal/.run/`. `check` compares
-each address with the version list in the database, then stops one of the two `/latest`
-hubs under load: first as described below, then by force. Don't run it while someone uses
-the setup.
+`up` uses `PIPECAT_HUB_DATABASE_URL` and ignores your other `PIPECAT_HUB_*` settings, the
+data dir too. It restarts a hub 5 seconds after it exits, and doesn't start if one of its
+ports is in use. Closing its terminal stops everything, as Ctrl-C does. Logs and process ids
+are in `rehearsal/.run/`. To put them elsewhere, give `--run-dir DIR` to both commands, with
+the same short path: HAProxy's socket is there too, and the system limits its length.
+
+`check` compares each hub and each address with the version list in the database, then stops
+one of the two `/latest` hubs under load: first as described below, then by force. Don't run
+it while someone uses the setup.
 
 HAProxy's view of each hub is at <http://127.0.0.1:8404/>, and its Prometheus metrics at
 `/metrics` there.
@@ -66,9 +84,10 @@ HAProxy's view of each hub is at <http://127.0.0.1:8404/>, and its Prometheus me
 ## Stopping a hub
 
 **Take a hub out of the load balancer before stopping it.** A hub that only gets SIGTERM
-finishes its running searches, but the proxy can still send one on an open connection while
-the hub closes, and that search fails. `check` shows the order that loses none: drain, wait
-for its searches to end, stop.
+exits within 8 seconds (`PIPECAT_HUB_SHUTDOWN_WAIT_SECS`), and a search that needs longer is
+cut off. The proxy can also still send it a search on an open connection while it closes, and
+that search fails. `check` shows the order that loses none: drain, wait for its searches to
+end, stop.
 
 HAProxy tries another hub when it can't connect to the first. It never resends a request
 that a hub has received.
