@@ -6,6 +6,8 @@ import importlib.util
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 from pathlib import Path
 from types import ModuleType
@@ -49,12 +51,44 @@ def test_the_404_answer_names_every_address() -> None:
     assert set(re.findall(r"/[\w.]+/mcp", answer)) == _map().keys()
 
 
+def test_up_refuses_a_port_in_use(
+    rehearse: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A hub left from an earlier run must not answer for the new one."""
+    monkeypatch.setattr(shutil, "which", lambda _name: "haproxy")
+    monkeypatch.setattr(rehearse, "PROXY_PORTS", ())
+    with socket.create_server(("127.0.0.1", 0)) as leftover:
+        port = leftover.getsockname()[1]
+        monkeypatch.setattr(rehearse, "HUBS", (("hub_latest/a", "latest", port),))
+        with pytest.raises(SystemExit, match=f"in use: port {port}"):
+            rehearse.up(tmp_path / "run")
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX signals")
+def test_a_closed_terminal_stops_everything_and_only_once(rehearse: ModuleType) -> None:
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    before = {sig: signal.getsignal(sig) for sig in signals}
+    try:
+        for sig in signals:
+            signal.signal(sig, signal.SIG_DFL)
+        rehearse.stop_on_signals()
+        with pytest.raises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGHUP)
+        for sig in signals:  # none of these may interrupt the cleanup
+            signal.raise_signal(sig)
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+
+
 @pytest.mark.skipif(shutil.which("haproxy") is None, reason="haproxy is not installed")
-def test_haproxy_accepts_the_settings(tmp_path: Path) -> None:
+def test_haproxy_accepts_the_settings() -> None:
     result = subprocess.run(
         ["haproxy", "-c", "-f", "haproxy.cfg"],
         cwd=REHEARSAL,
-        env={**os.environ, "REHEARSAL_RUN_DIR": str(tmp_path)},
+        # Not tmp_path: on macOS it is longer than HAProxy allows for a socket.
+        env={**os.environ, "REHEARSAL_RUN_DIR": "/tmp"},
         capture_output=True,
         text=True,
     )

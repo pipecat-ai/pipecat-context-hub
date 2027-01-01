@@ -1,6 +1,7 @@
-"""Run the global hub's first hop on one machine: HAProxy in front of several hubs.
+"""Run several hubs behind HAProxy on one machine.
 
 up      start the hubs and HAProxy, restart a hub that exits, stop all on Ctrl-C
+        or when the terminal closes
 check   test the running setup: routing, versions, and losing a hub under load
 
 See README.md in this directory.
@@ -40,6 +41,7 @@ HUBS = (
 )
 ROUTES = {"/latest/mcp": "latest", "/head/mcp": "head", "/1.19/mcp": "1.19", "/1.18/mcp": "1.18"}
 DATABASE_URL_ENV = "PIPECAT_HUB_DATABASE_URL"
+PROXY_PORTS = (8080, 8404)
 # A class that Pipecat 1.19 added.
 NEW_IN_1_19 = "S3RecordingStorage"
 START_SECS = 120
@@ -179,20 +181,55 @@ def stop_all(processes: list[subprocess.Popen[bytes]]) -> None:
             process.kill()
 
 
+def refuse_ports_in_use(run_dir: Path) -> None:
+    """Exit if something listens where a hub or HAProxy should.
+
+    A hub left from an earlier run would answer for the new one, which cannot start, and
+    HAProxy shares its port with another HAProxy without an error.
+    """
+    used = []
+    for port in (*PROXY_PORTS, *(port for _, _, port in HUBS)):
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                used.append(str(port))
+    if used:
+        raise SystemExit(
+            f"Already in use: port {', '.join(used)}. If an earlier run left its hubs "
+            f"behind, their process ids are in {run_dir}/*.pid."
+        )
+
+
+def stop_on_signals() -> None:
+    """Raise KeyboardInterrupt for Ctrl-C, SIGTERM and a closed terminal, but only once.
+
+    A closing terminal can send more than one signal. A second one must not interrupt
+    `stop_all`, because the hubs are in sessions of their own and would stay.
+    """
+    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def stop(_sig: int, _frame: object) -> None:
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    for sig in signals:
+        if signal.getsignal(sig) != signal.SIG_IGN:  # nohup ignores SIGHUP on purpose
+            signal.signal(sig, stop)
+
+
 def up(run_dir: Path) -> None:
     haproxy = shutil.which("haproxy")
     if haproxy is None:
         raise SystemExit("haproxy is not installed (macOS: brew install haproxy).")
+    refuse_ports_in_use(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     releases = published_releases(run_dir)
     missing = {version for _, version, _ in HUBS} - releases.keys()
     if missing:
         raise SystemExit(f"Not in the database yet: {', '.join(sorted(missing))}")
 
-    def stop(_sig: int, _frame: object) -> None:
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, stop)
+    stop_on_signals()
     hubs: dict[str, subprocess.Popen[bytes]] = {}
     proxy: subprocess.Popen[bytes] | None = None
     try:
@@ -260,7 +297,7 @@ def check_routes(client: httpx.Client, releases: dict[str, str]) -> None:
 def check_losing_a_hub(client: httpx.Client, run_dir: Path, *, planned: bool) -> None:
     """Stop one of the two hubs of /latest while four clients search through the proxy.
 
-    *planned*: as a deployment does, which takes the hub out of service first. A hub that
+    *planned*: as it should be done, which takes the hub out of service first. A hub that
     just gets SIGTERM can still be sent a request on an open connection while it closes.
     """
     hub = "hub_latest/a"
