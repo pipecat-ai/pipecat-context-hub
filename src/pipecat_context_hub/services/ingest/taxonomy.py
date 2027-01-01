@@ -287,7 +287,8 @@ def _find_key_files(
     """
     direct = [p for p in list_dir(example_dir, unlisted) if _is_key_file(p)]
     if not nested or any(p.suffix == ".py" for p in direct):
-        return [(PurePosixPath(path) / p.name).as_posix() for p in direct]
+        # Windows sorts paths without case, and an index must not depend on that.
+        return [(PurePosixPath(path) / n).as_posix() for n in sorted(p.name for p in direct)]
 
     found = [
         p.relative_to(example_dir)

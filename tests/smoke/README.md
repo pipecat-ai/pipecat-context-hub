@@ -42,8 +42,8 @@ tests/fixtures/smoke/
 └── FIXTURE_PINS.json           # upstream SHA + capture date per repo
 ```
 
-`FIXTURE_PINS.json` says which snapshots are real: one with the SHA `SYNTHETIC` was written by hand
-in the layout of upstream, and the next refresh replaces it.
+Both snapshots were written by hand in the layout of upstream, so `FIXTURE_PINS.json` gives
+`SYNTHETIC` as their SHA. The next refresh replaces them with real ones.
 
 ## Regenerating the fixtures
 
