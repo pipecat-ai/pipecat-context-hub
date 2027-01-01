@@ -10,23 +10,28 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import click
 
-from pipecat_context_hub.shared.env_keys import DATABASE_URL_ENV
+from pipecat_context_hub.shared.env_keys import (
+    DATABASE_URL_ENV,
+    TAINTED_REFS_ENV,
+    TAINTED_REPOS_ENV,
+)
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY
 from pipecat_context_hub.shared.index_lock import RefreshInProgressError
 from pipecat_context_hub.shared.interfaces import FatalIndexError, IndexUnavailableError
 from pipecat_context_hub.shared.paths import redact_home_in_text
 from pipecat_context_hub.shared.terminal import echo, echo_json
-from pipecat_context_hub.shared.versioning import is_version_name
+from pipecat_context_hub.shared.versioning import is_version_name, version_order
 
 if TYPE_CHECKING:
     from pipecat_context_hub.builds.checks import Baseline
+    from pipecat_context_hub.builds.lock import Lock
     from pipecat_context_hub.services.index.postgres_versions import Versions
     from pipecat_context_hub.shared.config import HubConfig
 
@@ -116,6 +121,8 @@ def show_command(
             built = "no build yet"
             if row.live is not None:
                 built = f"{row.live.name}, published {row.live.published_at:%Y-%m-%d %H:%M} UTC"
+                if not row.live.readable:
+                    built += ", in a format that this hub cannot read"
             notes = [row.state if row.superseded_by is None else f"frozen by {row.superseded_by}"]
             notes += ["latest"] * (row.name == versions.latest) + ["on hold"] * row.hold
             echo(f"{row.name:<6} {built} ({', '.join(notes)})")
@@ -183,9 +190,9 @@ def _create(
     dry_run: bool,
 ) -> None:
     from pipecat_context_hub.builds.builder import Builder
-    from pipecat_context_hub.builds.lock import Lock
+    from pipecat_context_hub.builds.lock import Lock, LockError
     from pipecat_context_hub.builds.resolve import Resolver
-    from pipecat_context_hub.builds.sources import load_hosted_sources
+    from pipecat_context_hub.builds.sources import load_hosted_sources, require_hosted
     from pipecat_context_hub.services.embedding import EmbeddingIndexWriter, EmbeddingService
     from pipecat_context_hub.services.index.postgres_versions import (
         FROZEN,
@@ -196,18 +203,26 @@ def _create(
     from pipecat_context_hub.services.ingest.github_ingest import GitHubRepoIngester
 
     sources = load_hosted_sources()
-    versions = read_versions(config.storage)
+    versions = read_versions(config.storage, to_write=True)
     given: Lock | None = None
     if lock_file is not None:
-        given = Lock.from_json(lock_file.read_text(encoding="utf-8"))
+        try:
+            text = lock_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise LockError(f"The lock cannot be read: {exc}") from exc
+        given = Lock.from_json(text)
         if name not in (None, given.version):
             raise click.UsageError(f"The lock is for {given.version}, not {name}")
-        if unknown := [slug for slug in given.repos if slug not in sources.repos]:
-            raise click.ClickException(f"Not a hosted repo: {', '.join(unknown)}")
+        require_hosted(given, sources)
         name = given.version
     assert name is not None  # nosec B101 - the caller checked it
     known = versions.rows.get(name)
     live = known.live if known is not None else None
+
+    if given is not None:
+        _refuse_blocked(config, _commits(given))
+    else:
+        _refuse_blocked(config, dict.fromkeys((sources.docs_repo, *sources.repos)))
 
     embedding = EmbeddingService(config.embedding)
     # Nothing is written through this one before there is a store: it makes the clones.
@@ -226,16 +241,17 @@ def _create(
         lock, superseded_by = resolved.lock, resolved.superseded_by
         if superseded_by is not None and kept is not None:  # it ended just now
             lock = Lock.from_json(kept.lock_json)
+    _refuse_blocked(config, _commits(lock), resolver.clone)
     if dry_run:
         echo_json(lock.to_json())
         return
-    if not force and live is not None and live.lock_digest == lock.digest:
+    if not force and live is not None and live.readable and live.lock_digest == lock.digest:
         confirm_up_to_date(config.storage, name, superseded_by)
         echo(f"{name} is up to date: {live.name}")
         return
 
     embedding.ensure_model()
-    store = VersionIndexStore(config.storage, name, lock.pipecat_version, superseded_by)
+    store = VersionIndexStore(config.storage, name, lock.pipecat_version, superseded_by, known)
     try:
         github = GitHubRepoIngester(config, EmbeddingIndexWriter(store, embedding))
         builder = Builder(config, sources, lock, store, github, resolver.clone, embedding)
@@ -253,10 +269,50 @@ def _create(
     echo(f"Published {built}: {report.total} records in {report.seconds:.0f} s ({store.state})")
 
 
+def _commits(lock: Lock) -> dict[str, str | None]:
+    """The commit of every source of *lock*, the docs included."""
+    return {
+        lock.docs_repo: lock.docs.commit,
+        **{slug: source.commit for slug, source in lock.repos.items()},
+    }
+
+
+def _refuse_blocked(
+    config: HubConfig,
+    commits: Mapping[str, str | None],
+    clone: Callable[[str], Path] | None = None,
+) -> None:
+    """Stop if this machine's settings exclude a source. They never change what a lock names, so
+    a build without that source would not be what its lock says.
+
+    Only a clone can tell which commit an excluded tag is, so without *clone* those are left.
+    """
+    from pipecat_context_hub.services.ingest.github_ingest import (
+        commit_is_tainted,
+        repo_ref_is_tainted,
+    )
+
+    excluded = config.sources.tainted_refs_by_repo
+    blocked = []
+    for slug, commit in commits.items():
+        refs = set(excluded.get(slug, []))
+        if config.sources.is_tainted(slug):
+            blocked.append(slug)
+        elif commit is not None and refs:
+            if commit_is_tainted(commit, refs) or (
+                clone is not None and repo_ref_is_tainted(clone(slug), commit, refs)
+            ):
+                blocked.append(f"{slug} at {commit}")
+    if blocked:
+        raise click.ClickException(
+            f"{TAINTED_REPOS_ENV} or {TAINTED_REFS_ENV} excludes a source of this build: "
+            f"{', '.join(blocked)}. A build has every source of its lock, so nothing was built"
+        )
+
+
 def _baseline(versions: Versions, name: str) -> Baseline | None:
     """The live build of this version, or for its first one that of the nearest version."""
     from pipecat_context_hub.builds.checks import Baseline
-    from pipecat_context_hub.services.index.postgres_versions import version_order
 
     order = sorted({*versions.rows, name}, key=version_order)
     nearest = sorted(

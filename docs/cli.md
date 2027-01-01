@@ -271,8 +271,22 @@ PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that ve
   cannot be read fails it, and so does a check: a repo without records, a search that finds
   nothing, or less than 80% of the records from before (`--accept-shrink` allows that).
 - **Each build has a lock**, which lists its commits. `builds show 1.19 --lock` prints it, and
-  `builds create --lock FILE` makes the same index again. `--report` shows the results of the
-  checks, and `--json` the list of versions for publishing.
+  `builds create --lock FILE` makes the same index again. The file may name only the sources in
+  that fixed list, and the commit of Pipecat has to be the one of its release tag. A commit of
+  another repo that is on no branch or tag gives a warning, because it can come from a fork.
+  `--report` shows the results of the checks, and `--json` the list of versions for publishing.
+- **`--as-of TIME`** builds what the version was at that time, such as `2026-12-18T04:05Z` (UTC
+  unless it names another zone). Releases, tags and commits made later are ignored.
+- **`--force`** builds again even if nothing has changed, for example after an upgrade of the hub.
+- **`--dry-run`** prints the lock and stops. It fetches the sources, but writes nothing to the
+  database.
+- **A source that you exclude stops the build.** If `PIPECAT_HUB_TAINTED_REPOS` or
+  `PIPECAT_HUB_TAINTED_REFS` names the docs, a repo or a commit of it, the command says which and
+  builds nothing.
+- **A build in the format of another hub version is made again** by the next `builds create`, also
+  if its commits are the same. `builds show` says when this hub cannot read one.
+- **An old version is not stale.** A frozen one never says that it is out of date. An active one
+  does when nobody has run `builds create` for it in 7 days (`PIPECAT_HUB_STALE_AFTER_DAYS`).
 - **Nothing is scheduled yet.** A version freezes when `builds create` is run for it after the
   next release.
 - **Exit codes:** 0 published or up to date, 1 invalid input or a failed build, 2 the database

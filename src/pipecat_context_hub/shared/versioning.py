@@ -48,6 +48,19 @@ def is_version_name(name: str) -> bool:
     return name == HEAD_SENTINEL or _VERSION_NAME.fullmatch(name) is not None
 
 
+def version_name(release: Version) -> str:
+    """The name of the version that *release* belongs to: ``1.19`` for ``1.19.2``."""
+    return f"{release.major}.{release.minor}"
+
+
+def version_order(name: str) -> tuple[float, float]:
+    """Sorts version names as versions, with ``head`` after all releases."""
+    if name == HEAD_SENTINEL:
+        return float("inf"), 0
+    major, minor = name.split(".")
+    return int(major), int(minor)
+
+
 def strip_v_prefix(tag: str) -> str:
     """Strip a single leading literal 'v', not the character set {'v'}.
 

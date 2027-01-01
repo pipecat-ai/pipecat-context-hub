@@ -31,6 +31,7 @@ from pipecat_context_hub.shared.corpus_hint import (
 )
 from pipecat_context_hub.shared.interfaces import DOCS_COUNT_KEY, IndexUnavailableError
 from pipecat_context_hub.shared.repo_catalog import Catalog, CatalogGroup, CatalogRepo
+from pipecat_context_hub.shared.index_metadata import ServedVersion
 from pipecat_context_hub.shared.response_finish import finish_response, read_index_notes
 from pipecat_context_hub.shared.support_links import RETRIEVAL_QUALITY_ISSUE_URL
 from pipecat_context_hub.shared.types import ChunkedRecord, SearchDocsInput
@@ -474,6 +475,28 @@ class TestCorpusHint:
         assert hint["repos_not_indexed"] == ["nv/one"]
         assert hint["report_issue_url"] == RETRIEVAL_QUALITY_ISSUE_URL
         assert set(hint) <= _REPORT_KEYS
+
+    def test_a_version_gets_no_command(self) -> None:
+        """Neither this machine's settings nor a `refresh` change what a version holds."""
+
+        class _Version:
+            def get_counts_by_repo(self) -> dict[str, int]:
+                return {"a/b": 1}
+
+            def served_version(self) -> ServedVersion:
+                return ServedVersion("1.19", None)
+
+        for configured in (frozenset[str](), frozenset({"nv/one"})):
+            hint = corpus_hint(
+                _Version(),
+                tool="search_docs",
+                args={"query": "nvidia voice agent"},
+                configured_repos=configured,
+                tainted_repos=frozenset(),
+            )
+            assert hint is not None and hint["repos_not_indexed"] == ["nv/one"]
+            assert hint["repos_configured_no_records"] == []
+            assert not hint.keys() & {"add_command", "refresh_command"}
 
     def test_fully_indexed_group_gives_no_hint(self) -> None:
         assert _hint("nvidia voice agent", {"nv/one": 4}) is None

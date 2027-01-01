@@ -14,6 +14,11 @@ from pipecat_context_hub.shared.corpus_hint import (
     groups_not_indexed,
     indexed_repos,
 )
+from pipecat_context_hub.shared.index_metadata import (
+    FRAMEWORK_PIN_KEY,
+    ServedVersion,
+    served_version,
+)
 from pipecat_context_hub.shared.interfaces import ServingIndex
 from pipecat_context_hub.shared.repo_catalog import load_catalog
 from pipecat_context_hub.shared.types import HubStatusOutput, RerankerStatus
@@ -64,15 +69,18 @@ async def handle_get_hub_status(
     # Import here to use the same version string as the server.
     from pipecat_context_hub.server.main import _SERVER_VERSION
 
-    def read_index() -> tuple[dict[str, Any], dict[str, str], frozenset[str] | None]:
+    def read_index() -> tuple[
+        dict[str, Any], dict[str, str], frozenset[str] | None, ServedVersion | None
+    ]:
         with index_store.one_state():
             return (
                 index_store.get_index_stats(),
                 index_store.get_all_metadata(),
                 indexed_repos(index_store),
+                served_version(index_store),
             )
 
-    stats, metadata, indexed = await asyncio.get_running_loop().run_in_executor(
+    stats, metadata, indexed, version = await asyncio.get_running_loop().run_in_executor(
         executor, contextvars.copy_context().run, read_index
     )
 
@@ -92,13 +100,16 @@ async def handle_get_hub_status(
         counts_by_type=stats["counts_by_type"],
         commit_shas=stats.get("commit_shas", []),
         index_path=index_store.location,
-        framework_version=metadata.get("framework_version"),
+        framework_version=metadata.get(FRAMEWORK_PIN_KEY),
         indexed_framework_version=metadata.get("indexed_framework_version"),
         indexed_framework_commits_ahead=commits_ahead,
         indexed_repos=sorted(indexed) if indexed is not None else [],
         # Tainted slugs are never reported as missing coverage.
+        # This machine's settings say nothing about a version, and no `refresh` adds to it.
         configured_no_records=configured_no_records(
-            configured_repos, indexed, tainted=tainted_repos
+            configured_repos if version is None else frozenset(),
+            indexed,
+            tainted=tainted_repos,
         ),
         catalog_groups_not_indexed=groups_not_indexed(
             load_catalog(), indexed, tainted=tainted_repos

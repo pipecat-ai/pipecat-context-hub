@@ -46,10 +46,13 @@ from pipecat_context_hub.shared.index_lock import (
     serve_is_running,
 )
 from pipecat_context_hub.shared.index_metadata import (
+    DEPRECATION_COMMIT_KEY,
     DOCS_HASH_KEY,
+    FRAMEWORK_PIN_KEY,
     indexed_version_metadata,
     repo_sha_key,
     repo_version_key,
+    run_metadata,
     version_label,
 )
 from pipecat_context_hub.shared.interfaces import (
@@ -94,10 +97,10 @@ _MISSING_SENTINEL = "\u2014"
 # `_settle_sources` and two branches in `refresh`) can't drift. What the records themselves
 # say of their version is `repo_version_key`.
 _FRAMEWORK_PROVENANCE_METADATA_KEYS: tuple[str, ...] = (
-    "framework_version",
+    FRAMEWORK_PIN_KEY,
     "indexed_framework_version",
     "indexed_framework_commits_ahead",
-    "deprecation_map_commit_sha",
+    DEPRECATION_COMMIT_KEY,
 )
 
 
@@ -1379,9 +1382,10 @@ def serve(
             if retriever.deprecation_map.load_error:
                 logger.warning(
                     "Deprecation map %s (%s); check_deprecation cannot report "
-                    "deprecations until `refresh` rebuilds it",
+                    "deprecations until `%s` rebuilds it",
                     retriever.deprecation_map.load_error,
-                    shown_path(config.storage.deprecation_map_for(index_store.get_all_metadata)),
+                    retriever.deprecation_map.source,
+                    retriever.deprecation_map.rebuilt_by,
                 )
             if retriever.deprecation_map.entries:
                 logger.info(
@@ -1541,7 +1545,6 @@ def refresh(
         EmbeddingIndexWriter,
         EmbeddingService,
     )
-    from pipecat_context_hub.services.index.fts import METADATA_CONTRACT_VERSION
     from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
     from pipecat_context_hub.services.ingest.github_ingest import (
         CloneResult,
@@ -2346,9 +2349,7 @@ def refresh(
                 # Merge removed symbols (no-op until pipecat ships removals.json).
                 add_removals_from_registry(dep_map, fw_path / REMOVALS_RELATIVE_PATH)
                 dep_map.save(
-                    config.storage.deprecation_map_for(
-                        lambda: {"deprecation_map_commit_sha": fw_sha}
-                    )
+                    config.storage.deprecation_map_for(lambda: {DEPRECATION_COMMIT_KEY: fw_sha})
                 )
             except Exception as exc:
                 # Either the registry was present-but-unreadable/malformed
@@ -2411,16 +2412,14 @@ def refresh(
         # set (e.g. a new indexed_framework_version paired with a stale
         # indexed_framework_commits_ahead).
         now = datetime.now(UTC).isoformat()
-        metadata_to_set: dict[str, str] = {
-            "metadata_contract_version": str(METADATA_CONTRACT_VERSION),
-            "last_refresh_duration_seconds": str(duration),
-            "last_refresh_records_upserted": str(total_upserted),
-            "last_refresh_error_count": str(len(all_errors)),
-        }
+        metadata_to_set = run_metadata(
+            at=now,
+            seconds=duration,
+            records=total_upserted,
+            errors=len(all_errors),
+            counts_by_type=index_store.get_index_stats()["counts_by_type"],
+        )
         metadata_to_delete: list[str] = []
-
-        stats = index_store.get_index_stats()
-        metadata_to_set["content_type_counts"] = json.dumps(stats["counts_by_type"])
 
         # Persist the framework pin for get_hub_status. Written only when the
         # pin describes what the index holds; a clone failure or a tainted ref
@@ -2434,7 +2433,7 @@ def refresh(
         if fw_state.ready and (
             fw_state.deprecation_map_published or not fw_state.records_replaced_this_run
         ):
-            metadata_to_set["framework_version"] = canonicalize_framework_pin(fw_version)
+            metadata_to_set[FRAMEWORK_PIN_KEY] = canonicalize_framework_pin(fw_version)
         elif fw_state.records_purged_this_run:
             # The framework records this key described were deleted this run
             # and their replacement never landed. Leaving the old pin in place
@@ -2484,7 +2483,7 @@ def refresh(
             # docstring above). AssertionError would mean a caller-contract
             # bug, not untrusted input.
             assert fw_state.dep_map_commit_sha is not None  # nosec B101
-            metadata_to_set["deprecation_map_commit_sha"] = fw_state.dep_map_commit_sha
+            metadata_to_set[DEPRECATION_COMMIT_KEY] = fw_state.dep_map_commit_sha
 
             if version_metadata := indexed_version_metadata(fw_state.release):
                 metadata_to_set |= version_metadata
@@ -2505,7 +2504,6 @@ def refresh(
             # it with the preserved map from the old records.
             metadata_to_delete.extend(_FRAMEWORK_PROVENANCE_METADATA_KEYS)
 
-        metadata_to_set["last_refresh_at"] = now
         if all_errors:
             metadata_to_set["last_refresh_errored_at"] = now
 

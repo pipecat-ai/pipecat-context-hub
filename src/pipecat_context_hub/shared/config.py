@@ -24,6 +24,7 @@ from pipecat_context_hub.shared.env_keys import (
     split_csv,
 )
 from pipecat_context_hub.shared.exclusion_folds import taint_matcher
+from pipecat_context_hub.shared.index_metadata import DEPRECATION_COMMIT_KEY
 from pipecat_context_hub.shared.repo_slug import dedupe_slugs, slug_key
 from pipecat_context_hub.shared.versioning import DEFAULT_FRAMEWORK_PIN, LOCAL_INDEX
 
@@ -225,7 +226,7 @@ class StorageConfig(BaseModel):
         """
         if self.database_url is None:
             return self.deprecation_map_path
-        commit = metadata().get("deprecation_map_commit_sha", "")
+        commit = metadata().get(DEPRECATION_COMMIT_KEY, "")
         if not re.fullmatch(r"[0-9a-f]{7,64}", commit):
             commit = "none"
         return self.data_dir / f"deprecation_map_pg_{commit}.json"

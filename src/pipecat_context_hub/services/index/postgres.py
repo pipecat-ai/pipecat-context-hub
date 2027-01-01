@@ -56,6 +56,7 @@ from pipecat_context_hub.services.index.vector import (
 )
 from pipecat_context_hub.shared.config import StorageConfig
 from pipecat_context_hub.shared.index_lock import RefreshInProgressError
+from pipecat_context_hub.shared.index_metadata import ServedVersion
 from pipecat_context_hub.shared.interfaces import (
     DOCS_COUNT_KEY,
     FatalIndexError,
@@ -910,6 +911,35 @@ def _configure_reader(conn: _Conn) -> None:
     )
 
 
+def _take_write_lock(conn: _Conn, location: str, *, versions: bool) -> None:
+    """Hold the lock of every build of a version, or that of ``refresh``, for this session."""
+    row = conn.execute(
+        "SELECT pg_try_advisory_lock(hashtextextended('pipecat_hub:' || %s, 0))",
+        ("versions" if versions else LOCAL_INDEX,),
+    ).fetchone()
+    if row is None or not row[0]:
+        what = "build of a version" if versions else "`refresh`"
+        raise RefreshInProgressError(
+            f"Another {what} is already writing to {location}. Wait for it to finish."
+        )
+
+
+def _refuse_unsafe_objects(conn: _Conn, location: str) -> None:
+    unsafe = conn.execute(_UNSAFE_OBJECTS, (list(_SHARED_TABLES),)).fetchone()
+    if unsafe is None:
+        return
+    name, usable, owner = unsafe
+    problem = f"belongs to the database user {owner!r}" if usable else "is not a table"
+    raise IndexUnavailableError(
+        f"`refresh` does not write to the database at {location}: {name} {problem}. "
+        "It uses only what its own user or a superuser made there, because the owner could "
+        "make it run code with its user's rights. If the index is that user's, run "
+        "`refresh` as that user. If not, have an administrator check who made it and run "
+        "`DROP SCHEMA pipecat_hub CASCADE`; the next `refresh` builds the index anew "
+        "(docs/configuration.md)."
+    )
+
+
 class PostgresIndexStore:
     """The writer that ``refresh`` uses, with ``IndexStore``'s methods.
 
@@ -933,6 +963,7 @@ class PostgresIndexStore:
         """
         url, self.location = _parse_url(storage)
         self._address = address
+        self._published = False
         self._command = "refresh" if address == LOCAL_INDEX else "builds create"
         self._lock = threading.RLock()
         self._tokenizer = _Tokenizer()
@@ -969,25 +1000,17 @@ class PostgresIndexStore:
         # The server's side too: it holds the lock until it notices that this machine is gone.
         for name in ("keepalives_idle", "keepalives_interval", "keepalives_count"):
             conn.execute(f"SET tcp_{name} = {_KEEPALIVE[name]:d}")
-        row = conn.execute(
-            "SELECT pg_try_advisory_lock(hashtextextended('pipecat_hub:' || %s, 0))",
-            (LOCAL_INDEX if self._address == LOCAL_INDEX else "versions",),
-        ).fetchone()
-        if row is None or not row[0]:
-            what = "`refresh`" if self._address == LOCAL_INDEX else "build of a version"
-            raise RefreshInProgressError(
-                f"Another {what} is already writing to {self.location}. Wait for it to finish."
-            )
+        _take_write_lock(conn, self.location, versions=self._address != LOCAL_INDEX)
         pgvector = self._find_pgvector()
         # Also looked up first: even with IF NOT EXISTS it needs CREATE on the database.
         if not conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'pipecat_hub'").fetchone():
             conn.execute("CREATE SCHEMA pipecat_hub")
-        self._refuse_unsafe_objects()
+        _refuse_unsafe_objects(conn, self.location)
         for statement in _SETUP:
             conn.execute(statement)
         # Again, because IF NOT EXISTS also accepts what someone else made until then. From
         # here on only the owners just checked can replace a table.
-        self._refuse_unsafe_objects()
+        _refuse_unsafe_objects(conn, self.location)
 
         # Before the copy, which needs the space.
         self._drop_old_builds()
@@ -1018,21 +1041,6 @@ class PostgresIndexStore:
         self._reader = _BuildReader(build, pgvector, self._run, self._tokenizer)
         self._find_next_id()
         logger.info("Writing index build %d in %s", build, self.location)
-
-    def _refuse_unsafe_objects(self) -> None:
-        unsafe = self._conn.execute(_UNSAFE_OBJECTS, (list(_SHARED_TABLES),)).fetchone()
-        if unsafe is None:
-            return
-        name, usable, owner = unsafe
-        problem = f"belongs to the database user {owner!r}" if usable else "is not a table"
-        raise IndexUnavailableError(
-            f"`refresh` does not write to the database at {self.location}: {name} {problem}. "
-            "It uses only what its own user or a superuser made there, because the owner could "
-            "make it run code with its user's rights. If the index is that user's, run "
-            "`refresh` as that user. If not, have an administrator check who made it and run "
-            "`DROP SCHEMA pipecat_hub CASCADE`; the next `refresh` builds the index anew "
-            "(docs/configuration.md)."
-        )
 
     def _find_pgvector(self) -> str:
         """The schema that holds pgvector, which is installed if it is missing."""
@@ -1407,7 +1415,9 @@ class PostgresIndexStore:
             )
 
     def drop(self) -> None:
-        """Drop this build. What is live stays."""
+        """Drop this build, unless it is live. What is live stays."""
+        if self._published:
+            return
         with self._using():
             self._drop(self._reader.build)
 
@@ -1446,6 +1456,7 @@ class PostgresIndexStore:
             )
             if also is not None:
                 also(conn, build)
+        self._published = True
         logger.info("Published index build %d in %s", build, self.location)
         self._drop_old_builds()
 
@@ -1795,11 +1806,22 @@ class PostgresServingIndex:
     def get_all_metadata(self) -> dict[str, str]:
         return self._live_reader().metadata()
 
-    def deprecation_map_json(self) -> str | None:
-        """The deprecation map stored with a versioned build. None for the index of
-        ``refresh``, whose map is a file (``StorageConfig.deprecation_map_for``)."""
+    def served_version(self) -> ServedVersion | None:
+        """The version whose build this call reads. None for the index of ``refresh``."""
         if self._address == LOCAL_INDEX:
             return None
+        reader = self._live_reader()
+        found = reader.shared_rows(
+            "SELECT v.name, CASE WHEN v.state = 'active' THEN v.checked_at END"
+            " FROM pipecat_hub.build b JOIN pipecat_hub.version v ON v.name = b.address"
+            " WHERE b.id = %s",
+            [reader.build],
+        )
+        return ServedVersion(*found[0]) if found else None
+
+    def deprecation_map_json(self) -> str | None:
+        """The deprecation map stored with a versioned build. Only
+        ``reopening.load_deprecation_map`` asks for it, and not for the index of ``refresh``."""
         reader = self._live_reader()
         found = reader.shared_rows(
             "SELECT deprecation_map_json FROM pipecat_hub.locked_build WHERE build = %s",

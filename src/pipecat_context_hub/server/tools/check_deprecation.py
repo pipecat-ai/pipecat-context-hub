@@ -12,6 +12,7 @@ from pipecat_context_hub.shared.types import (
     CheckDeprecationOutput,
     DeprecationCandidate,
 )
+from pipecat_context_hub.shared.index_metadata import DEPRECATION_COMMIT_KEY, FRAMEWORK_PIN_KEY
 from pipecat_context_hub.shared.versioning import is_sentinel_pin
 
 
@@ -49,7 +50,7 @@ def resolve_framework_version(index_store: Any, deprecation_map: Any = None) -> 
         except (TypeError, ValueError):
             commits_ahead = None
         if commits_ahead == 0:
-            stamped_sha = metadata.get("deprecation_map_commit_sha")
+            stamped_sha = metadata.get(DEPRECATION_COMMIT_KEY)
             loaded_sha = getattr(deprecation_map, "pipecat_commit_sha", None) or None
             if stamped_sha and loaded_sha and stamped_sha != loaded_sha:
                 # The on-disk map and the indexed-version stamp were committed
@@ -59,7 +60,7 @@ def resolve_framework_version(index_store: Any, deprecation_map: Any = None) -> 
                 return None
             return str(indexed)
         return None
-    version = metadata.get("framework_version")
+    version = metadata.get(FRAMEWORK_PIN_KEY)
     if version is None or is_sentinel_pin(str(version)):
         return None
     return str(version)
@@ -80,7 +81,7 @@ def _unloadable_map_note(deprecation_map: Any) -> str | None:
         return None
     return (
         f"Deprecation map {what}, so no symbol can be reported as deprecated. "
-        "Run `refresh` to rebuild it."
+        f"Run `{deprecation_map.rebuilt_by}` to rebuild it."
     )
 
 

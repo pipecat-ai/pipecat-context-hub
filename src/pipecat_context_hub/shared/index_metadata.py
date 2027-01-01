@@ -5,13 +5,74 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+from collections.abc import Mapping
+from datetime import datetime
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
 
+# Version of the published read contract over `index_metadata` — the shape
+# external tooling may depend on when reading this database directly (see
+# "Index metadata contract" in docs/index-contract.md). Bump only on a breaking change
+# to that table's shape or to the meaning of a documented key; adding a new key
+# is backwards compatible and does not warrant a bump. Written on refresh, so
+# an index built before the contract was published simply lacks it — consumers
+# treat an absent value as "pre-contract", not as an error.
+#
+# v2: `framework_version` can now hold the literal sentinel "latest" in
+# addition to a concrete tag — a value consumers doing their own version
+# comparison need to special-case.
+# v3: successful default refreshes now record the `latest` sentinel in
+# `framework_version`; absence means the index has no framework records to
+# attribute a pin to.
+METADATA_CONTRACT_VERSION = 3
+
 #: A hash of the docs file that was indexed.
 DOCS_HASH_KEY = "docs:content_hash"
+#: Which Pipecat was asked for: a tag, ``latest`` or ``head``.
+FRAMEWORK_PIN_KEY = "framework_version"
+#: The commit that the list of deprecated APIs was made from.
+DEPRECATION_COMMIT_KEY = "deprecation_map_commit_sha"
+
+
+class ServedVersion(NamedTuple):
+    """The version that an index made by ``builds create`` answers for."""
+
+    name: str
+    #: When it was last compared with its sources. None if it is frozen and follows none.
+    checked_at: datetime | None
+
+
+def served_version(index: object) -> ServedVersion | None:
+    """What version *index* is, or None for the index of ``refresh``. Only
+    ``PostgresServingIndex`` can hold one."""
+    read = getattr(index, "served_version", None)
+    found = read() if read is not None else None
+    return found if isinstance(found, ServedVersion) else None
+
+
+def rebuild_command(index: object) -> str:
+    """What builds *index* again from nothing. ``refresh`` never changes a version."""
+    version = served_version(index)
+    if version is None:
+        return "pipecat-context-hub refresh --force"
+    return f"pipecat-context-hub builds create --version {version.name} --force"
+
+
+def run_metadata(
+    *, at: str, seconds: float, records: int, errors: int, counts_by_type: Mapping[str, int]
+) -> dict[str, str]:
+    """What every run says about itself, whatever it indexed."""
+    return {
+        "metadata_contract_version": str(METADATA_CONTRACT_VERSION),
+        "last_refresh_at": at,
+        "last_refresh_duration_seconds": str(round(seconds, 1)),
+        "last_refresh_records_upserted": str(records),
+        "last_refresh_error_count": str(errors),
+        "content_type_counts": json.dumps(counts_by_type),
+    }
 
 
 def repo_sha_key(slug: str) -> str:

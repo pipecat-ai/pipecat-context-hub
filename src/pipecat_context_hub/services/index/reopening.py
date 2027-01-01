@@ -33,6 +33,7 @@ from pipecat_context_hub.shared.index_lock import (
     refresh_generation,
     refresh_in_progress,
 )
+from pipecat_context_hub.shared.index_metadata import rebuild_command
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.paths import redact_home_in_text, shown_path
 from pipecat_context_hub.shared.support_links import bug_report_hint
@@ -140,18 +141,26 @@ def load_deprecation_map(
     storage: StorageConfig, index: IndexStore | ReopeningIndexStore | PostgresServingIndex
 ) -> DeprecationMap:
     """The deprecation map that belongs to *index*: a file, or for a version that
-    ``builds create`` made, a part of its build."""
+    ``builds create`` made, a part of its build. Only this decides which, and the map says
+    where it was looked for and what makes it again."""
     from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
 
     if storage.database_url is None or storage.index_version == LOCAL_INDEX:
-        return DeprecationMap.load(storage.deprecation_map_for(index.get_all_metadata))
+        path = storage.deprecation_map_for(index.get_all_metadata)
+        found = DeprecationMap.load(path)
+        found.source = shown_path(path)
+        return found
     text = cast("PostgresServingIndex", index).deprecation_map_json()
-    if text is None:
-        return DeprecationMap(load_error="missing")
     try:
-        return DeprecationMap.from_json(text)
+        found = DeprecationMap(load_error="missing")
+        if text is not None:
+            found = DeprecationMap.from_json(text)
     except ValueError:
-        return DeprecationMap(load_error="unreadable")
+        found = DeprecationMap(load_error="unreadable")
+    found.source = index.location
+    if found.load_error is not None:
+        found.rebuilt_by = rebuild_command(index)
+    return found
 
 
 def _require_database_for_version(storage: StorageConfig) -> None:

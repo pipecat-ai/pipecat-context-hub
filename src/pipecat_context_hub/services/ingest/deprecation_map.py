@@ -77,6 +77,10 @@ class DeprecationMap:
     load_error: Literal["missing", "unreadable"] | None = field(default=None, compare=False)
     """Set by :meth:`load` when the file could not be read, so callers can tell an
     unloadable map from a genuinely empty one. Never serialized."""
+    source: str = field(default="", compare=False)
+    """Where the map was looked for, to show to people. Never serialized."""
+    rebuilt_by: str = field(default="refresh", compare=False)
+    """The command that makes the map again. Never serialized."""
 
     def check(self, symbol: str) -> DeprecationEntry | None:
         """Look up whether a symbol is deprecated.

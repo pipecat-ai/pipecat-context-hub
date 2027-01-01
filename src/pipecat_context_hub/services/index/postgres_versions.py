@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -22,11 +22,14 @@ from pipecat_context_hub.services.index.postgres import (
     _Conn,
     _connect_options,
     _Connection,
+    _FORMAT,
     _parse_url,
+    _refuse_unsafe_objects,
     _unavailable,
 )
 from pipecat_context_hub.shared.config import StorageConfig
-from pipecat_context_hub.shared.versioning import HEAD_SENTINEL
+from pipecat_context_hub.shared.interfaces import FatalIndexError
+from pipecat_context_hub.shared.versioning import HEAD_SENTINEL, version_order
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +38,8 @@ FROZEN = "frozen"
 
 
 class VersionChangedError(RuntimeError):
-    """A version was frozen, or thawed, while a build of it ran. The build is not published."""
+    """A version was frozen or thawed, or got another build, since this run read it. Nothing is
+    published."""
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,8 @@ class LockedBuild:
     lock_digest: str
     report_json: str
     published_at: datetime
+    #: Whether it is in the format of this hub. If not, this hub cannot answer from it.
+    readable: bool
 
 
 @dataclass(frozen=True)
@@ -70,14 +76,6 @@ class Versions:
     latest: str | None
 
 
-def version_order(name: str) -> tuple[float, float]:
-    """Sorts version names as versions, with ``head`` after all releases."""
-    if name == HEAD_SENTINEL:
-        return float("inf"), 0
-    major, minor = name.split(".")
-    return int(major), int(minor)
-
-
 @contextlib.contextmanager
 def _connected(storage: StorageConfig) -> Iterator[_Conn]:
     url, location = _parse_url(storage)
@@ -89,9 +87,25 @@ def _connected(storage: StorageConfig) -> Iterator[_Conn]:
         raise _unavailable(location, exc) from exc
 
 
-def read_versions(storage: StorageConfig) -> Versions:
-    """Every version in the database, oldest first. All from one statement, so they fit."""
+@contextlib.contextmanager
+def _writing(storage: StorageConfig) -> Iterator[_Conn | None]:
+    """A connection in a transaction that may change versions. None if there never was one."""
+    with _connected(storage) as conn, conn.transaction():
+        # Before all else, because even a read can run the code of whoever owns a view.
+        _refuse_unsafe_objects(conn, _parse_url(storage)[1])
+        found = conn.execute("SELECT to_regclass('pipecat_hub.locked_build')").fetchone()
+        yield None if found is None or found[0] is None else conn
+
+
+def read_versions(storage: StorageConfig, *, to_write: bool = False) -> Versions:
+    """Every version in the database, oldest first. All from one statement, so they fit.
+
+    A command that writes what follows from them says so with *to_write*. Then the owners of
+    the tables are checked first, as before every write; readers trust them.
+    """
     with _connected(storage) as conn:
+        if to_write:
+            _refuse_unsafe_objects(conn, _parse_url(storage)[1])
         found = conn.execute("SELECT to_regclass('pipecat_hub.locked_build')").fetchone()
         if found is None or found[0] is None:
             return Versions({}, None)  # nothing was ever built here
@@ -99,21 +113,23 @@ def read_versions(storage: StorageConfig) -> Versions:
             "SELECT (SELECT version FROM pipecat_hub.latest), v.name, v.pipecat_version,"
             " v.commits_ahead, v.state, v.frozen_at, v.superseded_by, v.hold, v.checked_at,"
             " live.name, live.lock_json, live.lock_digest, live.report_json,"
-            " live_build.published_at, before.name, before.lock_json, before.lock_digest,"
-            " before.report_json, before_build.published_at"
+            " live_build.published_at, live_build.format = %(format)s, before.name,"
+            " before.lock_json, before.lock_digest, before.report_json,"
+            " before_build.published_at, before_build.format = %(format)s"
             " FROM pipecat_hub.version v"
             " LEFT JOIN pipecat_hub.live l ON l.address = v.name"
             " LEFT JOIN pipecat_hub.build live_build ON live_build.id = l.build"
             " LEFT JOIN pipecat_hub.locked_build live ON live.build = l.build"
             " LEFT JOIN pipecat_hub.build before_build ON before_build.id = l.previous"
-            " LEFT JOIN pipecat_hub.locked_build before ON before.build = l.previous"
+            " LEFT JOIN pipecat_hub.locked_build before ON before.build = l.previous",
+            {"format": _FORMAT},
         ).fetchall()
     versions = [
         VersionRow(
             *(
                 *row[1:9],
-                LockedBuild(*row[9:14]) if row[9] else None,
-                LockedBuild(*row[14:19]) if row[14] else None,
+                LockedBuild(*row[9:15]) if row[9] else None,
+                LockedBuild(*row[15:21]) if row[15] else None,
             )
         )
         for row in rows
@@ -143,25 +159,70 @@ def _register(conn: _Conn, name: str, pipecat_version: str, superseded_by: str |
 
 def confirm_up_to_date(storage: StorageConfig, name: str, superseded_by: str | None) -> None:
     """Record that the live build of the version *name* is still what a new one would be."""
-    with _connected(storage) as conn, conn.transaction():
+    with _writing(storage) as conn:
+        assert conn is not None  # nosec B101 - it has a live build
         _register(conn, name, "", superseded_by)
         conn.execute("UPDATE pipecat_hub.version SET checked_at = now() WHERE name = %s", (name,))
 
 
 class VersionIndexStore(PostgresIndexStore):
-    """Writes one new build of a version, which starts empty."""
+    """Writes one new build of a version, which starts empty.
+
+    *read* is the version as it was when the caller chose what to build, or None if there was
+    none. If it is another one by now, that choice may be wrong: :class:`VersionChangedError`.
+    Only a freeze by *superseded_by* is no change, because the caller reckoned with it.
+    """
 
     def __init__(
-        self, storage: StorageConfig, name: str, pipecat_version: str, superseded_by: str | None
+        self,
+        storage: StorageConfig,
+        name: str,
+        pipecat_version: str,
+        superseded_by: str | None,
+        read: VersionRow | None,
     ) -> None:
         super().__init__(storage, reset=True, address=name)
         try:
-            with self._using() as conn:
+            with self._using() as conn, conn.transaction():
+                self._refuse_change_since(conn, read, superseded_by)
                 #: The state that the version has when the build starts.
                 self.state = _register(conn, name, pipecat_version, superseded_by)
         except BaseException:
+            with contextlib.suppress(FatalIndexError):
+                self.drop()
             self.close()
             raise
+
+    def _refuse_change_since(
+        self, conn: _Conn, read: VersionRow | None, superseded_by: str | None
+    ) -> None:
+        row = conn.execute(
+            "SELECT v.state, k.name FROM pipecat_hub.version v"
+            " LEFT JOIN pipecat_hub.live l ON l.address = v.name"
+            " LEFT JOIN pipecat_hub.locked_build k ON k.build = l.build"
+            " WHERE v.name = %s FOR UPDATE OF v",
+            (self._address,),
+        ).fetchone()
+        if row is None:
+            return  # no code deletes one, so there was none before either
+        state, build = row
+        live = None if read is None else read.live
+        if build != (None if live is None else live.name):
+            what = f"got the build {build}"
+        elif state != (ACTIVE if read is None else read.state) and not (
+            state == FROZEN and superseded_by is not None
+        ):
+            what = f"became {state}"
+        else:
+            return
+        raise VersionChangedError(
+            f"{self._address} {what} after this run had looked at it, so nothing is built. Run "
+            "the command again"
+        )
+
+    def publish(self, also: Callable[[_Conn, int], None] | None = None) -> None:
+        """Never on its own: the build would have no lock, and a freeze would not stop it."""
+        raise NotImplementedError("Use publish_version")
 
     def publish_version(
         self,
@@ -202,7 +263,7 @@ class VersionIndexStore(PostgresIndexStore):
             )
             _move_latest(conn)
 
-        self.publish(also=record)
+        super().publish(also=record)
 
 
 def _move_latest(conn: _Conn) -> None:

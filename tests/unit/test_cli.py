@@ -36,7 +36,7 @@ from pipecat_context_hub.cli import (
     _write_serve_debug_probe,
     main,
 )
-from pipecat_context_hub.services.index.fts import METADATA_CONTRACT_VERSION
+from pipecat_context_hub.shared.index_metadata import METADATA_CONTRACT_VERSION
 from pipecat_context_hub.services.ingest.github_ingest import CloneResult, TagNotFoundError
 from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
 from pipecat_context_hub.shared import env_loading

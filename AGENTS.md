@@ -132,12 +132,11 @@ no longer isolates a `refresh`.
 
 `pipecat_version_pin` says which Pipecat version a chunk is for. Three places decide it:
 
-- `refresh` in `cli.py` decides once, after the fetch, which release the framework commit is, or how
-  many commits it is past one, as a `FrameworkVersion`. The tag that `clone_or_fetch` resolved counts
-  before `describe_framework_checkout`, which finds the nearest tag that names a release. Both
-  ingesters, `indexed_framework_version` and the skip check all use this one `FrameworkVersion`, also
-  if it says that no release is known. The skip check compares it with the label stored under
-  `repo_version_key`, because a tag can be added to a commit that is indexed already.
+- `framework_release` in `pipecat_versions.py` decides which release the framework commit is, or how
+  many commits it is past one, as a `FrameworkVersion`. `refresh` and `builds create` each ask it once,
+  after the fetch. Both ingesters, `indexed_framework_version` and the skip check all use this one
+  `FrameworkVersion`, also if it says that no release is known. The skip check compares it with the
+  label stored under `repo_version_key`, because a tag can be added to a commit that is indexed already.
 - `PipecatVersions` in `pipecat_versions.py` labels the chunks, for both ingesters. Of a checkout past a
   release, examples get that release and API source gets none. In other repos, a file gets the
   `pipecat-ai` requirement of the nearest dependency file, from its own directory up, and only one
@@ -178,9 +177,12 @@ Versioned builds (`builds/`, `services/index/postgres_versions.py`) share the da
 start, `_settle_sources` or `SourceConfig.effective_repos`, and any ingest error fails them. What
 decides their content is the lock alone. A frozen version follows no branch: `cli_builds._create`
 builds it from its stored lock. `publish_version` locks the row of the version and refuses if its
-state changed, so a freeze needs no other lock. A table that builds share goes into `_SHARED_TABLES`.
-The metadata keys that `refresh` and the builder both write are in `shared/index_metadata.py`, and
-`framework_release` alone decides which release a checkout is.
+state changed, so a freeze needs no other lock. `VersionIndexStore` takes the row that the run read,
+and refuses a version that has changed since. A command that writes reads with
+`read_versions(to_write=True)`, which checks the owners of the tables first. A table that
+builds share goes into `_SHARED_TABLES`. The metadata keys that `refresh` and the builder both write
+are in `shared/index_metadata.py`. So is `served_version`: an answer from a version must not advise
+`refresh`, which never changes one.
 
 Four rules, each enforced in one place:
 

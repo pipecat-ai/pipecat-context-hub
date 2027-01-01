@@ -8,17 +8,19 @@ and any error ends the build.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from git import Repo as GitRepo
+from git.exc import BadName, BadObject, GitCommandError
 
 from pipecat_context_hub.builds.checks import (
     Baseline,
@@ -27,10 +29,9 @@ from pipecat_context_hub.builds.checks import (
     check_release,
     check_searches,
 )
-from pipecat_context_hub.builds.lock import Lock
+from pipecat_context_hub.builds.lock import Lock, Source
 from pipecat_context_hub.builds.sources import HostedSources
 from pipecat_context_hub.services.embedding import EmbeddingIndexWriter, EmbeddingService
-from pipecat_context_hub.services.index.fts import METADATA_CONTRACT_VERSION
 from pipecat_context_hub.services.ingest.deprecation_map import (
     REGISTRY_RELATIVE_PATH,
     REMOVALS_RELATIVE_PATH,
@@ -49,12 +50,16 @@ from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.index_metadata import (
+    DEPRECATION_COMMIT_KEY,
     DOCS_HASH_KEY,
+    FRAMEWORK_PIN_KEY,
     indexed_version_metadata,
     repo_sha_key,
     repo_version_key,
+    run_metadata,
     version_label,
 )
+from pipecat_context_hub.shared.repo_access import clone_failure_message
 from pipecat_context_hub.shared.versioning import HEAD_SENTINEL
 
 if TYPE_CHECKING:
@@ -70,6 +75,15 @@ class BuildFailedError(RuntimeError):
 
     def __init__(self, reasons: list[str]) -> None:
         super().__init__("\n".join(reasons))
+
+
+@contextlib.contextmanager
+def _git_failures(slug: str) -> Iterator[None]:
+    """A commit that cannot be had is a reason like any other, and not a crash."""
+    try:
+        yield
+    except (GitCommandError, BadName, BadObject, ValueError) as exc:
+        raise BuildFailedError([clone_failure_message(slug, exc)]) from exc
 
 
 @dataclass(frozen=True)
@@ -125,8 +139,7 @@ class Builder:
         started = time.monotonic()
         await self._ingest_docs()
         path = await self._checked_out(_FRAMEWORK_REPO)
-        source = self._lock.repos[_FRAMEWORK_REPO]
-        release = await asyncio.to_thread(framework_release, path, source.commit, source.ref)
+        release = await asyncio.to_thread(self._release, path)
         # Before hours of work on a commit that is something else.
         self._require([check_release(self._lock, release)])
         for slug in sorted(self._lock.repos):
@@ -168,8 +181,7 @@ class Builder:
         lock = self._lock
 
         def read() -> str:
-            path = self._clone(lock.docs_repo)
-            self._github.ensure_commit(path, lock.docs.commit)
+            path = self._with_commit(lock.docs_repo, lock.docs)
             try:
                 blob = GitRepo(str(path)).commit(lock.docs.commit).tree[lock.docs_path]
             except KeyError as exc:
@@ -184,14 +196,51 @@ class Builder:
         self._stop_for(lock.docs_repo, result.errors)
         self._store.set_metadata(DOCS_HASH_KEY, hashlib.sha256(text.encode()).hexdigest())
 
+    def _with_commit(self, slug: str, source: Source) -> Path:
+        """The clone of *slug*, which has the commit of *source*."""
+        path = self._clone(slug)
+        with _git_failures(slug):
+            self._github.ensure_commit(path, source.commit)
+            # GitHub also gives the commits of forks by their SHA. Not refused, because a
+            # branch that was rewritten leaves such commits too, and a lock can name one.
+            if not GitRepo(str(path)).git.for_each_ref(
+                "refs/remotes/origin", "refs/tags", contains=source.commit, count=1
+            ):
+                logger.warning(
+                    "No branch or tag of %s has the commit %s. It is from a fork, or from a "
+                    "branch that was rewritten or deleted",
+                    slug,
+                    source.commit,
+                )
+        return path
+
+    def _release(self, path: Path) -> FrameworkVersion:
+        """Which release the framework commit is, or is past. A tag that was added since the
+        lock was made changes nothing."""
+        lock, source = self._lock, self._lock.repos[_FRAMEWORK_REPO]
+        if lock.version == HEAD_SENTINEL:
+            return framework_release(path, source.commit, None, lock.pipecat_version)
+        # The text of the lock is no proof that the commit was ever released.
+        try:
+            tagged = GitRepo(str(path)).git.rev_parse(
+                "--verify", "--quiet", f"refs/tags/{source.ref}^{{commit}}"
+            )
+        except GitCommandError:
+            tagged = None
+        if tagged != source.commit:
+            raise BuildFailedError(
+                [f"{_FRAMEWORK_REPO} has no tag {source.ref} of the commit {source.commit}"]
+            )
+        return framework_release(path, source.commit, source.ref, lock.pipecat_version)
+
     async def _checked_out(self, slug: str) -> Path:
         def check_out() -> Path:
-            path = self._clone(slug)
-            commit = self._lock.repos[slug].commit
-            self._github.ensure_commit(path, commit)
+            source = self._lock.repos[slug]
+            path = self._with_commit(slug, source)
             # Always, not only when HEAD is elsewhere: a clone made without a checkout has
             # no files, and an interrupted one not all of them.
-            self._github.checkout_commit(path, commit)
+            with _git_failures(slug):
+                self._github.checkout_commit(path, source.commit)
             return path
 
         return await asyncio.to_thread(check_out)
@@ -231,14 +280,15 @@ class Builder:
         stats = self._store.get_index_stats()
         pin = HEAD_SENTINEL if self._lock.version == HEAD_SENTINEL else framework.ref
         metadata = {
-            "metadata_contract_version": str(METADATA_CONTRACT_VERSION),
-            "framework_version": pin,
-            "deprecation_map_commit_sha": framework.commit,
-            "content_type_counts": json.dumps(stats["counts_by_type"]),
-            "last_refresh_at": datetime.now(UTC).isoformat(),
-            "last_refresh_duration_seconds": str(round(time.monotonic() - started, 1)),
-            "last_refresh_records_upserted": str(stats["total"]),
-            "last_refresh_error_count": "0",
+            **run_metadata(
+                at=datetime.now(UTC).isoformat(),
+                seconds=time.monotonic() - started,
+                records=stats["total"],
+                errors=0,
+                counts_by_type=stats["counts_by_type"],
+            ),
+            FRAMEWORK_PIN_KEY: pin,
+            DEPRECATION_COMMIT_KEY: framework.commit,
             **indexed_version_metadata(release),
         }
         if (label := version_label(release)) is not None:

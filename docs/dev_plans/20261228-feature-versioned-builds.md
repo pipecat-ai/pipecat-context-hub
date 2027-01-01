@@ -58,7 +58,7 @@ Out of scope: serving several versions, hosting the database, backups, the sched
 
 ## Review Focus
 
-- **The rule that prevents mixed versions** is "check releases, then resolve commits, then check releases again". A release published between the two checks discards the lock. Any path that resolves a branch without both checks is a bug. A third check just before publishing is there to stop the old version at once: a build resolved before the release holds nothing newer.
+- **The rule that prevents mixed versions** is "check releases, then resolve commits, then check releases again". A release published between the two checks discards the lock. Any path that resolves a branch without both checks is a bug. A third check just before publishing (Phase 2) is there to stop the old version at once: a build resolved before the release holds nothing newer.
 - **A freeze must not wait for a running build.** It takes no run lock. It is one short transaction on the version's row, and publishing locks the same row and refuses if the state changed since the run began. So the two can come in any order.
 - **Order of writes.** The freeze is committed before the build starts, and `/latest` moves in the same transaction that publishes the new build.
 - **A run that lost its lock must not write.** Postgres releases an advisory lock when its session ends, for example after a network failure. The publish and `/latest` writes therefore use the session that holds the lock, so they fail with it. A freeze is safe without one.
@@ -176,7 +176,7 @@ The public view of the tables above, made from one consistent read of them. It i
 | Part | Plan |
 |---|---|
 | Deciding what to freeze, build or skip; making, checking and publishing builds in Postgres; the version list; rollback; the rollover tests | 2 (this one) |
-| Serving many addresses from one hub, resolving `/latest`, hiding the database host that `get_hub_status` shows today, answering for unknown versions, replacing the "run refresh" age notice, which would otherwise appear in every answer from a frozen version after 7 days | 3 |
+| Serving many addresses from one hub, resolving `/latest`, hiding the database host that `get_hub_status` shows today, answering for unknown versions | 3 |
 | The rehearsal without Docker: HAProxy, two hubs, one Postgres, and a scheduled `builds update` | Local rehearsal, before plan 4 |
 | The same parts as containers | 4 |
 | The schedule on AWS, the hosted database with its backups and read-only role, copies of the locks, an alert when a run fails or a new release has no build after two runs | 5 |
@@ -213,9 +213,11 @@ For up to 12 hours after a release, a new version may carry the previous version
 - Store the deprecation map with each versioned build, and read the one that belongs to the build that a tool call uses. `PIPECAT_HUB_INDEX_VERSION` chooses the version that a hub answers from until plan 3.
 - Let `publish()` take further writes into its transaction, for `/latest` and the version's row. All versions share one advisory lock, held by the session that writes. The checks refuse an empty build.
 - Fetch a given commit directly when the clone doesn't have it. `checkout_commit` already checks out one that it has.
-- Resolve a lock from branches and tags. `builds create` for a version that already has a successor resolves it as of the successor's tag and stores it as frozen, so 1.18 is never refreshed. `--docs-commit` overrides the docs commit. With `--as-of TIME`, ignore later tags and take each branch's last first-parent commit before that time. With `--lock FILE`, use the file.
+- Resolve a lock from branches and tags. `builds create` for a version that already has a successor resolves it as of the successor's tag and stores it as frozen, so 1.18 is never refreshed. `--docs-commit` overrides the docs commit. With `--as-of TIME`, ignore later tags and take each branch's last first-parent commit before that time. With `--lock FILE`, use the file, which may name only the hosted sources, and as the release only the commit of its tag.
 - Read the docs with `git show <commit>:llms-full.txt`, apply the crawler's size limit, and pass the text to `DocsCrawler.ingest(prefetched_text=…)`. It reports text without any page as an error, which fails the build.
 - Write a builder that composes the existing ingesters over an empty index. Don't call `refresh`: most of its code handles changes to an existing index. Move two things into helpers that both use, so they can't drift: deciding which Pipecat release the checkout is, which now labels every source record, and the metadata stamped for it.
+- An answer from a version never advises `refresh`, which doesn't change one. A frozen version gets no age notice. An active one gets it when the last comparison with its sources, not the build, is too old.
+- Dropped: a clone cache path of its own in `StorageConfig`. The clones of a build stay in `data_dir / "repos"`, as for `refresh`, and nothing needs them elsewhere.
 - Run the checks below on the unpublished build, store the report, then publish.
 - Record build time, database size of a build and clone cache size under Findings.
 
@@ -330,14 +332,14 @@ Whether it ships during this plan or later, the first run after the tag is watch
 - **Postgres is the only place for versioned builds.** The hosted hubs share one database, so a second, file-based way to publish would be code that nobody runs. A developer can run the whole flow against a Postgres container.
 - **The state is stored, not derived on each run.** Deriving it from tags alone would thaw 1.19 if a tag were deleted or a tag listing came back incomplete.
 - **A Git tag is the release signal.** It's what the builder checks out. The 1.19.0 tag and its PyPI upload were 90 seconds apart.
-- **Pin the docs through Git, not by saving the website's file.** A commit can be fetched again years later and compared.
+- **Pin the docs through Git, not by saving the website's file.** A commit can be fetched again years later and compared. See `docs/decisions/20270101-versioned-builds.md`, also for what makes a version live.
 - **Frozen doesn't mean never rebuilt.** A new index format or embedding model requires rebuilding every version, and the lock makes that possible without changing content.
 
 ### Growth
 
 Every release adds a version, about 28 a year at today's pace. A build of the hosted list takes about 450 MB (1.19.0), so frozen versions add roughly 13 GB a year to the one database. Hubs hold no index files, and an idle version used almost no database memory in that test. This plan doesn't retire versions. When that is wanted, it means deleting the version's rows and dropping four tables.
 
-A change to the table format needs care: a hub reads only builds of its own format, and it changed three times before 0.11.0. Fill a second database from the saved locks, then point the hubs at it.
+A change to the table format needs care: a hub reads only builds of its own format, and it changed three times before 0.11.0. Fill a second database from the saved locks, then point the hubs at it. In the same database, `builds create` also replaces a build that it can't read, but hubs of the older release then have none.
 
 ### Dependencies
 
@@ -357,7 +359,6 @@ A change to the table format needs care: a hub reads only builds of its own form
 | Address | `PostgresIndexStore` | `PostgresServingIndex`, plan 3 | A version name or `local` |
 | `builds check` | Phase 2 | The rehearsal, plans 4 and 5 | Hourly. Never waits for a build. Exit 0: checked, with or without a freeze. 1: the tags couldn't be read |
 | `builds update` | Phase 2 | The rehearsal, plans 4 and 5 | Safe to repeat or kill. Exit 0: all good or nothing to do. 1: a build or lookup failed, and what was live still is. 75: another run holds the lock |
-| Clone cache path | Phase 1, `StorageConfig` | Both ingesters | Defaults to today's location |
 | Repo list | `hosted_sources.toml` | Builder only | Never merged with user settings |
 
 ## Architecture & Call Flow

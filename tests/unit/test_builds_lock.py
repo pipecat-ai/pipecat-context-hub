@@ -6,12 +6,13 @@ import json
 from typing import Any
 
 import pytest
+from packaging.version import Version
 
 from pipecat_context_hub.builds.lock import Lock, LockError, Source
-from pipecat_context_hub.builds.resolve import final_releases, successor_of
-from pipecat_context_hub.builds.sources import load_hosted_sources
+from pipecat_context_hub.builds.resolve import Release, final_releases, successor_of
+from pipecat_context_hub.builds.sources import load_hosted_sources, require_hosted
 from pipecat_context_hub.shared.config import SourceConfig
-from pipecat_context_hub.shared.versioning import is_version_name
+from pipecat_context_hub.shared.versioning import is_version_name, version_name, version_order
 
 _A, _B = "a" * 40, "b" * 40
 
@@ -68,6 +69,7 @@ def _changed(path: str, value: object) -> str:
         "[]",
         "[" * 100_000,
         '{"schema": 1, "schema": 1}',
+        '{"schema": ' + "1" * 5000 + "}",
         _changed("schema", 2),
         _changed("schema", True),
         _changed("extra", 1),
@@ -110,6 +112,40 @@ def test_version_names() -> None:
     assert not any(map(is_version_name, bad))
 
 
+def test_the_name_and_order_of_a_version() -> None:
+    names = ["0.9", "1.9", "1.10", "2.0", "10.0"]
+    for name in names:
+        release = Version(f"{name}.3")
+        assert version_name(release) == name
+        assert Release(release, f"v{name}.3", _A).minor == version_order(name)
+    assert sorted(["head", *reversed(names)], key=version_order) == [*names, "head"]
+
+
+_PIPECAT = "pipecat-ai/pipecat"
+
+
+@pytest.mark.parametrize(
+    "changes, named",
+    [
+        ({}, None),
+        ({"repos": {_PIPECAT: Source("v1.19.0", _A)}}, None),
+        ({"docs_repo": "someone/docs"}, "someone/docs"),
+        ({"docs_path": "private.txt"}, "private.txt"),
+        ({"repos": {_PIPECAT: Source("v1.19.0", _A), "someone/x": Source("a", _A)}}, "someone/x"),
+        ({"repos": {}}, _PIPECAT),
+        ({"repos": {"pipecat-ai/pipecat-examples": Source("main", _A)}}, _PIPECAT),
+    ],
+)
+def test_a_given_lock_names_only_hosted_sources(changes: dict[str, Any], named: str | None) -> None:
+    hosted = load_hosted_sources()
+    lock = _lock(**({"repos": {slug: Source("main", _A) for slug in hosted.repos}} | changes))
+    if named is None:
+        require_hosted(lock, hosted)
+        return
+    with pytest.raises(LockError, match=named):
+        require_hosted(lock, hosted)
+
+
 _TAGS = f"""
 {_A}\trefs/tags/v1.9.0
 {_A}\trefs/tags/v1.10.0
@@ -136,6 +172,7 @@ def test_final_releases() -> None:
     assert after(1, 9) == "v1.10.0"  # not the patch, which came later
     assert after(1, 10) == "v2.0.0"
     assert after(2, 0) is None
+    assert successor_of(version_order("head"), found) is None
 
 
 def test_the_hosted_sources() -> None:

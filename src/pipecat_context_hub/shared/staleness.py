@@ -14,7 +14,9 @@ the CLI's ``_dispatch``) annotate every tool response with an
     }}
 
 The field is **absent** when the index is fresh (or its age is unknown), so
-the common case carries zero noise. The signal arrives exactly where an agent
+the common case carries zero noise. In a version that ``builds create`` made, the age counts
+from when it was last compared with its sources (``last_checked_at``), and the hint names
+``builds create``, because ``refresh`` never changes a version. A frozen one is never stale. The signal arrives exactly where an agent
 is already looking — inside the response it asked for — with the remediation
 command attached, mirroring the CLI's exit-2 "run refresh" contract.
 
@@ -30,6 +32,7 @@ import os
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from pipecat_context_hub.shared.index_metadata import served_version
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 
 if TYPE_CHECKING:
@@ -86,10 +89,31 @@ def staleness_info(index_store: ServingIndex) -> dict[str, Any] | None:
     return None
 
 
+def _age_days(since: datetime) -> float:
+    return (datetime.now(timezone.utc) - since).total_seconds() / 86400
+
+
 def _staleness_info(index_store: ServingIndex) -> dict[str, Any] | None:
     threshold = _stale_after_days()
     if threshold <= 0:
         return None
+
+    version = served_version(index_store)
+    if version is not None:
+        if version.checked_at is None:
+            return None
+        age_days = _age_days(version.checked_at)
+        if age_days < threshold:
+            return None
+        return {
+            "last_checked_at": version.checked_at.isoformat(),
+            "age_days": round(age_days, 1),
+            "hint": (
+                f"{version.name} was last compared with its sources {age_days:.0f} days ago. The "
+                "operator of this hub can update it with 'pipecat-context-hub builds create "
+                f"--version {version.name}'."
+            ),
+        }
 
     last_refresh_at = index_store.get_all_metadata().get("last_refresh_at")
     if not last_refresh_at:
@@ -103,7 +127,7 @@ def _staleness_info(index_store: ServingIndex) -> dict[str, Any] | None:
     if refreshed.tzinfo is None:
         refreshed = refreshed.replace(tzinfo=timezone.utc)
 
-    age_days = (datetime.now(timezone.utc) - refreshed).total_seconds() / 86400
+    age_days = _age_days(refreshed)
     if age_days < threshold:
         return None
 

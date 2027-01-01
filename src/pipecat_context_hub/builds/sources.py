@@ -12,6 +12,7 @@ from datetime import date, datetime
 from importlib.resources import files
 from typing import Any
 
+from pipecat_context_hub.builds.lock import Lock, LockError
 from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 from pipecat_context_hub.shared.repo_slug import is_valid_repo_slug
 
@@ -41,6 +42,19 @@ class HostedSources:
     #: Repos of which few or no records are expected.
     may_be_empty: frozenset[str]
     searches: tuple[CheckSearch, ...]
+
+
+def require_hosted(lock: Lock, sources: HostedSources) -> None:
+    """Refuse a lock from outside that names anything but the hosted sources, or not Pipecat."""
+    others = [slug for slug in lock.repos if slug not in sources.repos]
+    if lock.docs_repo != sources.docs_repo:
+        others.append(lock.docs_repo)
+    if others:
+        raise LockError(f"Not a hosted repo: {', '.join(others)}")
+    if lock.docs_path != sources.docs_path:
+        raise LockError(f"The docs are in {sources.docs_path}, not {lock.docs_path}")
+    if _FRAMEWORK_REPO not in lock.repos:
+        raise LockError(f"The lock has no {_FRAMEWORK_REPO}")
 
 
 def load_hosted_sources() -> HostedSources:

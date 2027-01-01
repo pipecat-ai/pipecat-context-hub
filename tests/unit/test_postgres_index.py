@@ -1539,13 +1539,13 @@ class TestBuilds:
         """Between the check of the schema and the creation of the tables."""
         other = f"other_{uuid.uuid4().hex[:12]}"
         role = sql.Identifier(other)
-        refuse = pg.PostgresIndexStore._refuse_unsafe_objects
+        refuse = pg._refuse_unsafe_objects
 
         with psycopg.connect(database, autocommit=True) as conn:
 
-            def then_plant(store: Any) -> None:
-                refuse(store)
-                monkeypatch.setattr(pg.PostgresIndexStore, "_refuse_unsafe_objects", refuse)
+            def then_plant(writer: Any, location: str) -> None:
+                refuse(writer, location)
+                monkeypatch.setattr(pg, "_refuse_unsafe_objects", refuse)
                 conn.execute(sql.SQL("GRANT ALL ON SCHEMA pipecat_hub TO {}").format(role))
                 conn.execute(sql.SQL("SET ROLE {}").format(role))
                 conn.execute("CREATE TABLE pipecat_hub.live (address text, build int)")
@@ -1553,7 +1553,7 @@ class TestBuilds:
 
             conn.execute(sql.SQL("CREATE ROLE {}").format(role))
             try:
-                monkeypatch.setattr(pg.PostgresIndexStore, "_refuse_unsafe_objects", then_plant)
+                monkeypatch.setattr(pg, "_refuse_unsafe_objects", then_plant)
                 with pytest.raises(IndexUnavailableError, match=rf"hub\.live belongs .*{other}"):
                     pg.PostgresIndexStore(storage)
             finally:
@@ -2356,7 +2356,7 @@ class _World:
         patch.setattr(
             pipecat_versions,
             "describe_framework_checkout",
-            lambda path, commit: pipecat_versions.FrameworkVersion(_VERSIONS[commit], 0),
+            lambda path, commit, *_: pipecat_versions.FrameworkVersion(_VERSIONS[commit], 0),
         )
         patch.setattr(EmbeddingService, "ensure_model", lambda self: None)
         patch.setattr(EmbeddingService, "embed_records", lambda self, records: records)
@@ -3918,17 +3918,21 @@ class TestAddress:
         config_file.chmod(0o600)
         monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
         monkeypatch.setenv("PIPECAT_HUB_DATABASE_URL", "postgresql://db/from-env")
+        monkeypatch.setenv("PIPECAT_HUB_INDEX_VERSION", "1.19")
         env = script._scratch_env(tmp_path / "scratch", tainted_repos="a/b")
         for key in [key for key in os.environ if key.startswith("PIPECAT_HUB_")]:
             monkeypatch.delenv(key)
         for key, value in env.items():
             monkeypatch.setenv(key, value)
-        (tmp_path / ".env").write_text("PIPECAT_HUB_DATABASE_URL=postgresql://db/from-dotenv\n")
+        (tmp_path / ".env").write_text(
+            "PIPECAT_HUB_DATABASE_URL=postgresql://db/from-dotenv\nPIPECAT_HUB_INDEX_VERSION=1.18\n"
+        )
         monkeypatch.chdir(tmp_path)
         load_env_layers()
         storage = StorageConfig()
         assert storage.database_url is None
         assert storage.data_dir == tmp_path / "scratch"
+        assert storage.index_version == "local"  # `refresh` refuses any other
 
     def test_every_script_that_refreshes_stays_off_the_database(self) -> None:
         """A data dir of its own does not isolate a `refresh` any more."""
@@ -3938,7 +3942,8 @@ class TestAddress:
         }
         isolated = {
             ".py": "env = scratch_env(|env=scratch_env(",
-            ".sh": 'export PIPECAT_HUB_DATABASE_URL="" PIPECAT_HUB_CONFIG_FILE=""',
+            ".sh": 'export PIPECAT_HUB_DATABASE_URL="" PIPECAT_HUB_CONFIG_FILE=""'
+            ' PIPECAT_HUB_INDEX_VERSION="local"',
         }
         found = set()
         for folder in ("scripts", "dashboard", "tests/integration", "tests/benchmarks"):

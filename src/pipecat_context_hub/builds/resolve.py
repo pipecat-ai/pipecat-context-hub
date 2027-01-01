@@ -26,7 +26,12 @@ from pipecat_context_hub.services.ingest.pipecat_versions import (
     describe_framework_checkout,
 )
 from pipecat_context_hub.shared.repo_access import clone_failure_message
-from pipecat_context_hub.shared.versioning import HEAD_SENTINEL, parse_release_version
+from pipecat_context_hub.shared.versioning import (
+    HEAD_SENTINEL,
+    parse_release_version,
+    version_name,
+    version_order,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +50,13 @@ class Release(NamedTuple):
     commit: str
 
     @property
-    def minor(self) -> tuple[int, int]:
-        return self.version.major, self.version.minor
+    def minor(self) -> tuple[float, float]:
+        return version_order(self.name)
+
+    @property
+    def name(self) -> str:
+        """The name of the version that it belongs to, such as 1.19."""
+        return version_name(self.version)
 
 
 def final_releases(ls_remote: str) -> list[Release]:
@@ -69,8 +79,9 @@ def final_releases(ls_remote: str) -> list[Release]:
     return sorted(found.values())
 
 
-def successor_of(minor: tuple[int, int], releases: Iterable[Release]) -> Release | None:
-    """The release that ended *minor*: the first one of the next minor or major version."""
+def successor_of(minor: tuple[float, float], releases: Iterable[Release]) -> Release | None:
+    """The release that ended *minor*: the first one of the next minor or major version.
+    None for that of head, which never ends."""
     return min((r for r in releases if r.minor > minor), default=None)
 
 
@@ -91,7 +102,11 @@ class Resolver:
 
     def releases(self) -> list[Release]:
         """Pipecat's final releases, as GitHub has them now."""
-        output = GitRepo(self.clone(_FRAMEWORK_REPO)).git.ls_remote("--tags", "origin")
+        path = self.clone(_FRAMEWORK_REPO)
+        try:
+            output = GitRepo(path).git.ls_remote("--tags", "origin")
+        except GitCommandError as exc:
+            raise ResolveError(clone_failure_message(_FRAMEWORK_REPO, exc)) from exc
         found = final_releases(str(output))
         if not found:
             # Never true. An empty answer must not look as if every release had gone.
@@ -100,10 +115,7 @@ class Resolver:
 
     def superseded_by(self, version: str) -> str | None:
         """The release that ended *version*. None while it is the newest, and for head."""
-        if version == HEAD_SENTINEL:
-            return None
-        major, minor = map(int, version.split("."))
-        successor = successor_of((major, minor), self.releases())
+        successor = successor_of(version_order(version), self.releases())
         return None if successor is None else str(successor.version)
 
     def resolve(
@@ -139,13 +151,14 @@ class Resolver:
             framework = self._branch_commit(_FRAMEWORK_REPO, None, as_of)
             if framework is None:
                 raise ResolveError(f"{_FRAMEWORK_REPO} has no commit before {as_of}")
-            last = describe_framework_checkout(self.clone(_FRAMEWORK_REPO), framework.commit)
+            path = self.clone(_FRAMEWORK_REPO)
+            last = describe_framework_checkout(path, framework.commit, before=as_of)
             if last.version is None:
                 raise ResolveError("No Pipecat release comes before this commit of its main branch")
             pipecat_version = last.version
             docs_branch = sources.docs_head_branch
         else:
-            own = [r for r in releases if f"{r.version.major}.{r.version.minor}" == version]
+            own = [r for r in releases if r.name == version]
             if not own:
                 raise ResolveError(f"Pipecat has no final release of {version}")
             newest = own[-1]

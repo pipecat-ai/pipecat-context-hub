@@ -805,7 +805,8 @@ def status_command(ctx: click.Context) -> None:
     """Index health: freshness, record counts, repo coverage, reranker state.
 
     Check ``last_refresh_at`` — if it is stale (or predates a pipecat-ai
-    upgrade), run 'pipecat-context-hub refresh'.
+    upgrade), run 'pipecat-context-hub refresh'. That never changes a versioned
+    build (PIPECAT_HUB_INDEX_VERSION).
     """
     _invoke(ctx, "get_hub_status", {}, needs_embeddings=False)
 

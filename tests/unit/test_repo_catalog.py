@@ -416,7 +416,7 @@ class TestSlugGrammar:
             "cli.py": 1,  # log level
             "cli_install.py": 1,  # subprocess output
             "server/http_transport.py": 3,  # host names
-            "services/ingest/github_ingest.py": 10,  # SHAs, a tag's `v`, a file path
+            "services/ingest/github_ingest.py": 11,  # SHAs, a tag's `v`, a file path
             "services/ingest/rst_type_parser.py": 2,
             "services/ingest/taxonomy.py": 2,  # dir name, README text
             "services/retrieval/rerank.py": 2,

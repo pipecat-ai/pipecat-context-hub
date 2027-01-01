@@ -44,6 +44,7 @@ from pipecat_context_hub.shared.paths import (
     shown_path,
 )
 from pipecat_context_hub.shared.terminal import install_output_escaping, shown
+from pipecat_context_hub.shared.versioning import LOCAL_INDEX
 
 _module_logger = logging.getLogger(__name__)
 
@@ -339,6 +340,7 @@ def scratch_env(data_dir: Path) -> dict[str, str]:
         **os.environ,
         _DATA_DIR_ENV_VAR: str(data_dir),
         DATABASE_URL_ENV: "",
+        INDEX_VERSION_ENV: LOCAL_INDEX,  # a version needs that database
         _CONFIG_FILE_ENV_VAR: "",
     }
 

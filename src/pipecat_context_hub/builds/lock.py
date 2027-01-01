@@ -19,6 +19,7 @@ from pipecat_context_hub.shared.versioning import (
     HEAD_SENTINEL,
     is_version_name,
     parse_release_version,
+    version_name,
 )
 
 SCHEMA: Final = 1
@@ -31,12 +32,6 @@ _DOCS_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 class LockError(ValueError):
     """A text that is not a lock."""
-
-
-def version_name(pipecat_version: str) -> str:
-    """``1.19`` for ``1.19.2``."""
-    version = parse_release_version(pipecat_version)
-    return f"{version.major}.{version.minor}"
 
 
 @dataclass(frozen=True)
@@ -66,7 +61,7 @@ class Lock:
     def __post_init__(self) -> None:
         _require(is_version_name(self.version), "a version", self.version)
         try:
-            name = version_name(self.pipecat_version)
+            name = version_name(parse_release_version(self.pipecat_version))
         except InvalidVersion:
             name = ""
         fits = name and self.version in (HEAD_SENTINEL, name)
@@ -109,7 +104,9 @@ class Lock:
             data = json.loads(text, object_pairs_hook=_unrepeated)
         except RecursionError as exc:
             raise LockError("The lock is nested too deeply") from exc
-        except json.JSONDecodeError as exc:
+        except LockError:
+            raise
+        except ValueError as exc:  # also for a number with too many digits
             raise LockError(f"The lock is not JSON: {exc}") from exc
         top = _fields(data, "the lock", "schema", "version", "pipecat_version", "sources")
         if type(top["schema"]) is not int or top["schema"] != SCHEMA:

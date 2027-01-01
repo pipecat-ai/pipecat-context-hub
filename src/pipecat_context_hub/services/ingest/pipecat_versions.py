@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Iterable
+from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
@@ -149,7 +150,13 @@ class FrameworkVersion(NamedTuple):
     commits_ahead: int | None = None
 
 
-def describe_framework_checkout(repo_path: Path, commit: str = "HEAD") -> FrameworkVersion:
+def describe_framework_checkout(
+    repo_path: Path,
+    commit: str = "HEAD",
+    version: str | None = None,
+    *,
+    before: datetime | None = None,
+) -> FrameworkVersion:
     """Find the release tag that is nearest to *commit*, among those that it contains.
 
     A ``head`` refresh tracks the default branch, where that tag is a floor rather than an
@@ -158,7 +165,8 @@ def describe_framework_checkout(repo_path: Path, commit: str = "HEAD") -> Framew
     tell "this index *is* 1.5.0" from "this index is somewhere after 1.5.0".
 
     A tag that names no release does not count. Of several releases on one commit, the
-    highest does, so a final release and not its release candidate.
+    highest does, so a final release and not its release candidate. With *version*, only the
+    tags of that release count, and with *before*, only those made before that time.
 
     If git fails, no release is known: callers stamp provenance from this, so a wrong answer
     is worse than none. The reason is logged rather than raised.
@@ -166,15 +174,20 @@ def describe_framework_checkout(repo_path: Path, commit: str = "HEAD") -> Framew
     try:
         git = GitRepo(str(repo_path)).git
         tags = git.for_each_ref(
-            "refs/tags", merged=commit, format="%(refname:strip=2) %(objectname) %(*objectname)"
+            "refs/tags",
+            merged=commit,
+            format="%(refname:strip=2) %(creatordate:unix) %(objectname) %(*objectname)",
         )
         # `git describe` stops at the nearest tag of any name, and prefers an annotated one
         # on the same commit. So it gets to see one tag for each released commit.
         releases: dict[str, tuple[Version, str]] = {}
         for line in tags.splitlines():
-            name, *objects = line.split()  # of an annotated tag, the last one is its commit
-            if (version := exact_release_version(name)) is not None:
-                release = (Version(version), name)
+            name, made, *objects = line.split()  # an annotated tag's last one is its commit
+            if before is not None and int(made) >= before.timestamp():
+                continue
+            found = exact_release_version(name)
+            if found is not None and version in (None, found):
+                release = (Version(found), name)
                 releases[objects[-1]] = max(release, releases.get(objects[-1], release))
         if not releases:
             return FrameworkVersion()
@@ -190,18 +203,21 @@ def describe_framework_checkout(repo_path: Path, commit: str = "HEAD") -> Framew
         return FrameworkVersion()
 
 
-def framework_release(repo_path: Path, commit: str, tag: str | None) -> FrameworkVersion:
+def framework_release(
+    repo_path: Path, commit: str, tag: str | None, last: str | None = None
+) -> FrameworkVersion:
     """The release that *commit* of the framework is, or is past.
 
     *tag*, from which the commit was resolved, counts if it names a release: the commit can
     have the tag of another one too. A default-branch checkout has no tag, and git accepts
-    tags that name no release; the nearest release tag is then only a floor.
+    tags that name no release; the nearest release tag is then only a floor. *last* is that
+    release where it was decided before, so that a tag added since then changes nothing.
     """
     exact = exact_release_version(tag)
     return (
         FrameworkVersion(exact, 0)
         if exact is not None
-        else describe_framework_checkout(repo_path, commit)
+        else describe_framework_checkout(repo_path, commit, last)
     )
 
 

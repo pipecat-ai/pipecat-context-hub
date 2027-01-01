@@ -701,7 +701,8 @@ class HubStatusOutput(BaseModel):
         default_factory=list,
         description="Configured repos that have no indexed records (configured "
         "but not yet refreshed, or empty), spelled as configured (not casefolded, "
-        "unlike indexed_repos). Empty when the counts could not be read. "
+        "unlike indexed_repos). Empty when the counts could not be read, and for a "
+        "versioned build, which the configured repos do not decide. "
         "May name private repos configured locally; leave it out of public issue reports.",
     )
     catalog_groups_not_indexed: list[str] = Field(

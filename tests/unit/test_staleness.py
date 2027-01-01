@@ -17,6 +17,7 @@ from mcp import types
 from pipecat_context_hub.cli import main
 from pipecat_context_hub.server.main import create_server
 from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
+from pipecat_context_hub.shared.index_metadata import ServedVersion
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.staleness import annotate_response, staleness_info
 
@@ -123,6 +124,19 @@ class TestStalenessInfo:
         monkeypatch.setenv("PIPECAT_HUB_STALE_AFTER_DAYS", "soon")
         assert staleness_info(_store_refreshed_days_ago(1)) is None
         assert staleness_info(_store_refreshed_days_ago(365)) is not None
+
+    @pytest.mark.parametrize("checked, stale", [(None, False), (1, False), (21, True)])
+    def test_a_version_counts_from_its_last_check(self, checked: int | None, stale: bool):
+        """Its build can be old without being outdated, and `refresh` never changes it."""
+        store = _store_refreshed_days_ago(365)
+        now = datetime.now(timezone.utc)
+        when = None if checked is None else now - timedelta(days=checked)
+        store.served_version.return_value = ServedVersion("1.19", when)
+        info = staleness_info(store)
+        assert (info is not None) == stale
+        if info is not None:
+            assert when is not None and info["last_checked_at"] == when.isoformat()
+            assert "builds create --version 1.19" in info["hint"] and "refresh" not in str(info)
 
     def test_store_errors_mean_unknown(self):
         store = MagicMock()
