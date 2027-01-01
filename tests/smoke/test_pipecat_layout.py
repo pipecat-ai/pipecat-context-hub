@@ -22,6 +22,7 @@ from tests.smoke.invariants import (
     assert_capability_tags_non_empty,
     assert_discovery_yields_code_files,
     assert_every_discovered_dir_has_taxonomy_entry,
+    assert_no_example_dir_missed,
     assert_no_junk_entries,
 )
 
@@ -53,6 +54,10 @@ def fixture_repo_root(
 
 def test_discovery_yields_code_files(fixture_repo_root: Path) -> None:
     assert_discovery_yields_code_files(fixture_repo_root)
+
+
+def test_no_example_dir_missed(fixture_repo_root: Path) -> None:
+    assert_no_example_dir_missed(fixture_repo_root)
 
 
 def test_every_discovered_dir_has_taxonomy_entry(fixture_repo_root: Path) -> None:

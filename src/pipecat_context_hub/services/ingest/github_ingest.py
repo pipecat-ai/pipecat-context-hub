@@ -72,6 +72,9 @@ _CODE_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
+# The code files that are programs, not config or data.
+_SOURCE_EXTENSIONS: frozenset[str] = _CODE_EXTENSIONS - {".json", ".yaml", ".yml", ".toml"}
+
 # Directories to skip during traversal.
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -376,7 +379,7 @@ def _find_example_dirs(repo_root: Path, unlisted: Unlisted | None = None) -> lis
       etc.). When a category/topic dir contains code files directly (flat
       file layout), it's returned as-is.
     - **No examples/ dir** (e.g. ``pipecat-ai/pipecat-examples``): falls back
-      to scanning root-level directories that contain code files.
+      to the root-level directories that hold code, at any depth.
     """
     examples_dir = repo_root / "examples"
     if is_plain_dir(examples_dir):
@@ -438,28 +441,38 @@ def _discover_under_examples(examples_dir: Path, unlisted: Unlisted | None = Non
 def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Discover example dirs at the repo root (no ``examples/`` dir).
 
-    When no qualifying subdirectories are found (e.g. single-project repos
+    A directory with a code file directly in it is an example. If the repo has
+    one, its other directories are examples too when they hold source code
+    further down (``twilio-chatbot/inbound/bot.py``). Nested config and data
+    alone do not count: a folder such as ``spec/2.5.0/*.json`` is no example.
+
+    When no directory has a code file directly in it (e.g. single-project repos
     where all code lives under ``src/``), falls back to returning the repo
-    root itself so that ``_iter_code_files`` can recurse into it.
+    root itself so that ``_iter_code_files`` can recurse into it. Nested code
+    must not prevent that: the root covers it already, and ``src/`` with it.
     """
-    result: list[Path] = []
+    direct: set[Path] = set()
+    candidates: list[Path] = []
     for child in list_dir(repo_root, unlisted):
         if not is_plain_dir(child):
             continue
         if child.name.startswith(".") or child.name in _NON_EXAMPLE_ROOT_DIRS:
             continue
-        # Only include dirs that directly contain code files.
+        candidates.append(child)
         entries = list_dir(child, unlisted)
-        has_code = any(f.suffix in _CODE_EXTENSIONS for f in entries if is_plain_file(f))
-        if has_code:
-            result.append(child)
+        if any(f.suffix in _CODE_EXTENSIONS for f in entries if is_plain_file(f)):
+            direct.add(child)
 
-    # Fallback: treat the whole repo as a single example when no qualifying
-    # subdirectories are found (e.g. src/-layout packages).
-    if not result:
-        result.append(repo_root)
+    # Fallback: treat the whole repo as a single example (e.g. src/-layout packages).
+    if not direct:
+        return [repo_root]
 
-    return result
+    return [
+        child
+        for child in candidates
+        if child in direct
+        or any(f.suffix in _SOURCE_EXTENSIONS for f in _iter_code_files(child, unlisted))
+    ]
 
 
 def _iter_code_files(

@@ -1528,6 +1528,32 @@ class TestGitHubRepoIngester:
         assert any("chatbot" in p for p in paths)
         assert any("storytelling" in p for p in paths)
 
+    async def test_an_example_with_code_only_in_subfolders(self, tmp_path: Path):
+        """It is indexed, with the metadata of its folder."""
+        repo_dir = _create_fake_repo(
+            tmp_path / "data" / "repos",
+            "test-org_test-examples",
+            {
+                "websocket/bot.py": "def run(): pass\n",
+                "twilio-chatbot/README.md": "# Twilio\n\nA phone bot.\n",
+                "twilio-chatbot/inbound/bot.py": "def inbound(): pass\n",
+            },
+        )
+        writer = _make_mock_writer()
+        config = self._make_config(tmp_path, repos=["test-org/test-examples"])
+        ingester = GitHubRepoIngester(config, writer)
+
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, "a" * 40, None)
+        ):
+            result = await ingester.ingest()
+
+        assert result.errors == []
+        records: list[ChunkedRecord] = writer.upsert.call_args[0][0]
+        [record] = [r for r in records if r.path == "twilio-chatbot/inbound/bot.py"]
+        assert "twilio" in record.metadata["capability_tags"]
+        assert record.metadata["readme_content"].startswith("# Twilio")
+
     async def test_a_nul_is_a_space_before_the_code_is_cut(self, tmp_path: Path):
         """Postgres stores a space for it. "def" and a space start a function, "def" and NUL
         do not, so cutting first would give the two storages texts that are cut differently."""
@@ -1604,6 +1630,41 @@ class TestDiscoverRootLevelExamples:
         result = _discover_root_level_examples(tmp_path)
         assert result == [bot]
         assert tmp_path not in result
+
+    def test_finds_examples_whose_code_is_in_subfolders(self, tmp_path: Path):
+        """The layout of pipecat-examples: most folders have only a README at their top."""
+        for path in [
+            "websocket/bot.py",
+            "twilio-chatbot/inbound/bot.py",
+            "simple-chatbot/client/web/src/app.ts",
+        ]:
+            (tmp_path / path).parent.mkdir(parents=True)
+            (tmp_path / path).write_text("pass")
+
+        result = _discover_root_level_examples(tmp_path)
+        assert {r.name for r in result} == {"websocket", "twilio-chatbot", "simple-chatbot"}
+
+    def test_nested_config_data_and_skipped_folders_are_no_examples(self, tmp_path: Path):
+        for path in [
+            "bot/bot.py",
+            "spec/2.5.0/rtvi.json",
+            "prompts/default/config.yaml",
+            "client/node_modules/pkg/index.js",
+            "scripts/release/run.py",
+            "images/icons/logo.png",
+        ]:
+            (tmp_path / path).parent.mkdir(parents=True)
+            (tmp_path / path).write_text("{}")
+
+        assert _discover_root_level_examples(tmp_path) == [tmp_path / "bot"]
+
+    def test_nested_code_alone_keeps_the_root_fallback(self, tmp_path: Path):
+        """Else ``src/`` would leave the index as soon as another folder has nested code."""
+        for path in ["src/pkg/main.py", "clients/web/app.ts"]:
+            (tmp_path / path).parent.mkdir(parents=True)
+            (tmp_path / path).write_text("pass")
+
+        assert _discover_root_level_examples(tmp_path) == [tmp_path]
 
 
 # ---------------------------------------------------------------------------

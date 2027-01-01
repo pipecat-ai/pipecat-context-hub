@@ -12,6 +12,14 @@ This changelog retains repository and Context Hub package history.
 
 ## [Unreleased]
 
+### Fixed
+- **Most of `pipecat-examples` was never indexed.** In a repo without an `examples/` folder, only
+  the folders with a code file directly in them counted as examples. 26 of the 41 folders of
+  `pipecat-ai/pipecat-examples` keep their code in subfolders, so `simple-chatbot`,
+  `twilio-chatbot`, `phone-chatbot` and others were missing from `search_examples`. They are indexed
+  now. **Run `pipecat-context-hub refresh --force` once after upgrading**: without it, a repo with no
+  new commits is skipped and its missing folders stay missing.
+
 ## [0.11.0] - 2026-12-31
 
 **After upgrading, run `pipecat-context-hub refresh --force` once.** An existing index works without

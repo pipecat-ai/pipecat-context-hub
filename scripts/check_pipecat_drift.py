@@ -70,6 +70,7 @@ from tests.smoke.invariants import (  # noqa: E402
     assert_capability_tags_non_empty,
     assert_discovery_yields_code_files,
     assert_every_discovered_dir_has_taxonomy_entry,
+    assert_no_example_dir_missed,
     assert_no_junk_entries,
 )
 
@@ -193,6 +194,10 @@ def _run_checks(repo_root: Path, result: RepoResult) -> None:
         (
             "assert_discovery_yields_code_files",
             lambda: assert_discovery_yields_code_files(repo_root),
+        ),
+        (
+            "assert_no_example_dir_missed",
+            lambda: assert_no_example_dir_missed(repo_root),
         ),
         (
             "assert_every_discovered_dir_has_taxonomy_entry",

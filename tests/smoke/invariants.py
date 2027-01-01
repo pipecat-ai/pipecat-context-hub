@@ -24,10 +24,14 @@ from typing import Iterable
 
 from pipecat_context_hub.services.ingest.github_ingest import (
     _CODE_EXTENSIONS,
+    _NON_EXAMPLE_ROOT_DIRS,
+    _SKIP_DIRS,
     _find_example_dirs,
 )
-from pipecat_context_hub.services.ingest.ingest_filters import is_plain_file
+from pipecat_context_hub.services.ingest.ingest_filters import is_plain_dir, is_plain_file
 from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
+
+_SOURCE_SUFFIXES = frozenset({".py", ".js", ".ts", ".jsx", ".tsx"})
 
 
 def _iter_discovered_dirs(repo_root: Path) -> list[Path]:
@@ -65,6 +69,33 @@ def assert_discovery_yields_code_files(repo_root: Path) -> None:
         f"No discovered example dir under {repo_root} contains code files "
         f"with extensions {sorted(_CODE_EXTENSIONS)}; discovered={discovered!r}"
     )
+
+
+def assert_no_example_dir_missed(repo_root: Path) -> None:
+    """Every source file in an example folder must be under a discovered dir.
+
+    The other invariants check only what discovery returns, so they passed while
+    26 of the 41 folders of pipecat-examples were missing. This one looks for the
+    files itself, without the discovery code.
+    """
+    examples = repo_root / "examples"
+    base = examples if is_plain_dir(examples) else repo_root
+    discovered = _iter_discovered_dirs(repo_root)
+    missed: set[str] = set()
+    for path in base.rglob("*"):
+        parts = path.relative_to(base).parts
+        if len(parts) < 2 or parts[0].startswith("."):
+            continue  # Not in an example folder.
+        if base == repo_root and parts[0] in _NON_EXAMPLE_ROOT_DIRS:
+            continue
+        if path.suffix not in _SOURCE_SUFFIXES or _SKIP_DIRS.intersection(parts):
+            continue
+        # ``examples/`` itself is discovered only for the files directly in it.
+        if is_plain_file(path) and not any(
+            path.is_relative_to(d) for d in discovered if d != examples
+        ):
+            missed.add(path.relative_to(repo_root).as_posix())
+    assert not missed, f"Source files that no discovered example dir covers: {sorted(missed)!r}"
 
 
 def assert_every_discovered_dir_has_taxonomy_entry(
