@@ -23,6 +23,7 @@ On macOS:
 brew install haproxy postgresql@18 pgvector
 W=~/.pipecat-context-hub-rehearsal && mkdir -p $W
 PG=$(brew --prefix postgresql@18)/bin
+export LC_ALL=en_US.UTF-8   # Postgres doesn't start on macOS without a locale
 $PG/initdb -D $W/pg -U hub --auth=trust
 $PG/pg_ctl -D $W/pg -l $W/pg.log -o "-p 5418 -c listen_addresses=127.0.0.1" start
 $PG/createdb -h 127.0.0.1 -p 5418 -U hub hub
