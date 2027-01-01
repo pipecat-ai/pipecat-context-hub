@@ -351,7 +351,10 @@ def _query_runtime(config: HubConfig, *, needs_embeddings: bool) -> Iterator[_Qu
     than a traceback, because the primary caller is a coding agent that will
     read stderr and run the suggested command.
     """
-    from pipecat_context_hub.services.index.reopening import open_index_for_reading
+    from pipecat_context_hub.services.index.reopening import (
+        load_deprecation_map,
+        open_index_for_reading,
+    )
     from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 
     with _exit_when_unavailable():
@@ -376,11 +379,7 @@ def _query_runtime(config: HubConfig, *, needs_embeddings: bool) -> Iterator[_Qu
         # succeeded.
         retriever = HybridRetriever(index_store, embedding_svc, cross_encoder=cross_encoder)
 
-        from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
-
-        retriever.deprecation_map = DeprecationMap.load(
-            config.storage.deprecation_map_for(index_store.get_all_metadata)
-        )
+        retriever.deprecation_map = load_deprecation_map(config.storage, index_store)
         configured_repos, tainted_repos = config.sources.repo_sets()
 
         yield _QueryRuntime(

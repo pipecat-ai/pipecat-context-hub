@@ -247,6 +247,37 @@ cannot shadow another's; the same bundle given twice merges once, and two bundle
 ref or session are both kept and reported in `ingest.json`. The `context-hub-session-audit` skill
 (`.claude/skills/`) adds the organizer's judgment rubric.
 
+## Versioned builds
+
+For operators of a shared hub. They need an index in Postgres (`PIPECAT_HUB_DATABASE_URL`).
+`refresh` keeps one index that follows its sources. `builds create` makes one index for each
+Pipecat version, all in the same database, and a build never changes once it is published.
+
+```bash
+pipecat-context-hub builds create --version 1.19     # or head
+pipecat-context-hub builds show                      # the versions and their state
+PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that version
+```
+
+- **What is in a build.** The docs and a fixed list of public repos
+  (`data/hosted_sources.toml`), each at one commit. Your own settings, such as
+  `PIPECAT_HUB_EXTRA_REPOS`, add nothing to it. A release gets the published docs, and `head` the
+  docs for unreleased code.
+- **A version that a newer release has ended is frozen.** If it has no build yet, its sources are
+  taken as they were when the next version came out. If it has one, that one stays. For versions
+  that ended before 2026-12-23, add `--docs-commit SHA`, because the history of the docs does not
+  show what was live then.
+- **A build that fails is not published**, and the one that was live stays live. Any file that
+  cannot be read fails it, and so does a check: a repo without records, a search that finds
+  nothing, or less than 80% of the records from before (`--accept-shrink` allows that).
+- **Each build has a lock**, which lists its commits. `builds show 1.19 --lock` prints it, and
+  `builds create --lock FILE` makes the same index again. `--report` shows the results of the
+  checks, and `--json` the list of versions for publishing.
+- **Nothing is scheduled yet.** A version freezes when `builds create` is run for it after the
+  next release.
+- **Exit codes:** 0 published or up to date, 1 invalid input or a failed build, 2 the database
+  cannot be used, 75 another build or `refresh` is running.
+
 ## Exit codes
 
 | Code | Meaning |

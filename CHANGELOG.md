@@ -12,6 +12,14 @@ This changelog retains repository and Context Hub package history.
 
 ## [Unreleased]
 
+### Added
+- **Several Pipecat versions in one Postgres database**, for shared hubs. `builds create --version
+  1.19` (or `head`) makes an index from one recorded commit of the docs and of each repo, checks it
+  and publishes it. A version that a newer release has ended is frozen: it keeps what it was built
+  from. `builds show` lists the versions, and `PIPECAT_HUB_INDEX_VERSION` chooses the one that a hub
+  answers from. `refresh` and existing indexes work as before. See "Versioned builds" in
+  `docs/cli.md`.
+
 ## [0.11.0] - 2026-12-31
 
 **After upgrading, run `pipecat-context-hub refresh --force` once.** An existing index works without

@@ -190,6 +190,21 @@ def describe_framework_checkout(repo_path: Path, commit: str = "HEAD") -> Framew
         return FrameworkVersion()
 
 
+def framework_release(repo_path: Path, commit: str, tag: str | None) -> FrameworkVersion:
+    """The release that *commit* of the framework is, or is past.
+
+    *tag*, from which the commit was resolved, counts if it names a release: the commit can
+    have the tag of another one too. A default-branch checkout has no tag, and git accepts
+    tags that name no release; the nearest release tag is then only a floor.
+    """
+    exact = exact_release_version(tag)
+    return (
+        FrameworkVersion(exact, 0)
+        if exact is not None
+        else describe_framework_checkout(repo_path, commit)
+    )
+
+
 # Framework repo slug — examples in this repo derive version from git tag.
 _FRAMEWORK_REPO = "pipecat-ai/pipecat"
 

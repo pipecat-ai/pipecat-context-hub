@@ -5,7 +5,7 @@
 **Plan format**: 2
 **Assigned to**: vr000m
 **Priority**: High
-**Branch**: feature/versioned-builds (to be created)
+**Branch**: claude/project-thread-9qm2dx
 **Created**: 2026-12-28
 **Completed**:
 **Review Gates**: full
@@ -66,7 +66,6 @@ Out of scope: serving several versions, hosting the database, backups, the sched
 - **A connection lost during the publishing commit leaves the outcome unknown.** The run exits 1 and reports that. The next run reads what is live before it decides anything.
 - **Cleanup touches only version addresses.** The same database can hold a `local` index whose `refresh` is running, and its unpublished build must survive. Released cleanup already works on one address at a time.
 - `SourceConfig.effective_repos` reads the environment. The builder must not call it, directly or through an ingester default (`GitHubRepoIngester.ingest(repos=None)` does).
-- `GitHubRepoIngester` and `SourceIngester` each derive `data_dir / "repos"` on their own. The clone cache moves out of the build directory, so both must take it from one setting.
 - Version comparison uses `parse_release_version`, never strings: 1.10 is newer than 1.9.
 - Tags and slugs from GitHub reach clone paths and the public version list. Version names and slugs must match a strict pattern first. Table names are made only from the build's number.
 
@@ -92,8 +91,7 @@ Everything is in the `pipecat_hub` schema that hub 0.11.0 creates, in table form
 |---|---|
 | `chunk_N`, `vec_N`, `post_N`, `readme_N` | The text, vectors, keywords and example READMEs of build number N, which is random. Written once, never changed after publishing, and dropped with the build |
 | `build` | One row for each build: address, format and times |
-| `locked_build` (*new*) | One row for each versioned build: its name, lock, lock digest, and a report with the check results and a digest of its records |
-| `deprecation_map` (*new*) | The lists of deprecated APIs, each stored once under its own hash. A build's metadata names the one that belongs to it |
+| `locked_build` (*new*) | One row for each versioned build: its name, lock, lock digest, list of deprecated APIs, and a report with the check results and a digest of its records |
 | `metadata` | What `refresh` records about an index, for each build |
 | `live` | One row for each address: its live build and the one before |
 | `version` (*new*) | One row for each version: Pipecat version, `active` or `frozen`, when and by which release it was frozen, `hold`, and when a run last found it up to date |
@@ -104,7 +102,7 @@ Everything is in the `pipecat_hub` schema that hub 0.11.0 creates, in table form
 - A version can have a row here and none in `live`: it is known but has no good build yet.
 - **"Up to date" is not the age of the build.** If no source changed, a run makes no new build. So a run records the time at which it confirmed a version, and monitoring uses that time to notice a schedule that has stopped.
 - A build is named `<pipecat version or head>-<UTC time>-<first 8 characters of the lock digest>`, for people and for the version list.
-- The deprecation map moves from a file into the database, for `local` too. Today there is one file for each Pipecat commit in the data directory, so `refresh` must run on every machine that serves. This removes that limit. The map takes about 0.6 MB.
+- The deprecation map of a versioned build is stored with it, about 0.6 MB, so a machine that serves versions never needs to run `refresh`. The `local` index keeps its file, as in 0.11.0: changing it would help nobody who uses it.
 - The clone cache stays on the disk of the machine that builds. A build takes `clones.lock`, as `refresh` does, because both work in the same clones.
 
 ### The lock
@@ -203,18 +201,17 @@ For up to 12 hours after a release, a new version may carry the previous version
 
 ### Phase 1: Build one version from a lock
 
-**Impl files:** `src/pipecat_context_hub/builds/{__init__,lock,builder,checks}.py, src/pipecat_context_hub/data/hosted_sources.toml, src/pipecat_context_hub/cli_builds.py, src/pipecat_context_hub/cli.py, src/pipecat_context_hub/shared/config.py, src/pipecat_context_hub/services/ingest/github_ingest.py, src/pipecat_context_hub/services/ingest/source_ingest.py, src/pipecat_context_hub/services/index/postgres.py`
-**Test files:** `tests/unit/test_builds_lock.py, tests/unit/test_builds_postgres.py, tests/unit/test_builds_checks.py, tests/integration/test_builds_create.py, tests/integration/_release_world.py`
-**Test command:** `uv run pytest tests/unit/test_builds_lock.py tests/unit/test_builds_postgres.py tests/unit/test_builds_checks.py tests/integration/test_builds_create.py -v`
+**Impl files:** `src/pipecat_context_hub/builds/{__init__,lock,sources,resolve,builder,checks,versions}.py, src/pipecat_context_hub/data/hosted_sources.toml, src/pipecat_context_hub/cli_builds.py, src/pipecat_context_hub/cli.py, src/pipecat_context_hub/shared/{config,index_metadata}.py, src/pipecat_context_hub/services/ingest/github_ingest.py, src/pipecat_context_hub/services/index/{postgres,postgres_versions,reopening}.py`
+**Test files:** `tests/unit/test_builds_lock.py, tests/integration/test_builds_create.py, tests/integration/_release_world.py`
+**Test command:** `uv run pytest tests/unit/test_builds_lock.py tests/integration/test_builds_create.py -v`
 **Validation cmd:** `uv run pipecat-context-hub builds create --version 1.19`
 **Goal:** `builds create` makes a checked, immutable build of 1.19 or head from a lock, and the same lock makes the same records again.
 
-- Add `hosted_sources.toml`: the docs repo with its two branches, and the repos from the architecture page (8 defaults, 4 more from `pipecat-ai`, 4 third-party), each with `may_be_empty` where few or no records are expected.
+- Add `hosted_sources.toml`: the docs repo with its two branches, and the repos from the architecture page (8 defaults, 4 more from `pipecat-ai`, 4 third-party), with `may_be_empty` for the third-party ones, which we don't control.
 - Give `PostgresIndexStore` and `PostgresServingIndex` an address, `local` by default, and the writer a mode that always starts empty and drops an unfinished build. Its `reset` option already does both.
 - Add the new tables. The released ones don't change, because changing them would block searches for a moment. Add the tables to the ownership check that runs before each write (`_UNSAFE_OBJECTS`). An existing 0.11.0 database gets them without a new index, and a 0.11.0 hub can still read its `local` index there.
-- Store the deprecation map in the database, and read the one that belongs to the build that a tool call uses.
-- Let `publish()` take further writes into its transaction, for `/latest` and the version's row, run on a session it is given, and refuse an empty build when asked to.
-- Add an optional clone cache path to `StorageConfig`, defaulting to `data_dir / "repos"`, and use it in both ingesters.
+- Store the deprecation map with each versioned build, and read the one that belongs to the build that a tool call uses. `PIPECAT_HUB_INDEX_VERSION` chooses the version that a hub answers from until plan 3.
+- Let `publish()` take further writes into its transaction, for `/latest` and the version's row. All versions share one advisory lock, held by the session that writes. The checks refuse an empty build.
 - Fetch a given commit directly when the clone doesn't have it. `checkout_commit` already checks out one that it has.
 - Resolve a lock from branches and tags. `builds create` for a version that already has a successor resolves it as of the successor's tag and stores it as frozen, so 1.18 is never refreshed. `--docs-commit` overrides the docs commit. With `--as-of TIME`, ignore later tags and take each branch's last first-parent commit before that time. With `--lock FILE`, use the file.
 - Read the docs with `git show <commit>:llms-full.txt`, apply the crawler's size limit, and pass the text to `DocsCrawler.ingest(prefetched_text=…)`. It reports text without any page as an error, which fails the build.
@@ -338,7 +335,7 @@ Whether it ships during this plan or later, the first run after the tag is watch
 
 ### Growth
 
-Every release adds a version, about 28 a year at today's pace. A build of the default repos takes about 300 MB, so frozen versions add roughly 8 GB a year to the one database. The hosted list has more repos, so expect somewhat more; Phase 1 measures it. Hubs hold no index files, and an idle version used almost no database memory in that test. This plan doesn't retire versions. When that is wanted, it means deleting the version's rows and dropping four tables.
+Every release adds a version, about 28 a year at today's pace. A build of the hosted list takes about 450 MB (1.19.0), so frozen versions add roughly 13 GB a year to the one database. Hubs hold no index files, and an idle version used almost no database memory in that test. This plan doesn't retire versions. When that is wanted, it means deleting the version's rows and dropping four tables.
 
 A change to the table format needs care: a hub reads only builds of its own format, and it changed three times before 0.11.0. Fill a second database from the saved locks, then point the hubs at it.
 
@@ -427,6 +424,9 @@ Still open: whether the public launch includes 1.18.
 - 2027-01-01: the plan was compared with the code of 0.11.0. What changed in it: four tables for each build instead of three; `refresh` no longer continues an interrupted build, so the plan needs no exception for that; `refresh` can publish an empty build or keep old records of a failed source, so the builder must not share those steps; the ownership check has to cover the new tables.
 - 2027-01-01: with 0.11.0, the docs crawler reads 661 pages from `production`, 664 from `next/pipecat` and 618 from `238861c`, without errors. Two runs on the same commit gave identical records apart from their index times.
 - 2027-01-01: 1.20 isn't tagged yet, 14 days after 1.19.0.
+- 2027-01-01: first real builds, on 4 CPU cores. 1.19.0 has 39,347 records, took 18 minutes and uses 450 MB in the database. 1.18.0 has 38,100 records and was stored as frozen by 1.19.0. All checks passed for both, and every repo had records, so only third-party repos may be empty. The clones of all sources use 870 MB.
+- 2027-01-01: the docs of 1.18 have the same content hash as a local 1.18 index that was refreshed on 2026-12-12, and its commits are those of an independent lookup of the last first-parent commits before the 1.19.0 tag. `S3RecordingStorage`, new in 1.19, is found in 1.19 and not in 1.18.
+- 2027-01-01: hub 0.11.0 and this code took turns on one database: each could write `local` after the other, and the version stayed as it was.
 
 ## Issues & Solutions
 

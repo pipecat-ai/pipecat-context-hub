@@ -18,13 +18,14 @@ from pydantic import BaseModel, Field, SecretStr, computed_field, model_validato
 from pipecat_context_hub.shared.env_keys import (
     DATABASE_URL_ENV,
     EXTRA_REPOS_ENV,
+    INDEX_VERSION_ENV,
     TAINTED_REFS_ENV,
     TAINTED_REPOS_ENV,
     split_csv,
 )
 from pipecat_context_hub.shared.exclusion_folds import taint_matcher
 from pipecat_context_hub.shared.repo_slug import dedupe_slugs, slug_key
-from pipecat_context_hub.shared.versioning import DEFAULT_FRAMEWORK_PIN
+from pipecat_context_hub.shared.versioning import DEFAULT_FRAMEWORK_PIN, LOCAL_INDEX
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,11 @@ def _default_database_url() -> SecretStr | None:
     """``PIPECAT_HUB_DATABASE_URL``, or None when it is unset or blank."""
     url = os.environ.get(DATABASE_URL_ENV, "").strip()
     return SecretStr(url) if url else None
+
+
+def _default_index_version() -> str:
+    """``PIPECAT_HUB_INDEX_VERSION``, or the index of ``refresh`` when it is unset or blank."""
+    return os.environ.get(INDEX_VERSION_ENV, "").strip() or LOCAL_INDEX
 
 
 def _default_data_dir() -> Path:
@@ -181,6 +187,14 @@ class StorageConfig(BaseModel):
             "Postgres address (PIPECAT_HUB_DATABASE_URL). When set, the index lives there "
             "instead of in ChromaDB and SQLite; data_dir still holds the repo clones. "
             "Secret, because it can contain a password."
+        ),
+    )
+    index_version: str = Field(
+        default_factory=_default_index_version,
+        description=(
+            "Which index of the Postgres database to read (PIPECAT_HUB_INDEX_VERSION): a "
+            "version that `builds create` made, such as 1.19, `head`, or `latest`. By "
+            "default the one that `refresh` writes."
         ),
     )
 

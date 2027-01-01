@@ -29,6 +29,7 @@ from typing import Final, Literal
 from pipecat_context_hub.shared.env_keys import (
     DATABASE_URL_ENV,
     EXTRA_REPOS_ENV,
+    INDEX_VERSION_ENV,
     TAINTED_REFS_ENV,
     TAINTED_REPOS_ENV,
     split_csv,
@@ -145,6 +146,7 @@ _KNOWN_KEYS = frozenset(
         EXTRA_REPOS_ENV,
         "PIPECAT_HUB_FRAMEWORK_VERSION",
         "PIPECAT_HUB_IDLE_TIMEOUT_SECS",
+        INDEX_VERSION_ENV,
         "PIPECAT_HUB_MAX_CONCURRENT_SEARCHES",
         "PIPECAT_HUB_PARENT_WATCH_INTERVAL",
         "PIPECAT_HUB_RERANKER_ENABLED",

@@ -1381,6 +1381,15 @@ class GitHubRepoIngester:
             f"Tag '{tag}' not found in repository. Available tags (latest 5): {newest}"
         )
 
+    def ensure_commit(self, repo_path: Path, commit_sha: str) -> None:
+        """Fetch *commit_sha* by its name unless the clone has it. Branches leave a commit
+        behind when they are rewritten or deleted."""
+        git = GitRepo(str(repo_path)).git
+        try:
+            git.cat_file("-e", f"{commit_sha}^{{commit}}")
+        except GitCommandError:
+            git.fetch("origin", commit_sha)
+
     def checkout_commit(self, repo_path: Path, commit_sha: str) -> None:
         """Reset the local working tree to a specific commit."""
         git_repo = GitRepo(str(repo_path))

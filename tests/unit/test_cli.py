@@ -40,6 +40,7 @@ from pipecat_context_hub.services.index.fts import METADATA_CONTRACT_VERSION
 from pipecat_context_hub.services.ingest.github_ingest import CloneResult, TagNotFoundError
 from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
 from pipecat_context_hub.shared import env_loading
+from pipecat_context_hub.shared.index_metadata import DOCS_HASH_KEY, repo_sha_key
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.env_loading import load_global_config
 from pipecat_context_hub.shared.paths import redact_home as _redact_home
@@ -4642,11 +4643,11 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
 class TestRepoMetadataKeys:
     def test_each_key_names_its_repo(self) -> None:
         slug = "Org/repo.name_1"
-        marker = cli_module._repo_sha_key(slug)
+        marker = repo_sha_key(slug)
         for key in (marker, *cli_module._repo_reingest_flag_keys(slug)):
             assert cli_module._repo_slug_of_key(key) == slug
             assert cli_module._repo_slug_of_sha_key(key) == (slug if key == marker else None)
-        for key in (cli_module._DOCS_HASH_KEY, "framework_version", "repo:", "repo:x", ""):
+        for key in (DOCS_HASH_KEY, "framework_version", "repo:", "repo:x", ""):
             assert cli_module._repo_slug_of_key(key) is None
             assert cli_module._repo_slug_of_sha_key(key) is None
 

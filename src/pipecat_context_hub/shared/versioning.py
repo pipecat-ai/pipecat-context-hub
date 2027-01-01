@@ -8,6 +8,7 @@ tag-to-``Version`` parse have exactly one definition each.
 
 from __future__ import annotations
 
+import re
 from typing import Final
 
 from packaging.version import InvalidVersion, Version
@@ -34,6 +35,17 @@ _HEAD_SPELLINGS: Final[frozenset[str]] = frozenset({HEAD_SENTINEL, "main"})
 # examples get the previous release's number (git-describe floor semantics),
 # which reads as "compatible" to a caller running that release.
 DEFAULT_FRAMEWORK_PIN: Final[str] = LATEST_SENTINEL
+
+# The index that ``refresh`` writes to a database, beside the versions that
+# ``builds create`` writes there. No version can have this name.
+LOCAL_INDEX: Final[str] = "local"
+
+_VERSION_NAME = re.compile(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
+
+
+def is_version_name(name: str) -> bool:
+    """Whether *name* is one that a versioned build can have: ``1.19``, or ``head``."""
+    return name == HEAD_SENTINEL or _VERSION_NAME.fullmatch(name) is not None
 
 
 def strip_v_prefix(tag: str) -> str:

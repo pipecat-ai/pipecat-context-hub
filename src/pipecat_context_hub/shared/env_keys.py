@@ -11,6 +11,7 @@ from __future__ import annotations
 __all__ = [
     "DATABASE_URL_ENV",
     "EXTRA_REPOS_ENV",
+    "INDEX_VERSION_ENV",
     "TAINTED_REFS_ENV",
     "TAINTED_REPOS_ENV",
     "split_csv",
@@ -18,6 +19,8 @@ __all__ = [
 
 # Postgres address; when set, the index lives there instead of in the data dir.
 DATABASE_URL_ENV = "PIPECAT_HUB_DATABASE_URL"
+# Which index of that database to read: a version, or the one that `refresh` writes.
+INDEX_VERSION_ENV = "PIPECAT_HUB_INDEX_VERSION"
 # The single definitions of the list-valued key literals.
 EXTRA_REPOS_ENV = "PIPECAT_HUB_EXTRA_REPOS"
 # Repos skipped entirely by local policy (comma-separated `owner/repo`).

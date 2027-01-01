@@ -1,0 +1,47 @@
+# What a shared hub with several Pipecat versions is built from (`builds create`).
+# No setting of the machine that builds adds to this list. Every repo here is public.
+
+[docs]
+repo = "pipecat-ai/docs"
+path = "llms-full.txt"
+# The live site, and the docs for unreleased Pipecat code.
+branch = "production"
+head_branch = "next/pipecat"
+# Until then, docs for the next release were merged before it came out.
+reliable_since = 2026-12-23
+
+# `may_be_empty`: a build is fine without records of this repo. For repos of others, so that one
+# which its owner empties doesn't stop every build.
+[repos]
+"pipecat-ai/pipecat" = {}
+"pipecat-ai/pipecat-examples" = {}
+"daily-co/daily-python" = {}
+"pipecat-ai/pipecat-client-web" = {}
+"pipecat-ai/pipecat-client-web-transports" = {}
+"pipecat-ai/pipecat-client-react-native-transports" = {}
+"pipecat-ai/pipecat-ui" = {}
+"pipecat-ai/pipecat-prebuilt" = {}
+"pipecat-ai/whisker" = {}
+"pipecat-ai/tail" = {}
+"pipecat-ai/pipecat-resampler" = {}
+"pipecat-ai/pipecat-prebuilt-react-native" = {}
+"deepgram/rxconnect-deepgram-pipecat-sagemaker-demo" = { may_be_empty = true }
+"supermemoryai/pipecat-memory" = { may_be_empty = true }
+"aws-solutions-library-samples/guidance-for-voice-agents-on-aws" = { may_be_empty = true }
+"NVIDIA-AI-Blueprints/nemotron-voice-agent" = { may_be_empty = true }
+
+# Each must find `finds` in the path of a page, the name of a symbol or the path of an example.
+[[searches]]
+tool = "docs"
+query = "how do function calls work"
+finds = "function-calling"
+
+[[searches]]
+tool = "api"
+query = "PipelineTask"
+finds = "PipelineTask"
+
+[[searches]]
+tool = "examples"
+query = "voice bot with speech to text, LLM and text to speech"
+finds = ".py"

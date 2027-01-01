@@ -23,8 +23,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from pipecat_context_hub.shared.env_keys import DATABASE_URL_ENV, INDEX_VERSION_ENV
 from pipecat_context_hub.shared.index_lock import (
     REFRESH_IN_PROGRESS_MESSAGE,
     RefreshInProgressError,
@@ -35,11 +36,14 @@ from pipecat_context_hub.shared.index_lock import (
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.paths import redact_home_in_text, shown_path
 from pipecat_context_hub.shared.support_links import bug_report_hint
+from pipecat_context_hub.shared.terminal import shown
 from pipecat_context_hub.shared.types import IndexQuery, IndexResult
+from pipecat_context_hub.shared.versioning import LOCAL_INDEX
 
 if TYPE_CHECKING:
     from pipecat_context_hub.services.index.postgres import PostgresServingIndex
     from pipecat_context_hub.services.index.store import IndexStore
+    from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
     from pipecat_context_hub.shared.config import StorageConfig
 
 logger = logging.getLogger(__name__)
@@ -108,6 +112,7 @@ def open_serving_index(storage: StorageConfig) -> ReopeningIndexStore | Postgres
 
     It may still be unopened: call ``open_now()`` before the first read.
     """
+    _require_database_for_version(storage)
     if storage.database_url is not None:
         return open_postgres_reader(storage)
     return ReopeningIndexStore(storage.data_dir, lambda: open_ready_index_store(storage))
@@ -131,6 +136,33 @@ def load_postgres_backend() -> ModuleType:
     return postgres
 
 
+def load_deprecation_map(
+    storage: StorageConfig, index: IndexStore | ReopeningIndexStore | PostgresServingIndex
+) -> DeprecationMap:
+    """The deprecation map that belongs to *index*: a file, or for a version that
+    ``builds create`` made, a part of its build."""
+    from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
+
+    if storage.database_url is None or storage.index_version == LOCAL_INDEX:
+        return DeprecationMap.load(storage.deprecation_map_for(index.get_all_metadata))
+    text = cast("PostgresServingIndex", index).deprecation_map_json()
+    if text is None:
+        return DeprecationMap(load_error="missing")
+    try:
+        return DeprecationMap.from_json(text)
+    except ValueError:
+        return DeprecationMap(load_error="unreadable")
+
+
+def _require_database_for_version(storage: StorageConfig) -> None:
+    """Refuse to answer for a version from the index in the data dir, which is not one."""
+    if storage.database_url is None and storage.index_version != LOCAL_INDEX:
+        raise IndexUnavailableError(
+            f"{INDEX_VERSION_ENV} is {shown(storage.index_version)}, but {DATABASE_URL_ENV} is "
+            "not set. Versions are in a Postgres database only."
+        )
+
+
 def open_index_for_reading(storage: StorageConfig) -> IndexStore | PostgresServingIndex:
     """The ready index in the configured storage, for the one-shot commands and the
     dashboard scripts.
@@ -138,6 +170,7 @@ def open_index_for_reading(storage: StorageConfig) -> IndexStore | PostgresServi
     Embedded storage is opened under :func:`refresh_excluded`, so a running
     refresh raises ``RefreshInProgressError``. Postgres stays readable during one.
     """
+    _require_database_for_version(storage)
     if storage.database_url is not None:
         index = open_postgres_reader(storage)
         try:

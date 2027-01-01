@@ -62,7 +62,14 @@ from pipecat_context_hub.shared.interfaces import (
     IndexUnavailableError,
 )
 from pipecat_context_hub.shared.paths import redact_home_in_text
+from pipecat_context_hub.shared.terminal import shown
 from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult
+from pipecat_context_hub.shared.versioning import (
+    HEAD_SENTINEL,
+    LATEST_SENTINEL,
+    LOCAL_INDEX,
+    is_version_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,9 +80,6 @@ _Conn = psycopg.Connection[tuple[Any, ...]]
 # Bump when the tables of a build change shape: a build with another number is
 # not read, and the next `refresh` replaces it.
 _FORMAT = 4
-# The one address a local hub reads and writes. A column rather than an
-# assumption, so that one database can later hold several versions.
-_ADDRESS = "local"
 _CONNECT_TIMEOUT_SECS = 10
 # Notice within about a minute that the other end is gone. The system's defaults take
 # minutes to hours, for a firewall that forgets idle connections or a changed network.
@@ -128,7 +132,29 @@ _SETUP = (
         address text PRIMARY KEY,
         build bigint NOT NULL REFERENCES pipecat_hub.build,
         previous bigint)""",
+    # The three below are for versioned builds only (`postgres_versions.py`).
+    """CREATE TABLE IF NOT EXISTS pipecat_hub.version (
+        name text PRIMARY KEY,
+        pipecat_version text NOT NULL,
+        commits_ahead int NOT NULL,
+        state text NOT NULL CHECK (state IN ('active', 'frozen')),
+        frozen_at timestamptz,
+        superseded_by text,
+        hold boolean NOT NULL DEFAULT false,
+        checked_at timestamptz)""",
+    """CREATE TABLE IF NOT EXISTS pipecat_hub.latest (
+        only_row boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+        version text NOT NULL REFERENCES pipecat_hub.version)""",
+    """CREATE TABLE IF NOT EXISTS pipecat_hub.locked_build (
+        build bigint PRIMARY KEY REFERENCES pipecat_hub.build ON DELETE CASCADE,
+        name text NOT NULL,
+        lock_json text NOT NULL,
+        lock_digest text NOT NULL,
+        report_json text NOT NULL,
+        deprecation_map_json text NOT NULL)""",
 )
+# Every table that builds share. The writer checks who owns them (`_UNSAFE_OBJECTS`).
+_SHARED_TABLES = ("build", "metadata", "live", "version", "latest", "locked_build")
 
 _CHUNK_COLUMNS = (
     "id, chunk_id, content, content_type, source_url, repo, path, commit_sha, "
@@ -329,9 +355,17 @@ def _unavailable(location: str, exc: Exception) -> IndexUnavailableError:
     )
 
 
-def _not_built(location: str) -> IndexUnavailableError:
+def _not_built(location: str, address: str) -> IndexUnavailableError:
+    if address == LOCAL_INDEX:
+        return IndexUnavailableError(
+            f"The database at {location} holds no index yet. "
+            "Build it with: pipecat-context-hub refresh"
+        )
+    what = "version" if address == LATEST_SENTINEL else f"build of {address}"
     return IndexUnavailableError(
-        f"The database at {location} holds no index yet. Build it with: pipecat-context-hub refresh"
+        f"The database at {location} holds no {what} that this hub can read. "
+        "PIPECAT_HUB_INDEX_VERSION names it, and `pipecat-context-hub builds show` lists "
+        "what is there."
     )
 
 
@@ -357,6 +391,17 @@ def _parse_url(storage: StorageConfig) -> tuple[str, str]:
             "digits, spaces and . _ - $"
         )
     return url, location
+
+
+def _index_address(storage: StorageConfig) -> str:
+    """The index in the database that this hub reads."""
+    name = storage.index_version
+    if name in (LOCAL_INDEX, LATEST_SENTINEL) or is_version_name(name):
+        return name
+    raise IndexUnavailableError(
+        f"PIPECAT_HUB_INDEX_VERSION is {shown(name)}. It names a version such as 1.19, or is "
+        f"{HEAD_SENTINEL}, {LATEST_SENTINEL} or {LOCAL_INDEX}."
+    )
 
 
 class _Tokenizer:
@@ -802,7 +847,7 @@ _UNSAFE_OBJECTS = (
     " FROM pg_namespace WHERE nspname = 'pipecat_hub'"
     " UNION ALL SELECT 'pipecat_hub.' || c.relname, c.relowner, c.relkind = 'r'"
     " FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
-    " WHERE n.nspname = 'pipecat_hub' AND c.relname IN ('build', 'metadata', 'live')"
+    " WHERE n.nspname = 'pipecat_hub' AND c.relname = ANY (%s)"
     ") o LEFT JOIN pg_roles r ON r.oid = o.owner"
     " WHERE NOT o.usable OR (r.rolsuper OR r.rolname = current_user) IS NOT TRUE"
     # Only the first is named: the schema, if it is one of them, because whoever owns that
@@ -811,17 +856,21 @@ _UNSAFE_OBJECTS = (
 )
 
 
-def _live_build(conn: _Conn, location: str) -> tuple[int, str] | None:
-    """The live build and the schema that holds pgvector. None when there is no build that
-    this version can read."""
+def _live_build(conn: _Conn, location: str, address: str) -> tuple[int, str] | None:
+    """The live build of *address* and the schema that holds pgvector. None when there is no
+    build that this version can read. ``latest`` is the version that the database names."""
+    named = "(SELECT version FROM pipecat_hub.latest WHERE %s = 'latest')"
     try:
         row = conn.execute(
             sql.SQL(
                 "SELECT b.id, v.* FROM pipecat_hub.live l"
                 " JOIN pipecat_hub.build b ON b.id = l.build LEFT JOIN ({}) v ON true"
-                " WHERE l.address = %s AND b.format = %s"
-            ).format(_pgvector_query(_TRUSTED_BY_READERS)),
-            (_ADDRESS, _FORMAT),
+                " WHERE l.address = {} AND b.format = %s"
+            ).format(
+                _pgvector_query(_TRUSTED_BY_READERS),
+                sql.SQL(named if address == LATEST_SENTINEL else "%s"),
+            ),
+            (address, _FORMAT),
         ).fetchone()
     except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName):
         return None  # nothing was ever written here
@@ -866,15 +915,25 @@ class PostgresIndexStore:
 
     Everything goes to one unpublished build over one connection, whose session
     holds an advisory lock, so two machines cannot refresh one database at once.
+    All versions share one lock, apart from that of ``refresh``: only one of them is
+    built at a time.
     """
 
-    def __init__(self, storage: StorageConfig, *, reset: bool = False) -> None:
-        """Start a build to write to, as a copy of the live one.
+    def __init__(
+        self,
+        storage: StorageConfig,
+        *,
+        reset: bool = False,
+        address: str = LOCAL_INDEX,
+    ) -> None:
+        """Start a build of *address* to write to, as a copy of the live one.
 
         After *reset*, or beside a live one of another format, it starts empty. The live one
         stays until :meth:`publish`. What an interrupted refresh left is dropped, never read.
         """
         url, self.location = _parse_url(storage)
+        self._address = address
+        self._command = "refresh" if address == LOCAL_INDEX else "builds create"
         self._lock = threading.RLock()
         self._tokenizer = _Tokenizer()
         try:
@@ -911,11 +970,13 @@ class PostgresIndexStore:
         for name in ("keepalives_idle", "keepalives_interval", "keepalives_count"):
             conn.execute(f"SET tcp_{name} = {_KEEPALIVE[name]:d}")
         row = conn.execute(
-            "SELECT pg_try_advisory_lock(hashtextextended('pipecat_hub:' || %s, 0))", (_ADDRESS,)
+            "SELECT pg_try_advisory_lock(hashtextextended('pipecat_hub:' || %s, 0))",
+            (LOCAL_INDEX if self._address == LOCAL_INDEX else "versions",),
         ).fetchone()
         if row is None or not row[0]:
+            what = "`refresh`" if self._address == LOCAL_INDEX else "build of a version"
             raise RefreshInProgressError(
-                f"Another `refresh` is already writing to {self.location}. Wait for it to finish."
+                f"Another {what} is already writing to {self.location}. Wait for it to finish."
             )
         pgvector = self._find_pgvector()
         # Also looked up first: even with IF NOT EXISTS it needs CREATE on the database.
@@ -930,11 +991,11 @@ class PostgresIndexStore:
 
         # Before the copy, which needs the space.
         self._drop_old_builds()
-        live = _live_build(conn, self.location)
+        live = _live_build(conn, self.location, self._address)
         row = conn.execute(
             "SELECT b.format FROM pipecat_hub.live l JOIN pipecat_hub.build b ON b.id = l.build"
             " WHERE l.address = %s",
-            (_ADDRESS,),
+            (self._address,),
         ).fetchone()
         #: Whether the live build is in a format that this version does not read.
         self.live_is_other_format = row is not None and row[0] != _FORMAT
@@ -959,7 +1020,7 @@ class PostgresIndexStore:
         logger.info("Writing index build %d in %s", build, self.location)
 
     def _refuse_unsafe_objects(self) -> None:
-        unsafe = self._conn.execute(_UNSAFE_OBJECTS).fetchone()
+        unsafe = self._conn.execute(_UNSAFE_OBJECTS, (list(_SHARED_TABLES),)).fetchone()
         if unsafe is None:
             return
         name, usable, owner = unsafe
@@ -1041,7 +1102,7 @@ class PostgresIndexStore:
                 # Format 2 and older made `id` an identity column.
                 "INSERT INTO pipecat_hub.build (id, address, format) OVERRIDING SYSTEM VALUE"
                 " VALUES (%s, %s, %s)",
-                (build, _ADDRESS, _FORMAT),
+                (build, self._address, _FORMAT),
             )
             for statement in _BUILD_TABLES:
                 conn.execute(sql.SQL(statement).format(pgvector=sql.Identifier(pgvector), **tables))
@@ -1107,8 +1168,9 @@ class PostgresIndexStore:
                 raise  # about the records of one source
             except psycopg.Error as exc:
                 raise DatabaseLostError(
-                    f"The index database at {self.location} stopped working during the refresh: "
-                    f"{str(exc).strip()}. The live index is unchanged; run `refresh` again."
+                    f"The index database at {self.location} stopped working during "
+                    f"`{self._command}`: {str(exc).strip()}. The live index is unchanged; run "
+                    "the command again."
                 ) from exc
 
     @contextlib.contextmanager
@@ -1127,10 +1189,11 @@ class PostgresIndexStore:
             if not committing:
                 raise
             raise DatabaseLostError(
-                f"The index database at {self.location} stopped working at the end of the "
-                f"refresh: {str(exc.__cause__).strip()}. Either the index from before is still "
-                "live, or the new one is. `pipecat-context-hub status` shows which; run `refresh` "
-                "again to be sure."
+                f"The index database at {self.location} stopped working at the end of "
+                f"`{self._command}`: {str(exc.__cause__).strip()}. Either the index from before is "
+                "still live, or the new one is. `pipecat-context-hub "
+                f"{'status' if self._address == LOCAL_INDEX else 'builds show'}` shows which; run "
+                "the command again to be sure."
             ) from exc.__cause__
 
     def _run(self, query: sql.Composed, params: Sequence[Any]) -> list[tuple[Any, ...]]:
@@ -1334,8 +1397,7 @@ class PostgresIndexStore:
 
     def discard(self) -> None:
         """Drop this build, so that the live one stays."""
-        with self._using():
-            self._drop(self._reader.build)
+        self.drop()
         logger.warning("The new index has no records, so the live one was not replaced")
         if self.live_is_other_format:
             logger.warning(
@@ -1344,11 +1406,17 @@ class PostgresIndexStore:
                 "version has no index until a `refresh` finds something to index"
             )
 
-    def publish(self) -> None:
+    def drop(self) -> None:
+        """Drop this build. What is live stays."""
+        with self._using():
+            self._drop(self._reader.build)
+
+    def publish(self, also: Callable[[_Conn, int], None] | None = None) -> None:
         """Make this build the live one, in one transaction, also if it has no records.
 
         The build it replaces is kept, because searches may still be reading it;
-        older ones are dropped.
+        older ones are dropped. *also* gets the connection and the number of the build, and
+        writes in the same transaction: if it raises, nothing of this happens.
         """
         build = self._reader.build
         if self._reader.stats()["total"] == 0:
@@ -1374,8 +1442,10 @@ class PostgresIndexStore:
                 "INSERT INTO pipecat_hub.live (address, build) VALUES (%s, %s)"
                 " ON CONFLICT (address) DO UPDATE"
                 " SET previous = live.build, build = excluded.build",
-                (_ADDRESS, build),
+                (self._address, build),
             )
+            if also is not None:
+                also(conn, build)
         logger.info("Published index build %d in %s", build, self.location)
         self._drop_old_builds()
 
@@ -1401,7 +1471,7 @@ class PostgresIndexStore:
                     " LEFT JOIN pipecat_hub.live l USING (address)"
                     " WHERE b.address = %s AND b.id IS DISTINCT FROM l.build"
                     " AND b.id IS DISTINCT FROM l.previous",
-                    (_ADDRESS,),
+                    (self._address,),
                 ).fetchall()
             except psycopg.Error as exc:
                 failed(exc)
@@ -1436,6 +1506,34 @@ class PostgresIndexStore:
 
     def get_index_stats(self) -> dict[str, Any]:
         return self._reader.stats()
+
+    def record_digest(self) -> str:
+        """A SHA-256 over every record: its text, README and metadata, in the order of the
+        ids that the ingesters gave. Not the time of indexing, nor anything derived. The id of
+        a README is a hash of its text."""
+        digest = hashlib.sha256()
+        last = ""
+        while True:
+            page = self._reader.rows(
+                "SELECT c.chunk_id, c.content, c.content_type, c.source_url, c.repo, c.path,"
+                " c.commit_sha, c.metadata_json, c.readme_id FROM {chunk} c"
+                ' WHERE c.chunk_id COLLATE "C" > %s ORDER BY c.chunk_id COLLATE "C" LIMIT 1000',
+                [last],
+            )
+            if not page:
+                return digest.hexdigest()
+            for row in page:
+                digest.update(json.dumps(row).encode() + b"\n")
+            last = page[-1][0]
+
+    def get_commits_by_repo(self) -> dict[str, list[str | None]]:
+        """Every commit that the records of a repo name."""
+        found: dict[str, list[str | None]] = {}
+        for repo, commit in self._reader.rows(
+            "SELECT DISTINCT repo, commit_sha FROM {chunk} WHERE repo IS NOT NULL ORDER BY 1, 2"
+        ):
+            found.setdefault(repo, []).append(commit)
+        return found
 
     def vector_count(self) -> int:
         return self._reader.vector_count()
@@ -1523,6 +1621,7 @@ class PostgresServingIndex:
 
     def __init__(self, storage: StorageConfig) -> None:
         url, self.location = _parse_url(storage)
+        self._address = _index_address(storage)
         self._tokenizer = _Tokenizer()
         self._pinned: _BuildReader | None = None
         self._counts: dict[str, tuple[object, Any]] = {}
@@ -1649,13 +1748,13 @@ class PostgresServingIndex:
     def _latest_reader(self) -> _BuildReader:
         if self._pinned is not None:
             return self._pinned
-        live = self._with_connection(lambda conn: _live_build(conn, self.location))
+        live = self._with_connection(lambda conn: _live_build(conn, self.location, self._address))
         if live is None:
-            raise _not_built(self.location)
+            raise _not_built(self.location, self._address)
         reader = _BuildReader(*live, self._run, self._tokenizer)
         if reader.build != self._not_empty:  # a live build never changes
             if not reader.rows("SELECT 1 FROM {chunk} LIMIT 1"):
-                raise _not_built(self.location)
+                raise _not_built(self.location, self._address)
             self._not_empty = reader.build
         return reader
 
@@ -1695,6 +1794,18 @@ class PostgresServingIndex:
 
     def get_all_metadata(self) -> dict[str, str]:
         return self._live_reader().metadata()
+
+    def deprecation_map_json(self) -> str | None:
+        """The deprecation map stored with a versioned build. None for the index of
+        ``refresh``, whose map is a file (``StorageConfig.deprecation_map_for``)."""
+        if self._address == LOCAL_INDEX:
+            return None
+        reader = self._live_reader()
+        found = reader.shared_rows(
+            "SELECT deprecation_map_json FROM pipecat_hub.locked_build WHERE build = %s",
+            [reader.build],
+        )
+        return str(found[0][0]) if found else None
 
     def get_index_stats(self) -> dict[str, Any]:
         return self._counted("stats", _BuildReader.stats)

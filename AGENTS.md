@@ -23,6 +23,7 @@ uv run pipecat-context-hub refresh --framework-version v0.0.96  # index framewor
 uv run pipecat-context-hub refresh --framework-version head     # ...or at its default branch (default: latest release tag)
 uv run pipecat-context-hub serve                    # start MCP server (`start` is an alias)
 uv run pipecat-context-hub serve --transport http   # same over HTTP, http://127.0.0.1:8000/mcp (no auth; docs/cli.md)
+uv run pipecat-context-hub builds create --version 1.19  # shared hubs, Postgres only: build, check and publish one version (or head); `builds show [--json]` lists them (docs/cli.md)
 uv run pipecat-context-hub install --print-config   # show MCP client config; change nothing
 uv run pipecat-context-hub repos list [--groups]    # effective repos (default/catalog/unlisted) and the catalog groups
 uv run pipecat-context-hub repos add <slug>         # edit PIPECAT_HUB_EXTRA_REPOS in config.toml, or the file PIPECAT_HUB_CONFIG_FILE names (--unlisted, --group NAME, --config-only); also `remove`
@@ -136,7 +137,7 @@ no longer isolates a `refresh`.
   before `describe_framework_checkout`, which finds the nearest tag that names a release. Both
   ingesters, `indexed_framework_version` and the skip check all use this one `FrameworkVersion`, also
   if it says that no release is known. The skip check compares it with the label stored under
-  `_repo_version_key`, because a tag can be added to a commit that is indexed already.
+  `repo_version_key`, because a tag can be added to a commit that is indexed already.
 - `PipecatVersions` in `pipecat_versions.py` labels the chunks, for both ingesters. Of a checkout past a
   release, examples get that release and API source gets none. In other repos, a file gets the
   `pipecat-ai` requirement of the nearest dependency file, from its own directory up, and only one
@@ -172,12 +173,21 @@ The one exception: a hub before 0.11.0 that writes to a converted file can leave
 chunk refers to, until the next delete or `convert_readmes`. That method is for indexes that such a
 hub wrote, and `refresh` calls it at every open.
 
+Versioned builds (`builds/`, `services/index/postgres_versions.py`) share the database with the
+`local` index of `refresh`: each version is an address of its own. They never use the live build as a
+start, `_settle_sources` or `SourceConfig.effective_repos`, and any ingest error fails them. What
+decides their content is the lock alone. A frozen version follows no branch: `cli_builds._create`
+builds it from its stored lock. `publish_version` locks the row of the version and refuses if its
+state changed, so a freeze needs no other lock. A table that builds share goes into `_SHARED_TABLES`.
+The metadata keys that `refresh` and the builder both write are in `shared/index_metadata.py`, and
+`framework_release` alone decides which release a checkout is.
+
 Four rules, each enforced in one place:
 
 - What a Postgres build may publish: `cli.py`'s `_settle_sources`, just before `publish()`. Every
   source is complete at the revision its marker names, or as it is in the live build, or absent
   with its marker and all other metadata about it (`_FRAMEWORK_PROVENANCE_METADATA_KEYS` and
-  `_repo_version_key` are the framework's), and none is excluded. An interrupted refresh is dropped,
+  `repo_version_key` are the framework's), and none is excluded. An interrupted refresh is dropped,
   never continued. An error, not a count, says that an ingest failed, so an ingester reports every
   file that it cannot read and every directory that it cannot list, and the docs crawler a text
   without a page. An empty build goes live too, unless `_keep_live_index`, right after it, finds
@@ -254,6 +264,8 @@ src/pipecat_context_hub/
 ├── cli_install.py            # `install` — register the MCP server with a coding agent
 ├── cli_audit.py              # `audit extract|repack|gist|discard|ingest` — review how agents used Context Hub in real sessions (participant side is the CLI alone; the skill adds organizer judgment)
 ├── cli_repos.py              # `repos list|add|remove` — edit PIPECAT_HUB_EXTRA_REPOS in config.toml (check order, shadow refusal, hand-edit advice naming the resolved config path, `parseable = false` add warning)
+├── cli_builds.py             # `builds create|show` — versioned builds for shared hubs (hidden group; exit codes)
+├── builds/                   # lock.py (one commit per source, its digest and strict parser), sources.py (data/hosted_sources.toml), resolve.py (version to lock: release tags from `ls-remote`, listed before and after the branches), builder.py (fills, checks and publishes one build), checks.py, versions.py (the public versions.json)
 ├── data/repo_catalog.toml    # curated public repos by vendor/topic; source for generated .env.example / docs sections
 ├── plugin.py                 # Typer bridge: mounts this CLI as `pipecat context-hub`
 ├── shared/                   # Pydantic data contracts, interfaces, config

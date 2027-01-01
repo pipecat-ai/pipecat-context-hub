@@ -60,6 +60,7 @@ from pipecat_context_hub.services.ingest.github_ingest import CloneResult, GitHu
 from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
+from pipecat_context_hub.shared.index_metadata import repo_version_key
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
 from pipecat_context_hub.shared.corpus_hint import corpus_hint
 from pipecat_context_hub.shared.env_loading import load_env_layers
@@ -1458,9 +1459,7 @@ class TestBuilds:
                 conn.execute(sql.SQL("DROP ROLE {}").format(name))
 
     @pytest.mark.parametrize("owner", ["other", "writer", "superuser"])
-    @pytest.mark.parametrize(
-        "made", ["schema", "build", "metadata", "live", "all of them", "a view"]
-    )
+    @pytest.mark.parametrize("made", ["schema", *pg._SHARED_TABLES, "all of them", "a view"])
     def test_refresh_writes_only_to_what_is_safe(
         self, storage: StorageConfig, database: str, made: str, owner: str
     ) -> None:
@@ -1468,7 +1467,7 @@ class TestBuilds:
         rights of the hub's user. A superuser has those rights anyway."""
         end = uuid.uuid4().hex[:12]
         roles = {name: sql.Identifier(f"{name}_{end}") for name in ("writer", "other")}
-        tables = [name for name in ("build", "metadata", "live") if made in (name, "all of them")]
+        tables = [name for name in pg._SHARED_TABLES if made in (name, "all of them")]
 
         def url(user: str) -> str:
             if user == "superuser":
@@ -1478,10 +1477,10 @@ class TestBuilds:
         with psycopg.connect(database, autocommit=True) as conn:
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             # As the hub makes them, but for the reference to a table that need not exist.
-            reference = re.compile(r" REFERENCES pipecat_hub\.build( ON DELETE CASCADE)?")
+            reference = re.compile(r" REFERENCES pipecat_hub\.\w+( ON DELETE CASCADE)?")
             columns = {
                 name: reference.sub("", statement.split("(", 1)[1])
-                for name, statement in zip(("build", "metadata", "live"), pg._SETUP, strict=True)
+                for name, statement in zip(pg._SHARED_TABLES, pg._SETUP, strict=True)
             }
             try:
                 for role in roles.values():
@@ -3672,7 +3671,7 @@ class TestIndexesThatShareADataDir:
         for stop in itertools.count(1):
             ended, metadata, pins = run(after, *options, stop=stop)
             if not metadata.keys() & set(cli._repo_reingest_flag_keys(_FRAMEWORK)):
-                label = metadata.get(cli._repo_version_key(_FRAMEWORK))
+                label = metadata.get(repo_version_key(_FRAMEWORK))
                 assert pins == {label and label.removesuffix("+0")}, stop
             if ended:
                 assert pins == {after[1].version}
