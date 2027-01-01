@@ -135,7 +135,8 @@ class TaxonomyEntry(BaseModel):
         default_factory=list,
         description=(
             "Primary files in this example, as paths from the repo root, like `path`. Files "
-            "in subfolders are named only if no Python file is directly in the example's folder. "
+            "in subfolders are named only if no Python file is directly in the example's folder, and "
+            "then at most 20 files. "
             "get_example returns at most the first 100, in 8,000 "
             "characters counted as escaped in JSON."
         ),

@@ -1553,7 +1553,7 @@ class TestSymlinkedExampleDirectories:
         self._assert_unread(entries, "voice-one")
 
     def test_marker_links_in_the_repo_root_do_not_abort(self, tmp_path: Path):
-        """The packaged-project probe must not stat through ``src`` / ``pyproject.toml`` links."""
+        """The builder must not stat through ``src`` / ``pyproject.toml`` links."""
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             pytest.skip("root can traverse any directory")
         locked = tmp_path / "locked"

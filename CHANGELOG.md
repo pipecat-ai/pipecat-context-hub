@@ -12,6 +12,15 @@ This changelog retains repository and Context Hub package history.
 
 ## [Unreleased]
 
+### Changed
+- **Lockfiles are no longer indexed as examples** (`package-lock.json`, `npm-shrinkwrap.json`,
+  `pnpm-lock.yaml`). They are generated, and with the folders below they would have been more than
+  half of the chunks of `pipecat-examples`. A lockfile alone does not make its folder an
+  example.
+- **`key_files` holds paths from the repo root**, like `path` (`simple-chatbot/server/bot.py`), no
+  longer bare names such as `bot.py`. If an example has no Python file directly in its folder, files
+  in its subfolders are named, at most 20. An index keeps the old names until a `refresh --force`.
+
 ### Fixed
 - **Most of `pipecat-examples` was never indexed.** In a repo without an `examples/` folder, only
   the folders with a code file directly in them counted as examples. 26 of the 41 folders of
@@ -22,15 +31,6 @@ This changelog retains repository and Context Hub package history.
   its `client` and `server`, is one too. **Run `pipecat-context-hub refresh --force` once after
   upgrading**: without it, a repo with no new commits is skipped and its missing folders stay
   missing.
-
-### Changed
-- **Lockfiles are no longer indexed as examples** (`package-lock.json`, `npm-shrinkwrap.json`,
-  `pnpm-lock.yaml`). They are generated, and with the folders above they would have been more than
-  half of the chunks of `pipecat-examples`. A lockfile alone does not make its folder an
-  example.
-- **`key_files` holds paths from the repo root**, like `path` (`simple-chatbot/server/bot.py`), no
-  longer bare names such as `bot.py`. If an example has no Python file directly in its folder, files
-  in its subfolders are named, at most 20. An index keeps the old names until a `refresh --force`.
 
 ## [0.11.0] - 2026-12-31
 

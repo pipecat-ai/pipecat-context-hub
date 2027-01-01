@@ -303,9 +303,8 @@ def _find_key_files(
 
 @dataclass(frozen=True)
 class _Group:
-    """A root-level folder that only holds examples. Its README is read once for all."""
+    """What the examples in a root-level folder share. Its README is read once for all."""
 
-    name: str
     readme_content: str | None
     summary: str
 
@@ -391,9 +390,9 @@ class TaxonomyBuilder:
         """
         entry = self._build_entry_for_example(
             root,
+            repo_root=root,
             repo=repo,
             commit_sha=commit_sha,
-            is_repo_root=True,
         )
         self._entries.append(entry)
         return entry
@@ -427,7 +426,11 @@ class TaxonomyBuilder:
         }
         entries = [
             self._build_entry_for_example(
-                ex_dir, repo=repo, commit_sha=commit_sha, group=groups.get(ex_dir.parent)
+                ex_dir,
+                repo_root=root,
+                repo=repo,
+                commit_sha=commit_sha,
+                group=groups.get(ex_dir.parent),
             )
             for ex_dir in examples
         ]
@@ -741,36 +744,37 @@ class TaxonomyBuilder:
         readme_path = folder / "README.md"
         readme = read_file(readme_path, self._unlisted) if is_plain_file(readme_path) else None
         summary = "" if readme is None else _extract_summary_from_readme(readme)
-        return _Group(folder.name, readme, summary)
+        return _Group(readme, summary)
 
     def _build_entry_for_example(
         self,
         example_dir: Path,
         *,
+        repo_root: Path,
         repo: str,
         commit_sha: str | None,
         group: _Group | None = None,
-        is_repo_root: bool = False,
     ) -> TaxonomyEntry:
-        """Build a TaxonomyEntry for an example subdirectory.
+        """Build a TaxonomyEntry for an example in a repo without ``examples/``.
+
+        ``path`` is relative to *repo_root*, as in ``_build_entry_for_topic_example``.
 
         Args:
-            example_dir: The example directory to scan.
+            example_dir: The example directory to scan, or *repo_root* itself. Of that,
+                only the files directly in it are key files.
             repo: GitHub repo slug.
             commit_sha: Optional commit SHA for provenance.
             group: The root-level folder that holds this example and its siblings.
-                Its name gives tags too, and its README stands in for a missing one.
+                Its README stands in for a missing one.
                 That README gives no tags, because it describes the siblings as well.
-            is_repo_root: The example is the whole repo, so its ``path`` is ``"."``,
-                and its key files are only those directly in it.
         """
-        dirname = example_dir.name
-        rel_path = f"{group.name}/{dirname}" if group else dirname
-        path = "." if is_repo_root else rel_path
-        example_id = f"example-{rel_path.replace('/', '-')}"
+        rel_path = example_dir.relative_to(repo_root).as_posix()
+        # The names of a group and its example both give tags. The root has only its own.
+        name = example_dir.name if example_dir == repo_root else rel_path
+        example_id = f"example-{name.replace('/', '-')}"
 
         tags: list[CapabilityTag] = []
-        tags.extend(_infer_tags_from_directory_name(rel_path))
+        tags.extend(_infer_tags_from_directory_name(name))
 
         readme_content: str | None = None
         summary = ""
@@ -791,10 +795,12 @@ class TaxonomyBuilder:
         return TaxonomyEntry(
             example_id=example_id,
             repo=repo,
-            path=path,
+            path=rel_path,
             foundational_class=None,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(example_dir, path, self._unlisted, nested=not is_repo_root),
+            key_files=_find_key_files(
+                example_dir, rel_path, self._unlisted, nested=example_dir != repo_root
+            ),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,
