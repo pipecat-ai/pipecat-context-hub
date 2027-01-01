@@ -1,6 +1,6 @@
 # Task: Versioned builds and release rollover
 
-**Status**: Planned (in review; builds on draft PR #176; nothing is built)
+**Status**: Planned (in review; storage parts checked against 0.11.0; nothing is built)
 **Component**: ingest, index, new `builds` package
 **Plan format**: 2
 **Assigned to**: vr000m
@@ -36,6 +36,7 @@ Builds:
 - A build is made in new, empty Postgres tables from a **lock**: one commit for the docs and for every repo. It is never modified after it is published.
 - Any ingest error fails the build. `refresh` tolerates partial failures and exits 0; a public build must not.
 - The repo list comes from a file in this package, never from `PIPECAT_HUB_*` settings, `.env` or `config.toml`. A developer's private repos must not be able to enter a public build.
+- A failed or empty build is never published. `refresh` can publish either: it keeps the old records of a source that failed, and lets an empty index go live.
 - The same lock and hub version give the same set of records. Only their index times and internal row numbers may differ.
 - `refresh`, `serve` and local indexes behave as they do now, with either kind of storage. Versioned builds need Postgres; without `PIPECAT_HUB_DATABASE_URL`, the `builds` commands say so and exit 1.
 - The database address never appears in a log, an error, a lock or the version list.
@@ -58,8 +59,9 @@ Out of scope: serving several versions, hosting the database, backups, the sched
 - **The rule that prevents mixed versions** is "check releases, then resolve commits, then check releases again". A release published between the two checks discards the lock. Any path that resolves a branch without both checks is a bug.
 - **Order of writes.** The freeze is committed before the build starts, and `/latest` moves in the same transaction that publishes the new build.
 - **A run that lost its lock must not write.** Postgres releases an advisory lock when its session ends, for example after a network failure. The freeze, publish and `/latest` writes therefore use the session that holds the lock, so they fail with it.
-- **An interrupted versioned build is dropped, never continued.** `refresh` continues one (PR #176), but here the sources may have moved since, and continuing would mix two locks.
-- **Cleanup touches only version addresses.** The same database can hold a `local` index whose `refresh` is running, and its unpublished build must survive.
+- **A versioned build starts empty.** A Postgres `refresh` starts from a copy of the live build and takes back sources that failed (`_settle_sources` in `cli.py`). The builder must use neither, or records from outside the lock could get in.
+- **A connection lost during the publishing commit leaves the outcome unknown.** The run exits 1 and reports that. The next run reads what is live before it decides anything.
+- **Cleanup touches only version addresses.** The same database can hold a `local` index whose `refresh` is running, and its unpublished build must survive. Released cleanup already works on one address at a time.
 - `SourceConfig.effective_repos` reads the environment. The builder must not call it, directly or through an ingester default (`GitHubRepoIngester.ingest(repos=None)` does).
 - `GitHubRepoIngester` and `SourceIngester` each derive `data_dir / "repos"` on their own. The clone cache moves out of the build directory, so both must take it from one setting.
 - Version comparison uses `parse_release_version`, never strings: 1.10 is newer than 1.9.
@@ -81,11 +83,11 @@ A version name is `MAJOR.MINOR` or `head`. `latest` is never a build, only a poi
 
 ### Tables
 
-Everything is in the `pipecat_hub` schema that PR #176 creates. This plan adds the parts marked *new*.
+Everything is in the `pipecat_hub` schema that hub 0.11.0 creates, in table format 4. This plan adds the parts marked *new*.
 
 | Table | Holds |
 |---|---|
-| `chunk_N`, `vec_N`, `post_N` | The text, vectors and keywords of build number N. Written once, never changed after publishing, and dropped with the build |
+| `chunk_N`, `vec_N`, `post_N`, `readme_N` | The text, vectors, keywords and example READMEs of build number N, which is random. Written once, never changed after publishing, and dropped with the build |
 | `build` | One row for each build: address, format and times. *New:* its name, lock, lock digest, deprecation map, and a report with the check results and a digest of its records |
 | `metadata` | What `refresh` records about an index, for each build |
 | `live` | One row for each address: its live build and the one before |
@@ -93,11 +95,11 @@ Everything is in the `pipecat_hub` schema that PR #176 creates. This plan adds t
 | `latest` (*new*) | One row: the version that `/latest` serves |
 
 - **The address of a build is its version name**: `1.19`, `1.20` or `head`. A local hub's address stays `local`, so both can share a database.
-- **So what is frozen?** The version's row says `frozen`, and nothing moves its `live` row to a newer refresh again. The three tables it points to hold Pipecat, the docs and all the other repos together, so they freeze as one.
+- **So what is frozen?** The version's row says `frozen`, and nothing moves its `live` row to a newer refresh again. The four tables it points to hold Pipecat, the docs and all the other repos together, so they freeze as one.
 - A version can have a row here and none in `live`: it is known but has no good build yet.
 - A build is named `<pipecat version or head>-<UTC time>-<first 8 characters of the lock digest>`, for people and for the version list.
-- The deprecation map moves from a file into `build`, for `local` too. That also removes PR #176's limit that `refresh` must run on every machine that serves.
-- The clone cache stays on the disk of the machine that builds.
+- The deprecation map moves from a file into `build`, for `local` too. Today there is one file for each Pipecat commit in the data directory, so `refresh` must run on every machine that serves. This removes that limit. The map takes about 0.6 MB.
+- The clone cache stays on the disk of the machine that builds. A build takes `clones.lock`, as `refresh` does, because both work in the same clones.
 
 ### The lock
 
@@ -122,7 +124,7 @@ It is stored in the build's row, and `builds show VERSION --lock` prints it. **T
 
 ### The build report
 
-Hub version, build time, embedding model and revision, record counts by type and by repo, the result of each check, and the record digest. That digest is a SHA-256 over every record's id, text and metadata in id order, without index times. The same lock must give the same digest, and a published build's digest must never change.
+Hub version, build time, embedding model and revision, record counts by type and by repo, the result of each check, and the record digest. That digest is a SHA-256 over every record's id, text, README and metadata in id order, without index times. The same lock must give the same digest, and a published build's digest must never change.
 
 ### The version list, `versions.json`
 
@@ -169,7 +171,7 @@ The public view of the tables above, made from one consistent read of them. It i
 | Part | Plan |
 |---|---|
 | Deciding what to freeze, build or skip; making, checking and publishing builds in Postgres; the version list; rollback; the rollover tests | 2 (this one) |
-| Serving many addresses from one hub, resolving `/latest`, answering for unknown versions, replacing the "run refresh" age notice, which would otherwise appear in every answer from a frozen version after 7 days | 3 |
+| Serving many addresses from one hub, resolving `/latest`, hiding the database host that `get_hub_status` shows today, answering for unknown versions, replacing the "run refresh" age notice, which would otherwise appear in every answer from a frozen version after 7 days | 3 |
 | Running the refresh container locally | 4 |
 | The schedule, the hosted database with its backups and read-only role, copies of the locks, an alert when a run fails or a new release has no build after two runs | 5 |
 
@@ -196,14 +198,15 @@ For up to 12 hours after a release, a new version may carry the previous version
 **Goal:** `builds create` makes a checked, immutable build of 1.19 or head from a lock, and the same lock makes the same records again.
 
 - Add `hosted_sources.toml`: the docs repo with its two branches, and the repos from the architecture page (8 defaults, 4 more from `pipecat-ai`, 4 third-party), each with `may_be_empty` where few or no records are expected.
-- Give `PostgresIndexStore` and `PostgresServingIndex` an address, `local` by default, and the writer a mode that always starts empty and drops an unfinished build. Its `reset` option already does this.
-- Add the new columns and tables, and read the deprecation map from the build being served.
-- Let `publish()` take further writes into its transaction, for `/latest` and the version's row, and run on a session it is given.
+- Give `PostgresIndexStore` and `PostgresServingIndex` an address, `local` by default, and the writer a mode that always starts empty and drops an unfinished build. Its `reset` option already does both.
+- Add the new columns and tables. Add the tables to the ownership check that runs before each write (`_UNSAFE_OBJECTS`). An existing 0.11.0 database gets them without a new index, and a 0.11.0 hub can still read its `local` index there.
+- Store the deprecation map with the build, and read it from the build that a tool call uses.
+- Let `publish()` take further writes into its transaction, for `/latest` and the version's row, run on a session it is given, and refuse an empty build when asked to.
 - Add an optional clone cache path to `StorageConfig`, defaulting to `data_dir / "repos"`, and use it in both ingesters.
-- Add a method that fetches a repo and checks out a given commit, fetching that commit directly when the branch no longer contains it.
+- Fetch a given commit directly when the clone doesn't have it. `checkout_commit` already checks out one that it has.
 - Resolve a lock from branches and tags. With `--as-of TIME`, ignore later tags and take each branch's last first-parent commit before that time. With `--lock FILE`, use the file.
-- Read the docs with `git show <commit>:llms-full.txt`, apply the crawler's size limit, and pass the text to `DocsCrawler.ingest(prefetched_text=…)`.
-- Write a builder that composes the existing ingesters over an empty index. Don't call `refresh`: most of its code handles changes to an existing index. Move the metadata it stamps for the framework version into a helper that both use, so the two can't drift.
+- Read the docs with `git show <commit>:llms-full.txt`, apply the crawler's size limit, and pass the text to `DocsCrawler.ingest(prefetched_text=…)`. It reports text without any page as an error, which fails the build.
+- Write a builder that composes the existing ingesters over an empty index. Don't call `refresh`: most of its code handles changes to an existing index. Move two things into helpers that both use, so they can't drift: deciding which Pipecat release the checkout is, which now labels every source record, and the metadata stamped for it.
 - Run the checks below on the unpublished build, store the report, then publish.
 - Record build time, database size of a build and clone cache size under Findings.
 
@@ -245,13 +248,13 @@ Three levels, from fast and complete to slow and real. The first two don't wait 
 
 ### 1. A simulated release, in CI
 
-`_release_world.py` makes small local git repos for Pipecat, the docs and two other sources. Git's `insteadOf` setting, passed through the environment, sends the hub's GitHub addresses to them, so the real clone, tag and commit code runs with no network. A fake embedding model keeps it fast. The builds go into the Postgres 18 service that PR #176 adds to CI.
+`_release_world.py` makes small local git repos for Pipecat, the docs and two other sources. Git's `insteadOf` setting, passed through the environment, sends the hub's GitHub addresses to them, so the real clone, tag and commit code runs with no network. A fake embedding model keeps it fast. The builds go into the Postgres 18 service that CI already has. Tests run in parallel, so each gets a database of its own, as the storage tests do.
 
 The main test: release 1.19.0 and run `update`; then tag 1.20.0, add a commit with a marker word to **every** source, and run `update` three more times with new commits in between.
 
 | Check | Expected |
 |---|---|
-| 1.19's build, and a hash of every row in its three tables | Unchanged after every run |
+| 1.19's build, and a hash of every row in its four tables | Unchanged after every run |
 | Searching 1.19 for the marker word | No result |
 | Searching 1.20 for the marker word | Found |
 | Lock resolutions for 1.19 after the freeze | None |
@@ -298,7 +301,7 @@ Whether it ships during this plan or later, the first run after the tag is watch
 ## Checks before a build is published
 
 - No ingest errors, and every commit in the index matches the lock.
-- `indexed_framework_version` is the lock's version, exactly for a release. The deprecation map comes from the same commit.
+- `indexed_framework_version` is the lock's version, with no commits past it for a release. The deprecation map comes from the same commit.
 - Every repo has records, except those marked `may_be_empty`. Docs, code and source records are all present.
 - The total is at least 80% of that version's previous build, or of the nearest other version for a first build. `--accept-shrink` overrides this for one run.
 - A short list of fixed searches, kept in the package, each finds an expected page or symbol. They use the same search code as `serve`, reading the unpublished build.
@@ -307,7 +310,7 @@ Whether it ships during this plan or later, the first run after the tag is watch
 
 ### Architecture Decisions
 
-- **A new builder beside `refresh`, not an option on it.** `refresh` is about 950 lines of `cli.py`, mostly for updating an index in place. A build always starts empty, so it needs none of that and avoids risk to local users.
+- **A new builder beside `refresh`, not an option on it.** `refresh` is about 1,000 lines of `cli.py`, mostly for updating an existing index. A build always starts empty, so it needs none of that and avoids risk to local users.
 - **Full builds every time.** A full refresh took about 6 minutes on the test laptop. Copying the previous build and updating it would be faster, but would bring back the partial states this design removes.
 - **Postgres is the only place for versioned builds.** The hosted hubs share one database, so a second, file-based way to publish would be code that nobody runs. A developer can run the whole flow against a Postgres container.
 - **The state is stored, not derived on each run.** Deriving it from tags alone would thaw 1.19 if a tag were deleted or a tag listing came back incomplete.
@@ -317,16 +320,16 @@ Whether it ships during this plan or later, the first run after the tag is watch
 
 ### Growth
 
-Every release adds a version, about 28 a year at today's pace. A build of the default repos took about 280 MB in the Postgres test, so frozen versions add roughly 8 GB a year to the one database. The hosted list has more repos, so expect somewhat more; Phase 1 measures it. Hubs hold no index files, and an idle version used almost no database memory in that test. This plan doesn't retire versions. When that is wanted, it means deleting the version's rows and dropping three tables.
+Every release adds a version, about 28 a year at today's pace. A build of the default repos takes about 300 MB, so frozen versions add roughly 8 GB a year to the one database. The hosted list has more repos, so expect somewhat more; Phase 1 measures it. Hubs hold no index files, and an idle version used almost no database memory in that test. This plan doesn't retire versions. When that is wanted, it means deleting the version's rows and dropping four tables.
 
-A change to the table format needs care: a hub reads only builds of its own format. Fill a second database from the saved locks, then point the hubs at it.
+A change to the table format needs care: a hub reads only builds of its own format, and it changed three times before 0.11.0. Fill a second database from the saved locks, then point the hubs at it.
 
 ### Dependencies
 
 - Plan 1 (PR #174), merged.
-- Optional Postgres storage (PR #176), a draft on 2026-12-28. Phase 1 starts from it once it is merged.
-- Read access to the public repos on GitHub. No Python packages beyond PR #176's `postgres` extra.
-- Postgres 18 with pgvector.
+- Optional Postgres storage (PR #176) with each README stored once (PR #184). Both are in release 0.11.0, which Phase 1 starts from.
+- Read access to the public repos on GitHub. No Python packages beyond the `postgres` extra.
+- Postgres 18 with pgvector, reached directly. A pooler in transaction mode loses the lock.
 - Linux or macOS. Windows isn't a build host.
 
 ### Integration Seams
@@ -335,7 +338,7 @@ A change to the table format needs care: a hub reads only builds of its own form
 |---|---|---|---|
 | `version`, `latest` and `live` | `builds` commands | Plan 3 | Changed only under the lock; a build named in `live` always exists |
 | `versions.json` | One function over those tables | Plans 3, 6 and 7 | Schema 1 above |
-| `chunk_N`, `vec_N`, `post_N` | Phase 1 builder | Plan 3 | Never changed once published; readable with a read-only role |
+| `chunk_N`, `vec_N`, `post_N`, `readme_N` | Phase 1 builder | Plan 3 | Never changed once published; readable with a read-only role |
 | Address | `PostgresIndexStore` | `PostgresServingIndex`, plan 3 | A version name or `local` |
 | `builds update` | Phase 2 | Plans 4 and 5 | Safe to repeat or kill. Exit 0: all good or nothing to do. 1: a build or lookup failed, and what was live still is. 75: another run holds the lock |
 | Clone cache path | Phase 1, `StorageConfig` | Both ingesters | Defaults to today's location |
@@ -377,7 +380,7 @@ From Dr Varun, 2026-12-28:
 
 1. `/head` uses the docs written for unreleased code, and every other repo at its newest commit.
 2. A release freezes everything in the older version together: Pipecat, the docs and all the other repos, as they were at that time. Docs corrections don't thaw it.
-3. The hubs share one external database instead of each holding files. Postgres with pgvector is added to the hub first, as an option chosen by an environment variable (PR #176), and this plan builds on that. If that PR changes in review, "Tables" and Phase 1 follow it. The lock, the freeze rules and the rollover scenarios don't depend on it.
+3. The hubs share one external database instead of each holding files. Postgres with pgvector came first, as an option chosen by an environment variable. It was released in 0.11.0 on 2026-12-31, and this plan builds on it.
 
 Still open: whether to publish 1.18 at launch, given that the replay produces it anyway. This plan leaves it out until someone asks.
 
@@ -390,6 +393,10 @@ Still open: whether to publish 1.18 at launch, given that the replay produces it
 ## Findings
 
 - 2026-12-28: a developer's local index can't be published as a hosted build. The one checked is 1.18.0 but holds many repos outside the hosted list, some indexed weeks apart. Its recorded commits are still useful as evidence. Hosted builds, 1.19 included, are made from Git, which still has everything after 1.20 ships.
+
+- 2027-01-01: the plan was compared with the code of 0.11.0. What changed in it: four tables for each build instead of three; `refresh` no longer continues an interrupted build, so the plan needs no exception for that; `refresh` can publish an empty build or keep old records of a failed source, so the builder must not share those steps; the ownership check has to cover the new tables.
+- 2027-01-01: with 0.11.0, the docs crawler reads 661 pages from `production`, 664 from `next/pipecat` and 618 from `238861c`, without errors. Two runs on the same commit gave identical records apart from their index times.
+- 2027-01-01: 1.20 isn't tagged yet, 14 days after 1.19.0.
 
 ## Issues & Solutions
 
