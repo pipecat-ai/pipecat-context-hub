@@ -8,6 +8,7 @@ pipeline:
 - `pipecat-context-hub refresh`
 - `pipecat-context-hub serve`, over stdio or HTTP (`--transport http`)
 - local Chroma/SQLite persistence under `storage.data_dir`
+- the optional index in Postgres (`PIPECAT_HUB_DATABASE_URL`)
 - remote documentation ingestion
 - remote GitHub repository ingestion
 - local model loading for embeddings and optional reranking
@@ -35,6 +36,7 @@ Out of scope for this document unless they directly affect the server runtime:
 
 - local developer machine integrity
 - local index data under `~/.pipecat-context-hub/` or configured override
+- the index in Postgres, and the database password in its address
 - repo metadata and cached commit SHAs
 - MCP responses returned to coding agents
 - CPU, memory, threads, file descriptors, and disk usage on the developer host
@@ -228,9 +230,9 @@ Current controls:
   in that read are accepted. Request bodies over 4 MiB are refused with 413 (the
   SDK's limit)
 - the length of a tool's arguments is checked before anything else reads them and
-  before a search takes a slot
-- searches and reranks running at once are capped; a search that gets no slot
-  in time is turned away
+  before a call takes a slot
+- searches and `get_example` calls running at once are capped, and so are reranks;
+  a call that gets no slot in time is turned away
 - a search keeps its slot until its threads end, so a disconnect cannot start
   more work than the cap. A disconnect cancels the call of an MCP 2026-07-28
   client; an older client's abandoned search still runs to the end
@@ -256,10 +258,66 @@ Not mitigated:
 To serve beyond one trusted machine, put something in front that provides the
 missing controls.
 
+### Boundary 7: Hub to Postgres database
+
+Only when `PIPECAT_HUB_DATABASE_URL` is set; files are the default.
+
+Path:
+
+- [`services/index/postgres.py`](../../src/pipecat_context_hub/services/index/postgres.py)
+- [`shared/env_loading.py`](../../src/pipecat_context_hub/shared/env_loading.py)
+- a database server, which can be on another machine and can have other users
+
+Risks:
+
+- disclosure of the database password in messages, logs or tool results
+- a project that redirects the hub to a database of its choice
+- another database user whose objects run code with the rights of the hub's user:
+  through the schema `pipecat_hub`, its tables, or pgvector
+- reading or changing the traffic between the hub and the server
+- a failed or interrupted refresh that replaces a good index with a partial one
+
+Current controls:
+
+- the address is held as a secret, and only the host, port and database name (or
+  the name of the libpq service) are shown. An address with characters that are not
+  percent-encoded is refused, because part of a password could be read as the host
+- MCP clients get a general reason when the database fails. What the driver said
+  goes to the hub's log, and `refresh` can show it to the user who runs it
+- a project's `.env` cannot set the address, and neither can a `config.toml` that
+  the `.env` named
+- every connection sets its search path to `pg_catalog, pg_temp` first, and the hub
+  names the schema of its own tables and of pgvector in each statement
+- `refresh` stops before its first write unless the schema and its shared tables
+  belong to its own user or to a superuser
+- pgvector is used only if its extension and its schema belong to the hub's own
+  user, a superuser or the owner of the database. Readers also accept the owner of
+  the schema `pipecat_hub`
+- each refresh fills a separate build and makes it live in one step, so an
+  interrupted one changes nothing. `refresh --reset-index` can publish a partial
+  index, and its summary says which sources failed
+
+Not mitigated:
+
+- **encryption is the operator's choice**: the driver's default, `sslmode=prefer`,
+  accepts an unencrypted connection and does not check the server. Use
+  `sslmode=verify-full` for a database on another machine
+- **readers trust the owner of the index**: `serve` and the query commands do not
+  check who made the schema. Its owner decides what they answer, and can make a read
+  run code with the rights of the reading user
+- **database rights**: the hub cannot tell if an administrator granted too much.
+  `TRIGGER` on its tables lets another user run code with the rights of the user that
+  runs `refresh`
+- **the log can name the database user and the server's IP address**
+
+[Keeping the index in Postgres](../configuration.md#keeping-the-index-in-postgres)
+says how to set up the users and the encryption.
+
 ## Assumptions
 
 - the developer intentionally trusts the local Python runtime and package manager
 - every client that can reach an HTTP server is trusted to read the whole index
+- the administrators of a Postgres database that holds the index are trusted
 - default upstream repos are maintained by trusted organizations unless marked
   tainted locally
 - network compromise and package registry compromise are outside the scope of

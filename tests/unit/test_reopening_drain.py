@@ -37,14 +37,16 @@ from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 from pipecat_context_hub.shared.types import (
     GetCodeSnippetInput,
     GetDocInput,
+    GetExampleInput,
     IndexQuery,
+    IndexResult,
     SearchApiInput,
     SearchDocsInput,
     SearchExamplesInput,
 )
 from tests.unit._concurrency import WAIT, Gate, until
 from tests.unit.test_index_lock import _simulate_refresh
-from tests.unit.test_index_store import _make_record
+from tests.unit._records import _make_record
 
 SEARCHES = ["vector_search", "keyword_search"]
 
@@ -357,6 +359,7 @@ def test_a_failed_count_is_not_remembered(tmp_path: Path) -> None:
         ("search_examples", SearchExamplesInput(query="alpha + beta"), 4),
         ("search_api", SearchApiInput(query="alpha + beta"), 4),
         ("get_code_snippet", GetCodeSnippetInput(symbol="Alpha"), 6),
+        ("get_example", GetExampleInput(example_id="alpha"), 2),
     ],
 )
 @pytest.mark.parametrize("when", ["during", "after"])
@@ -372,6 +375,9 @@ async def test_a_refresh_at_any_point_never_mixes_two_indexes(
     # One thread runs the reads in turn, so N names the same point every time.
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
     outcomes = []
+    # `get_example` reads the file of a record that it found; the others need nothing found.
+    example = _make_record("alpha", content_type="code", metadata={"chunk_index": 0})
+    found = [IndexResult(chunk=example, score=1.0, match_type="keyword")]
     for refresh_at in range(1, reads + 1):
         data_dir = tmp_path / str(refresh_at)
         read_from: list[int] = []
@@ -396,7 +402,7 @@ async def test_a_refresh_at_any_point_never_mixes_two_indexes(
                 read_from.append(index)
                 if when == "during":
                     maybe_refresh()
-                return []
+                return found if tool == "get_example" else []
 
             opened = MagicMock()
             opened.vector_search_sync.side_effect = read

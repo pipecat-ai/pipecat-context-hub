@@ -205,12 +205,15 @@ the indexed pipecat version; re-verify against the current registry if they drif
 38b. `get_hub_status()` after `refresh --framework-version head` —
     `framework_version` is `"head"`, `indexed_framework_version` is a release
     number and `indexed_framework_commits_ahead` is an integer. Cross-check both
-    against `git describe --tags --long` in
+    against `git describe --tags --long --match 'v[0-9]*'` in
     `~/.pipecat-context-hub/repos/pipecat-ai_pipecat`: `v1.6.0-55-g1ad34dd98`
-    must yield `("1.6.0", 55)`. Confirms the index records the revision it was
-    actually built from, not just an operator's pin — a `null`
-    `indexed_framework_version` after a successful pipecat ingest is the regression.
-    Run it on a fresh copy of the index (`PIPECAT_HUB_DATA_DIR`) with no other
+    must yield `("1.6.0", 55)`. The hub ignores tags that name no release, and
+    without `--match` git can answer with one of those. Confirms the index
+    records the revision it was actually built from, not just an operator's
+    pin — a `null` `indexed_framework_version` after a successful pipecat ingest
+    is the regression.
+    Run it on a fresh copy of the index (`PIPECAT_HUB_DATA_DIR`, with
+    `PIPECAT_HUB_DATABASE_URL=` and `PIPECAT_HUB_CONFIG_FILE=` blank) with no other
     hub process open. Exit 139 (SIGSEGV in `chromadb_rust_bindings`) is the
     known, probabilistic Chroma 1.5.x family (see
     `docs/dev_plans/20261014-fix-index-write-guards.md`; upstream chroma#7510),
@@ -649,6 +652,114 @@ the indexed pipecat version; re-verify against the current registry if they drif
     through `hub-http`, and expect a non-empty index and hits. Remove it with
     `claude mcp remove hub-http -s local`. Then press Ctrl-C on the server: it
     logs `Shutdown: index closed.` and `echo $?` prints `0`.
+67. **A match late in a long function.** Run
+    `uv run pipecat-context-hub search-api "Sometimes the HTTP service can take more than 3 seconds without sending"`
+    and expect `TTSService.append_to_audio_context` first, with
+    `low_confidence` `false`. The text is a comment about 1,700 characters into
+    that method's chunk. Until the reranker chose its window, it scored only the first
+    1,000 characters. Rank before: 17, so not in the top 10, with `low_confidence` `true`.
+    Rank after: 1, with `low_confidence` `false`. If upstream removed the comment, take another
+    query from the JSON report of `just benchmark-rerank-window`, which is
+    written only when `PIPECAT_HUB_RERANK_WINDOW_OUTPUT` names a file. Unit
+    counterpart: `test_frozen_live_failure_smoke_item_67`.
+68. **Query words in a window's label (when `rerank_window.py` changes).** A
+    later window starts with a label, such as the function name or file path.
+    Run each query and expect the target first, with `low_confidence` `false`:
+
+    | Command | Expected first | When it was missing from the top 10 |
+    |---|---|---|
+    | `search-api "TTSService pending"` | `TTSService._handle_tts_speak` | the label did not count for later windows |
+    | `search-examples "worker falling"` | `examples/multi-worker/sensor-controller/sensor.py` | the same |
+    | `search-examples "transcription translation"` | `examples/transcription/transcription-gladia-translation.py` | words of the label were dropped from the query |
+
+    The first two failed before e58aa05. The third failed only with a fix that
+    was rejected, so check it when you change how the label counts. The ranks
+    are for pipecat at 8ffe5512 (1.18.0); at 1.19.0 `TTSService.stop` comes before the
+    first target, with either storage. If upstream changed a target, take another query
+    whose words are in the target's label or past character 1,000, but not all
+    in its first 1,000 characters. Unit counterpart:
+    `test_frozen_live_queries_smoke_item_68`, with the text of all three chunks.
+69. **Common words in a question (when `rerank_window.py` changes).** Run each
+    query with `search-api` and expect the target first, with `low_confidence`
+    `false`:
+
+    | Query | Expected first | Rank while common words counted |
+    |---|---|---|
+    | `how does KrispVivaFilter filter work and what does it call` | `KrispVivaFilter.filter` | 10 |
+    | `how does MiniMaxHttpTTSService run tts work and what does it call` | `MiniMaxHttpTTSService.run_tts` | 7 |
+
+    The label of a later window repeats the class and method, so an "and" that
+    the start lacks was enough to score an unrelated part. The ranks are for
+    pipecat at 8ffe5512. Unit counterpart:
+    `test_frozen_live_queries_smoke_item_69`, with the text of both chunks.
+70. **Index in Postgres.** Against a scratch database with pgvector (setup in
+    [configuration.md](configuration.md#keeping-the-index-in-postgres)), set
+    `PIPECAT_HUB_DATABASE_URL` and run `refresh`, then `status` (non-zero counts, no
+    password in the output) and `search-api "push_frame"`. Unset the variable and run
+    the same search: with both indexes from the same commits, the top hits agree. Then, with
+    the variable set again, start `serve --transport http --port 8011`, run `refresh --force`
+    and keep calling `search_api`: no call fails or asks for a retry. With the server still
+    running, `search_api` for `0` repeated 100 times, with spaces between, answers within
+    a few seconds (its keyword half once ran for over a minute).
+
+71. **Field names in docs pages.** After a `refresh --force`, run
+    `uv run pipecat-context-hub get-doc --path /api-reference/server/frames/system-frames.md` and
+    expect ``**timeout** `float` *required*`` under `UserIdleTimeoutUpdateFrame`. The page once had
+    only "New idle timeout in seconds", without the name of the field. Then run it with
+    `--path /api-reference/server/services/transport/daily.md` and expect
+    ``**api_key** `str` (default: `""`)``: an empty default was once left out. With
+    `--path /pipecat/learn/pipeline-termination.md`, expect two blank lines before
+    `async def end_conversation`: one of them was once removed from the code. Unit-side
+    counterparts: `test_a_field_keeps_its_name_type_and_default` and
+    `test_the_index_has_code_as_it_is`.
+
+72. **Version of framework source.** Run `uv run pipecat-context-hub search-api "PipelineWorker"
+    --pipecat-version <version>` with the `indexed_framework_version` that `status` shows, and
+    expect `version_compatibility` `"compatible"` for the hits from `pipecat-ai/pipecat`. This needs
+    an index exactly at a release (`indexed_framework_commits_ahead` `0`, as with the default pin
+    `latest`): past one, as after a `head` refresh, they are `"unknown"`. On the same index at a
+    release, an older user version such as `0.0.95` gives `"unknown"`, also with
+    `--compatible-only`: those hits are not left out. Every hit was once `"unknown"`. Unit-side
+    counterparts: `test_records_name_the_pipecat_version`, and for a tag that is added to an indexed
+    commit `test_every_record_names_the_release_that_status_shows`.
+
+73. **Version of a file in a part of an example.** After a `refresh --force`, run
+    `uv run pipecat-context-hub search-examples "PhoneLLM bot" --repo pipecat-ai/pipecat-examples
+    --pipecat-version 1.18.0` and expect `"newer_required"` for `phonellm/server/bot.py`, while
+    `phonellm/server/pyproject.toml` asks for `pipecat-ai>=1.19.0`. It was `"unknown"`, because only
+    the files of `phonellm/` and above were read. Unit-side counterpart:
+    `test_the_nearest_file_counts`.
+
+74. **No line twice in a page.** After a `refresh --force`, run
+    `uv run pipecat-context-hub get-doc --path /client/guides/building-a-voice-ui.md` and expect
+    `const isConnected` three times, as in the page itself (2026-12-30), and once at most in each
+    code block. Text that two chunks share was once shown twice. Unit-side counterparts:
+    `test_a_page_has_no_line_twice`, `test_a_chunk_says_how_much_of_it_repeats_the_one_before`.
+
+75. **The whole file of an example.** `search-examples "function calling"`, then `get-example`
+    with the ID of a hit whose file is longer than its snippet, such as
+    `examples/turn-management/turn-management-detect-user-waiting.py` (it once returned about
+    ten lines, from the middle of a comment). `files[0].scope` is `full_file`, `content` starts
+    with the first line of the file and equals it at the commit in `citation.commit_sha`, and
+    `citation.line_range` lies inside it. Then take a hit in a file of more than 50,000
+    characters: `scope` is `excerpt`, and `--line-start` with `line_end + 1` continues it
+    without a gap until `line_end` equals `total_lines`. Run it with both storages when the index code changed.
+
+76. **READMEs are stored once.** Before a `refresh` with new index code, note what `get-example`
+    answers for some examples with a README, such as a hit of `search-examples "voice bot"`. After it,
+    also for repos that the `refresh` skipped, `metadata.readme_content` and `readme_truncated` are
+    the same. This command, which searches for what the conversion does, gives 0. Put
+    the path of the data directory in place of `DATA_DIR`:
+
+    ```bash
+    sqlite3 "DATA_DIR/metadata.db" "SELECT count(*) FROM chunks
+      WHERE metadata_json GLOB '*\"readme_content\": \"[^\"]*'"
+    ```
+
+    `SELECT count(*) FROM readmes` gives a number far below that of the chunks. With `--tag rag`,
+    `search-examples` does not return chunks for a README that has "storage". Unit-side
+    counterparts: `test_get_example_answers_as_frozen`,
+    `test_a_tag_that_only_the_readme_names_is_not_found`.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.
@@ -667,7 +778,7 @@ live local index:
    — hits include `pipecat.transports.websocket.server` (models load; ~3s)
 4. `uv run pipecat-context-hub get-doc` (no flags) — exit 1, one-line
    validation message on stderr, empty stdout
-5. `PIPECAT_HUB_DATA_DIR=$(mktemp -d) uv run pipecat-context-hub status` —
+5. `PIPECAT_HUB_DATABASE_URL= PIPECAT_HUB_CONFIG_FILE= PIPECAT_HUB_DATA_DIR=$(mktemp -d) uv run pipecat-context-hub status` —
    exit 2 (`EXIT_INDEX_UNREADY`, `shared/exit_codes.py`), stderr says to
    run `refresh`, and (this is an empty-index first run, the most routine
    of the three exit-2 paths) also

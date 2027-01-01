@@ -9,6 +9,7 @@ import contextvars
 import asyncio
 from collections.abc import Callable, Set
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from typing import Any, TypeVar
 
 from mcp import types
@@ -49,7 +50,7 @@ logger = logging.getLogger(__name__)
 # with a runtime lookup, the PyPI distribution name is "pipecat-ai-context-hub"
 # (not "pipecat-context-hub", which is only the command / server name) —
 # importlib.metadata.version() must use the former.
-_SERVER_VERSION = "0.10.2"
+_SERVER_VERSION = "0.11.0"
 
 # Tool name → (description, input schema, handler)
 _BASE_TOOLS = BASE_TOOLS
@@ -273,6 +274,8 @@ def create_server(
     configured_repos: Set[str],
     tainted_repos: Set[str],
     search_limit: SearchLimit | None = None,
+    one_call: Callable[[], AbstractContextManager[object]] = contextlib.nullcontext,
+    deprecation_map: Callable[[], DeprecationMap] | None = None,
 ) -> Server:
     """Create and configure the MCP server with all tool handlers.
 
@@ -295,8 +298,15 @@ def create_server(
     no default, as in ``cli_query._QueryRuntime``: an empty set would silently
     misclassify every configured repo and let the hint suggest tainted ones.
 
-    *search_limit*, when given, caps how many search tool calls run at once;
-    a call it turns away is answered as a tool error.
+    *search_limit*, when given, caps how many calls of the tools with ``takes_slot``
+    run at once; a call it turns away is answered as a tool error.
+
+    *one_call* surrounds each tool call, *unavailable_reason* included (see
+    ``ManagedIndex.one_call``).
+
+    *deprecation_map*, when given, returns the map that belongs to the index this call
+    reads. Otherwise the retriever holds the map, and whoever replaces the index
+    replaces it too.
     """
     # Short index, lock and metadata work gets its own threads, so that
     # searches filling the default pool cannot starve it.
@@ -310,7 +320,7 @@ def create_server(
         )
 
     tool_registry = tuple(iter_tool_definitions(include_hub_status=index_store is not None))
-    search_tools = {definition.name for definition in tool_registry if definition.is_search}
+    slot_tools = {definition.name for definition in tool_registry if definition.takes_slot}
 
     async def list_tools(
         _ctx: Any, _params: types.PaginatedRequestParams | None
@@ -396,11 +406,13 @@ def create_server(
                         else contextlib.nullcontext()
                     ):
                         notes = read_notes(name, request)
-                        dep_map = (
-                            DeprecationMap.load(map_path)
-                            if map_path is not None
-                            else getattr(retriever, "deprecation_map", None)
-                        )
+                        dep_map: Any
+                        if deprecation_map is not None:
+                            dep_map = deprecation_map()
+                        elif map_path is not None:
+                            dep_map = DeprecationMap.load(map_path)
+                        else:
+                            dep_map = getattr(retriever, "deprecation_map", None)
                         return notes, dep_map, resolve_framework_version(index_store, dep_map)
 
                 notes, dep_map, fw_version = await run_short(load_deprecation_context)
@@ -421,7 +433,7 @@ def create_server(
                 return await asyncio.to_thread(finish_response, result_json, notes)
 
             # The notes are inside the limit too, so a drain covers whole calls.
-            if search_limit is not None and name in search_tools:
+            if search_limit is not None and name in slot_tools:
                 text = await search_limit.run(answer)
             else:
                 text = await answer()
@@ -437,6 +449,12 @@ def create_server(
             if idle_tracker is not None:
                 idle_tracker.end()
 
+    async def call_tool_on_one_index(
+        ctx: Any, params: types.CallToolRequestParams
+    ) -> types.CallToolResult:
+        with one_call():
+            return await call_tool(ctx, params)
+
     if idle_tracker is not None:
         _tracker = idle_tracker
 
@@ -451,7 +469,7 @@ def create_server(
             version=_SERVER_VERSION,
             instructions=_SERVER_INSTRUCTIONS,
             on_list_tools=list_tools,
-            on_call_tool=call_tool,
+            on_call_tool=call_tool_on_one_index,
             on_ping=ping_with_idle_touch,
         )
 
@@ -460,5 +478,5 @@ def create_server(
         version=_SERVER_VERSION,
         instructions=_SERVER_INSTRUCTIONS,
         on_list_tools=list_tools,
-        on_call_tool=call_tool,
+        on_call_tool=call_tool_on_one_index,
     )

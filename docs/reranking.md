@@ -6,6 +6,19 @@ Cross-encoder reranking is **enabled by default**. It scores query-result pairs
 for semantic relevance after RRF merge, significantly improving result quality
 (especially for `search_examples` and multi-concept queries).
 
+- **What it reads:** at most 1,000 characters per candidate. For a longer chunk,
+  such as a whole function, it compares the start with later parts taken every
+  800 characters or so, and reads the one with the most distinct query words
+  (the start on a tie). A later part begins with a one-line label, such as the
+  function name or file path, within the same 1,000 characters. The words of the
+  label count for that part, but it must also have a query word that the start
+  lacks.
+  Only words of three or more English letters or digits count, and they must
+  match exactly, apart from case. A word with an accented letter does not count,
+  and neither do common words such as "the", "how" and "use".
+  So a paraphrase that shares no such words with
+  the code still scores the start, and so does a query that has none, such as one
+  in Japanese. Previews in tool results always show the start of the chunk.
 - **First run:** `uv run pipecat-context-hub refresh` downloads the model (size
   depends on selection — see table below)
 - **Disable:** `PIPECAT_HUB_RERANKER_ENABLED=0` env var

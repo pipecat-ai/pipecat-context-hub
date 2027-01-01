@@ -276,36 +276,31 @@ def _metadata_to_record_fields(
     )
 
 
+# Every filter of the vector half, by how it matches. The Postgres half
+# (``postgres.py``) stores and compares exactly these keys.
+EXACT_FILTER_KEYS = (
+    "repo",
+    "content_type",
+    "foundational_class",
+    "language",
+    "domain",
+    "execution_mode",
+    "method_name",
+    "chunk_type",
+    "is_dataclass",
+)
+# Matched by :func:`_apply_post_filters`.
+POST_FILTER_KEYS = ("path", "capability_tags", "class_name", "module_path", "yields", "calls")
+
+
 def _build_where_clause(filters: dict[str, Any]) -> dict[str, Any] | None:
     """Convert IndexQuery.filters into a ChromaDB ``where`` clause.
 
     ChromaDB 0.6.x ``where`` supports: $eq, $ne, $in, $nin, $gt, $gte, $lt, $lte.
-    Only ``repo`` and ``content_type`` can be pushed down as exact-match filters.
-    ``path`` (prefix) and ``capability_tags`` (substring) are applied as
-    post-filters in :meth:`VectorIndex.search`.
+    Only the exact-match filters (:data:`EXACT_FILTER_KEYS`) can be pushed down;
+    :data:`POST_FILTER_KEYS` are applied as post-filters in :meth:`VectorIndex.search`.
     """
-    conditions: list[dict[str, Any]] = []
-
-    if "repo" in filters:
-        conditions.append({"repo": {"$eq": filters["repo"]}})
-    if "content_type" in filters:
-        conditions.append({"content_type": {"$eq": filters["content_type"]}})
-    if "foundational_class" in filters:
-        conditions.append({"foundational_class": {"$eq": filters["foundational_class"]}})
-    if "language" in filters:
-        conditions.append({"language": {"$eq": filters["language"]}})
-    if "domain" in filters:
-        conditions.append({"domain": {"$eq": filters["domain"]}})
-    if "execution_mode" in filters:
-        conditions.append({"execution_mode": {"$eq": filters["execution_mode"]}})
-    # class_name is handled as a post-filter (prefix match) — see _apply_post_filters
-    if "method_name" in filters:
-        conditions.append({"method_name": {"$eq": filters["method_name"]}})
-    if "chunk_type" in filters:
-        conditions.append({"chunk_type": {"$eq": filters["chunk_type"]}})
-    if "is_dataclass" in filters:
-        conditions.append({"is_dataclass": {"$eq": filters["is_dataclass"]}})
-
+    conditions = [{key: {"$eq": filters[key]}} for key in EXACT_FILTER_KEYS if key in filters]
     if not conditions:
         return None
     if len(conditions) == 1:
@@ -818,10 +813,7 @@ class VectorIndex:
             return []
 
         with self._op_lock:
-            needs_post_filter = any(
-                k in query.filters
-                for k in ("path", "capability_tags", "class_name", "module_path", "yields", "calls")
-            )
+            needs_post_filter = any(k in query.filters for k in POST_FILTER_KEYS)
             where = _build_where_clause(query.filters)
 
             # Clamp n_results to collection size to prevent ChromaDB crash

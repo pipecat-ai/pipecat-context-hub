@@ -13,6 +13,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request stops the run of the push before it. Every other
+# run is in a group of its own, so each commit on main is tested to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   quality:
     name: Quality (py${{ matrix.python-version }})
@@ -23,6 +29,19 @@ jobs:
         # Floor (3.12) + the newest Python the compiled stack ships wheels for
         # (3.14). requires-python is unbounded above; this matrix is what we test.
         python-version: ["3.12", "3.14"]
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.6-pg18
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-retries 30
+    env:
+      PIPECAT_HUB_TEST_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
 
@@ -45,7 +64,10 @@ jobs:
         run: uv run mypy src/ tests/
 
       - name: Pytest
-        run: uv run pytest tests/ -v
+        # One process per core. Many tests wait for a server or a database, so a
+        # single process leaves most of the runner idle. `worksteal` moves tests to
+        # a process that has run out: a few take seconds, most take milliseconds.
+        run: uv run pytest tests/ -v -n auto --dist worksteal --durations=25
 
   # Stable required-status-check name. Branch protection requires "Quality";
   # the matrix above reports per-leg names ("Quality (py3.12)", …), so this
@@ -118,7 +140,7 @@ jobs:
         # installed, which works on Windows. tests/integration/ is still excluded
         # (its serve tests use POSIX-only select() on pipes); Linux CI runs everything.
         run: >-
-          uv run pytest -v
+          uv run pytest -v -n auto --dist worksteal
           tests/unit/test_metadata_types.py
           tests/unit/test_taxonomy.py
           tests/unit/test_github_ingest.py

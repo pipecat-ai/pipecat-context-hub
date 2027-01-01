@@ -92,20 +92,21 @@ closed without the answer. After a request with `Connection: close`, anything th
 arrives later closes the connection, with a 400 if the answer has not started.
 
 If a 2026-07-28 client disconnects before its answer, the call is cancelled, as
-that protocol asks: a search still waiting for a slot never starts, and a running
+that protocol asks: a call still waiting for a slot never starts, and a running
 one keeps its slot until its current work ends. For an older client a disconnect
 cancels nothing.
 
 The four search tools (`search_docs`, `search_examples`, `search_api`,
-`get_code_snippet`) share a limited number of slots. A search that finds none
-free waits, then returns a tool error asking the agent to retry. While a
-`refresh` runs, every new tool call returns the refresh retry message. A call that is
+`get_code_snippet`) and `get_example`, which reads a whole file, share a limited
+number of slots. A call that finds none free waits, then returns a tool error asking the agent to retry. While a
+`refresh` runs, every new tool call returns the refresh retry message, unless the index is
+in Postgres: then calls are answered from the index in use. With the default storage, a call that is
 still reading the index when a `refresh` starts also asks to retry, so that no
 answer mixes the old index with the new one. A search that has finished reading
 returns its results, all from the old index. (The server cannot notice a `refresh`
 that warned it is `continuing without a lock`.) The limit and the waits are [settings](configuration.md).
 
-SIGTERM or Ctrl-C stops new connections, turns away searches still waiting for a
+SIGTERM or Ctrl-C stops new connections, turns away calls still waiting for a
 slot, lets running calls finish, closes the index and exits 0. All of this fits in
 the shutdown wait, counted from the signal: when it runs out, the process exits 0
 at most about a second later, whatever it is doing, even still loading models, and
@@ -253,7 +254,7 @@ ref or session are both kept and reported in `ingest.json`. The `context-hub-ses
 | `0` | Success |
 | `1` | Invalid input |
 | `2` | Index missing, empty, unreadable or incompatible |
-| `75` | A refresh is rewriting the index; retry in 60–120 seconds |
+| `75` | A refresh is rewriting the index; retry in 60–120 seconds (not with the index in Postgres, which stays readable) |
 
 These are query exit codes. See [troubleshooting](troubleshooting.md) for refresh
 failures, index recovery and lock contention.

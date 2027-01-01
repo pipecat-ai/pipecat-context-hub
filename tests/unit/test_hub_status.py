@@ -127,33 +127,12 @@ class TestFTSMetadata:
         """A single commit for the whole batch — not one per key.
 
         Guards the atomicity claim: readers should never observe a partially
-        written related-key set. We can't observe SQLite's internal commit
-        boundary directly, so we assert on the connection's commit() call
-        count instead, which is the mechanism `set_metadata_batch` uses to
-        make the write atomic.
+        written related-key set.
         """
-        # sqlite3.Connection is a C-level immutable type — its `commit` method
-        # cannot be patched in place, so we swap in a thin proxy on the
-        # FTSIndex instance's own `_conn` attribute (a plain, patchable
-        # instance attribute) that counts commits while delegating
-        # everything else to the real connection.
-        real_conn = fts_index._conn
-        commit_calls = []
-
-        class _CommitCountingProxy:
-            def __getattr__(self, name):
-                return getattr(real_conn, name)
-
-            def commit(self):
-                commit_calls.append(1)
-                return real_conn.commit()
-
-        fts_index._conn = _CommitCountingProxy()
-        try:
-            fts_index.set_metadata_batch({"a": "1", "b": "2", "c": "3"}, delete_keys=["stale"])
-        finally:
-            fts_index._conn = real_conn
-        assert len(commit_calls) == 1
+        statements: list[str] = []
+        fts_index._conn.set_trace_callback(statements.append)
+        fts_index.set_metadata_batch({"a": "1", "b": "2", "c": "3"}, delete_keys=["stale"])
+        assert statements.count("COMMIT") == 1
 
     def test_set_metadata_batch_empty_pairs_with_deletes(self, fts_index):
         """Pure-delete batches (no new pairs) still work and still commit."""
@@ -237,7 +216,7 @@ class TestHandleGetHubStatus:
             "commit_shas": [],
         }
         store.get_all_metadata.return_value = metadata or {}
-        store.data_dir = data_dir or Path("/tmp/test")
+        store.location = str(data_dir or Path("/tmp/test"))
         return store
 
     async def test_fresh_install_no_metadata(self):
@@ -415,7 +394,7 @@ class TestHubStatusReadsOffTheLoop:
         )
         store.get_all_metadata.side_effect = read({})
         store.get_counts_by_repo.side_effect = read({})
-        store.data_dir = Path("/tmp/test")
+        store.location = "/tmp/test"
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="status-test") as executor:
             task = asyncio.ensure_future(
@@ -469,9 +448,9 @@ repos = [{ slug = "gamma/one" }]
 
 
 class _StatusStore:
-    """Fake serving index for status: counts, stats, metadata, data_dir only."""
+    """Fake serving index for status: counts, stats, metadata, location only."""
 
-    data_dir = Path("/tmp/hub")
+    location = "/tmp/hub"
 
     def __init__(self, counts: Any) -> None:
         self._counts = counts
@@ -493,7 +472,7 @@ class _StatusStore:
 class _NoCountsStore:
     """Like ``_StatusStore`` but lacking ``get_counts_by_repo`` entirely."""
 
-    data_dir = Path("/tmp/hub")
+    location = "/tmp/hub"
     one_state = staticmethod(contextlib.nullcontext)
 
     def get_index_stats(self) -> dict[str, Any]:
@@ -711,7 +690,7 @@ class TestHubStatusUnreadableCounts:
         store = MagicMock()
         store.get_index_stats.return_value = {"total": 0, "counts_by_type": {}, "commit_shas": []}
         store.get_all_metadata.return_value = {}
-        store.data_dir = Path("/tmp/hub")
+        store.location = "/tmp/hub"
         output = await _status(
             store, configured_repos=frozenset({"acme/one"}), tainted_repos=frozenset()
         )

@@ -48,6 +48,7 @@ from tomlkit.toml_document import TOMLDocument
 from pipecat_context_hub.shared.env_keys import EXTRA_REPOS_ENV
 from pipecat_context_hub.shared.env_loading import (
     check_config_write_target,
+    config_key_spellings,
     config_list_value,
     parse_global_config,
     read_trusted_config,
@@ -155,9 +156,10 @@ def _edit_in_place(doc: TOMLDocument, after: list[str], remove: Iterable[str]) -
     reader's rule: stripped, then :func:`slug_key`) are deleted, the new slugs appended.
     Anything else (absent key, CSV string, a non-string array the loader
     stringifies) is replaced by a fresh array. The caller's re-parse check is
-    what proves the result reads back as ``after``.
+    what proves the result reads back as ``after``. The key keeps the file's spelling.
     """
-    existing = doc.get(EXTRA_REPOS_ENV)
+    key = config_key_spellings(doc).get(EXTRA_REPOS_ENV, EXTRA_REPOS_ENV)
+    existing = doc.get(key)
     if isinstance(existing, Array) and all(isinstance(v, str) for v in existing):
         drop = {slug_key(s) for s in remove}
         for index in reversed(range(len(existing))):
@@ -171,7 +173,7 @@ def _edit_in_place(doc: TOMLDocument, after: list[str], remove: Iterable[str]) -
         return
     arr = tomlkit.array()
     arr.extend(after)
-    doc[EXTRA_REPOS_ENV] = arr
+    doc[key] = arr
 
 
 def _same_newlines(original: str | None, rendered: str) -> str:
@@ -261,7 +263,8 @@ def update_extra_repos(*, add: Iterable[str] = (), remove: Iterable[str] = ()) -
         doc = tomlkit.document()
     else:
         try:
-            original = tomllib.loads(text)
+            data = tomllib.loads(text)
+            original = {key: data[name] for key, name in config_key_spellings(data).items()}
             doc = tomlkit.parse(text)
         except (tomllib.TOMLDecodeError, TOMLKitError) as exc:
             raise ConfigWriteRefused(

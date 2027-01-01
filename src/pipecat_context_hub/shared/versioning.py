@@ -30,9 +30,9 @@ _HEAD_SPELLINGS: Final[frozenset[str]] = frozenset({HEAD_SENTINEL, "main"})
 # framework aligned with every other indexed source: the docs site publishes
 # from a release-time promotion and the example repos depend on released
 # wheels, so a default-branch framework checkout would be the only source
-# contributing unreleased APIs — and git-describe floor semantics would stamp
-# them with the previous release's number, which reads as "compatible" to a
-# caller running that release.
+# contributing unreleased APIs. Its API source gets no version then, and its
+# examples get the previous release's number (git-describe floor semantics),
+# which reads as "compatible" to a caller running that release.
 DEFAULT_FRAMEWORK_PIN: Final[str] = LATEST_SENTINEL
 
 

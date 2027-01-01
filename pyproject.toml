@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 # after install — the command, the MCP server name, the data dir, the docs —
 # stays `pipecat-context-hub`; see the scripts alias below.
 name = "pipecat-ai-context-hub"
-version = "0.10.2"
+version = "0.11.0"
 description = "Local-first MCP server providing fresh Pipecat docs/examples context for Claude Code, Cursor, VS Code, and Zed."
 readme = "docs/README.md"
 license = "BSD-2-Clause"
@@ -89,9 +89,15 @@ Changelog = "https://github.com/pipecat-ai/pipecat-context-hub/blob/main/CHANGEL
 Documentation = "https://docs.pipecat.ai/api-reference/context-hub"
 
 [project.optional-dependencies]
+# Index storage in Postgres (`PIPECAT_HUB_DATABASE_URL`).
+# psycopg sets no floor for its pool, whose `check` came in 3.2.
+postgres = ["psycopg[binary,pool]>=3.2,<4.0", "psycopg-pool>=3.2,<4.0"]
 dev = [
+    "psycopg[binary,pool]>=3.2,<4.0",
+    "psycopg-pool>=3.2,<4.0",
     "pytest>=9.0.3,<10.0",
     "pytest-asyncio>=1.0,<2.0",
+    "pytest-xdist>=3.8,<4.0",
     "mypy>=1.10,<2.0",
     "ruff>=0.5,<1.0",
     # Peer dependency of `pipecat_context_hub.plugin`, supplied at runtime by

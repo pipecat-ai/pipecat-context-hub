@@ -311,6 +311,39 @@ class TestCrossEncoderReranker:
         result = asyncio.run(ce.rerank([], "query"))
         assert result == []
 
+    def test_scores_one_best_window_per_candidate(self):
+        """The model gets one pair per candidate, holding a match past the first 1,000 characters."""
+        import asyncio
+
+        from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
+
+        class Recorder:
+            pairs: list[tuple[str, str]] = []
+
+            def predict(self, sentences: list[tuple[str, str]]) -> list[float]:
+                self.pairs = list(sentences)
+                return [float("watchdog" in text) for _, text in sentences]
+
+        late = _make_result("late", score=0.1)
+        late.chunk.content = "filler line\n" * 200 + "restart the watchdog\n"
+        short = _make_result("short", score=0.9)
+        candidates = [short, late]
+        before = [r.model_copy(deep=True) for r in candidates]
+
+        ce = CrossEncoderReranker(enabled=True)
+        model = Recorder()
+        ce._model = model
+        result = asyncio.run(ce.rerank(candidates, "watchdog"))
+
+        assert len(model.pairs) == 2
+        assert model.pairs[0] == ("watchdog", short.chunk.content)
+        assert "restart the watchdog" in model.pairs[1][1]
+        assert len(model.pairs[1][1]) <= 1000
+        assert [r.chunk.chunk_id for r in result] == ["late", "short"]
+        assert {r.chunk.chunk_id: r.chunk for r in result} == {
+            r.chunk.chunk_id: r.chunk for r in before
+        }
+
 
 class TestRerank:
     """Tests for the full rerank() pipeline."""
@@ -673,6 +706,39 @@ class TestHybridRetrieverGetDoc:
         assert in_chunk.content == "## Settings\n\nsecond service row"
         elsewhere = await by_id.get_doc(GetDocInput(doc_id="c2", section="Other"))
         assert elsewhere.content == second.chunk.content
+
+    async def test_a_page_has_no_line_twice(self):
+        """A chunk repeats the end of the one before it, for search. In the page, the code of
+        "Build a Voice UI" then declared ``const isConnected`` twice."""
+        page = "/client/build-a-voice-ui"
+        repeated = "  const isConnected = state === 'ready';\n\n"
+        first = _make_result(
+            "c1",
+            content=f"```tsx\nfunction App() {{\n\n{repeated.rstrip()}",
+            path=page,
+            metadata={},
+        )
+        second = _make_result(
+            "c2",
+            content=f"{repeated}  return <Button />;\n}}\n```",
+            path=page,
+            metadata={"repeated_chars": len(repeated)},
+        )
+        retriever = HybridRetriever(_mock_index_reader(keyword_results=[first, second]))
+        output = await retriever.get_doc(GetDocInput(path=page))
+        assert output.content == (
+            "```tsx\nfunction App() {\n\n  const isConnected = state === 'ready';\n\n"
+            "  return <Button />;\n}\n```"
+        )
+
+        # On its own, a chunk stays as search shows it. One from an index that was built
+        # before has no number, and is joined whole.
+        by_id = HybridRetriever(_mock_index_reader(keyword_results=[second]))
+        chunk = await by_id.get_doc(GetDocInput(doc_id="c2"))
+        assert chunk.content == second.chunk.content
+        second.chunk.metadata.clear()
+        older = await retriever.get_doc(GetDocInput(path=page))
+        assert older.content == f"{first.chunk.content}\n\n{second.chunk.content}"
 
 
 class TestHybridRetrieverSearchExamples:

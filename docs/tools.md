@@ -7,11 +7,39 @@ Part of the [Pipecat Context Hub documentation](README.md). For terminal usage, 
 | `search_docs` | "How do I ...?" — conceptual questions, guides, configuration |
 | `get_doc` | Retrieve a specific doc page by ID or path (e.g. `/api-reference/server/frames/system-frames.md`) |
 | `search_examples` | "Show me an example of ..." — find working code by task or component |
-| `get_example` | Retrieve full source files for a specific example |
+| `get_example` | Retrieve the source file that a `search_examples` hit comes from (see below for long files) |
 | `search_api` | Class definitions, method signatures, frame types, inheritance |
 | `get_code_snippet` | Get targeted code by symbol name, intent, or file path + line range |
 | `check_deprecation` | Verify whether a pipecat import path is deprecated or removed (supports `version` (CLI `--at-version`) for lifecycle at a specific version; a bare member name returns a hint with `candidates`, see below) |
 | `get_hub_status` | Index health, reranker runtime state, record counts, framework version, commit SHAs, repo coverage (`indexed_repos`, `configured_no_records`, `catalog_groups_not_indexed`) |
+
+`get_example` returns one file, the one of the hit; `metadata.key_files` names others of the
+example. In `files[0].content` a NUL character of the file is a space, and `files[0].scope` says what
+it holds:
+
+- `full_file`: the whole file.
+- `excerpt`: lines `line_start` to `line_end` of `total_lines`. An answer has at most 50,000
+  characters, so a long file comes as the lines around the match. To read on, call again with
+  `line_start` (CLI `--line-start`) set to `line_end + 1`, until `line_end` equals `total_lines`;
+  start with 1 to read all of it. Above 1 the README is left out. If `line_truncated` is true,
+  line `line_start` alone is too long, and `content` has only a part of it: from the indexed chunk on, or
+  from its start if you asked for that line. The next lines follow if the rest of it fits.
+- `chunk`: only the indexed chunk. The file could not be rebuilt from the index, or the ID is not
+  one of example code. `evidence.unknown` says why.
+
+`citation.line_range` gives the lines of the indexed chunk, without its overlap with the chunk before
+it; the search can have matched in that overlap. `capability_tags` has the same tags as in
+`search_examples`; `metadata.capabilities` is always empty here. Of `capability_tags`,
+`metadata.key_files` and `detected_symbols` only the first 100 are returned, in at most 8,000
+characters each (`detected_symbols` is empty for now, because the index does not hold any),
+or less if a very long path leaves too little room for the file. A `citation.section`,
+`metadata.foundational_class` or `files[0].language` of more than 500 characters is cut and ends
+with `…`. These character limits, and the 50,000 of an answer, count text as it is escaped in JSON: a
+line end or a quote takes two, a character that is not ASCII six, or twelve like most emoji. Such text
+can be cut although it looks shorter than the limit. `readme_truncated` says that the README
+was cut to leave room for the file; `include_readme=false` (CLI `--no-readme`) leaves it out. For
+more lines of an example use `line_start` here, not `get_code_snippet` with a `path`: the line
+numbers that it has for example code can be wrong in files with more than one chunk.
 
 All search results include an **EvidenceReport** with confidence scores,
 source-grounded facts, unresolved questions, and suggested follow-up queries.

@@ -135,7 +135,11 @@ def mock_retriever():
             repo="pipecat-ai/pipecat",
             path="examples/foundational/01-say-one-thing",
         ),
-        files=[ExampleFile(path="bot.py", content="print('hello')", language="python")],
+        files=[
+            ExampleFile(
+                path="bot.py", content="print('hello')", language="python", scope="full_file"
+            )
+        ],
         citation=_make_citation(),
         detected_symbols=["main"],
         evidence=_make_evidence(),

@@ -16,35 +16,87 @@ import bisect
 import re
 from collections.abc import Iterator
 
-_FENCE_RE = re.compile(r"^(`{3,}|~{3,})", re.MULTILINE)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
+
+# These read a line whose tabs are expanded, from the column where a container puts its text.
+_QUOTE_RE = re.compile(r" *+> ?")
+_LIST_MARKER_RE = re.compile(r" *+(?:[-*+]|\d{1,9}[.)])(?= |$)")
+_FENCE_RE = re.compile(r" *+(`{3,}+(?=[^`]*$)|~{3,}+)")
+
+# Block quotes and list items inside each other. More than any page has, and a limit on the
+# work for each line.
+_MAX_CONTAINERS = 20
 
 
 def fenced_ranges(markdown: str) -> list[tuple[int, int]]:
     """Return (start, end) character ranges of fenced code blocks.
 
-    A fence opens on a line starting with three or more backticks or tildes and
-    closes on the next line starting with at least as many of the same fence
-    character. An unclosed fence extends to the end of the document.
+    The one rule for what is a code block, by CommonMark: a fence is three or more backticks
+    or tildes at the start of a line, also of one in a block quote or list item, and also
+    after the ``>`` or list marker itself. It closes on a line that has nothing but at
+    least as many of the same character. Without one, the block ends with the quote or item
+    that holds it, or with the document.
 
-    The returned ranges are sorted by start offset and non-overlapping (an
-    unclosed fence, if any, is always the last range) — :func:`inside_fence`
-    relies on this for its binary search.
+    An opening fence may be indented by any width, as in MDX: the docs indent what is inside a
+    tag. A closing one may be indented by at most three columns more than that, so a fence in
+    an indented string of a code sample does not end the sample.
+
+    A range goes from the fence to the end of the last line. The ranges are sorted by start
+    offset and do not overlap — :func:`inside_fence` relies on this for its binary search.
     """
     ranges: list[tuple[int, int]] = []
-    it = _FENCE_RE.finditer(markdown)
-    for open_match in it:
-        fence_char = open_match.group(1)[0]
-        fence_len = len(open_match.group(1))
-        closed = False
-        for close_match in it:
-            if close_match.group(1)[0] == fence_char and len(close_match.group(1)) >= fence_len:
-                ranges.append((open_match.start(), close_match.end()))
-                closed = True
+    containers: list[int] = []  # the columns that a list item indents its text by; 0: a quote
+    fence, fence_indent, start = "", 0, 0
+    line_start = 0
+    for line in markdown.split("\n"):
+        columns = line.expandtabs(4)
+        at = still_open = 0
+        for indent in containers:
+            if indent:
+                if columns[at : at + indent].strip():
+                    break
+                at += indent
+            elif quote := _QUOTE_RE.match(columns, at):
+                at = quote.end()
+            else:
                 break
-        if not closed:
-            # Unclosed fence runs to end of document.
-            ranges.append((open_match.start(), len(markdown)))
+            still_open += 1
+
+        if fence and still_open == len(containers):
+            text = columns[at:].lstrip()
+            closing = text.rstrip()
+            if (
+                len(closing) >= len(fence)
+                and not closing.strip(fence[0])
+                and len(columns) - at - len(text) <= fence_indent + 3
+            ):
+                ranges.append((start, line_start + len(line)))
+                fence = ""
+        else:
+            if fence:
+                ranges.append((start, line_start - 1))
+                fence = ""
+            del containers[still_open:]
+            while len(containers) < _MAX_CONTAINERS:
+                if quote := _QUOTE_RE.match(columns, at):
+                    containers.append(0)
+                    at = quote.end()
+                elif marker := _LIST_MARKER_RE.match(columns, at):
+                    text = columns[marker.end() :].lstrip()
+                    after = len(columns) - len(text)
+                    # Without text, or with text that is indented inside the item.
+                    if not text or after - marker.end() > 4:
+                        after = marker.end() + 1
+                    containers.append(after - at)
+                    at = after
+                else:
+                    break
+            if opening := _FENCE_RE.match(columns, at):
+                fence, fence_indent = opening[1], opening.start(1) - at
+                start = line_start + line.index(fence)
+        line_start += len(line) + 1
+    if fence:
+        ranges.append((start, len(markdown)))
     return ranges
 
 

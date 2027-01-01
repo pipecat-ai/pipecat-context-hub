@@ -12,7 +12,20 @@ This changelog retains repository and Context Hub package history.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-31
+
+**After upgrading, run `pipecat-context-hub refresh --force` once.** An existing index works without
+it, but several fixes below, such as the names of fields in docs pages, only reach it that way.
+
 ### Added
+- **The index can live in Postgres.** Set `PIPECAT_HUB_DATABASE_URL` to a database with pgvector
+  (tested on Postgres 18) and `refresh`, `serve` and every query command use it. Unset, nothing
+  changes: Chroma and SQLite stay the default. A refresh fills a separate copy of the index and
+  switches to it in one step, so searches keep working meanwhile. Needs the new `postgres` extra:
+  `pipecat-ai-context-hub[postgres]`. A project's `.env` cannot set this variable. If another
+  database user, not a superuser, owns the schema or the tables that the hub needs, `refresh`
+  refuses to use them. It names the schema if that is one of them, and otherwise a table. See
+  "Keeping the index in Postgres" in `docs/configuration.md`.
 - **`serve --transport http`** serves MCP over stateless HTTP at `/mcp`, so one process can serve
   many clients, for both MCP 2026-07-28 and older handshake-based clients. It listens on
   `127.0.0.1:8000` by default, always checks `Host` and `Origin`, needs `--allowed-host` for a
@@ -27,11 +40,97 @@ This changelog retains repository and Context Hub package history.
   `uvicorn`, `starlette` and `h11` are now direct dependencies, and the `mcp` floor is 2.2. See
   "Serving over HTTP" in `docs/cli.md`.
 
+### Changed
+- **Search finds matches that come late in a long function, class or page.** The reranker scored
+  only the first 1,000 characters of each result, so a correct hit whose match came later was pushed
+  down or out. It now also looks at later parts and scores the one that shares the most words with
+  the query, not counting common ones such as "the". In tests that searched for a comment or
+  sentence past that point, the right result was in the top 5 for 93% to 99% of queries, up from 12%
+  to 36%. About 1 in 70 queries whose match is near the start moved from first place to second or
+  third. Paraphrased questions improved little, and previews still show the start of a result. No
+  re-index is needed.
+- **`search_api` and `get_code_snippet` say which Pipecat version source code is for.** Every result
+  had `version_compatibility: "unknown"`. Framework source now carries the indexed release, and other
+  repos the version that they depend on, so `compatible_only` also leaves out source that needs a
+  newer Pipecat. With a version older than the indexed release, framework source stays `"unknown"`:
+  the index does not know when an API was added. The next `refresh` labels the framework in an
+  existing index; run `refresh --force` once to label the other repos.
+- **The README of an example is stored once**, not in every chunk of the example. In an index with
+  more repos than the defaults, that was half of the keyword database. `get_example` answers as
+  before. The next `refresh` converts an existing index; until then it works as it is.
+  - `metadata.db` does not get smaller by that: later writes use the space that is free.
+    `refresh --force --reset-index` makes a small file.
+  - `search_examples` with `tags` finds less. In the keyword half of the search, a tag also matched
+    the README of the example, even a part of a word there, such as "storage" for `rag`. It still
+    matches the other metadata of a chunk. To search for a word, put it in the query.
+  - An older version of the hub can read a converted index, but its `get_example` shows no README
+    for it. To go back to an older version for good, run its `refresh --force`, with settings that
+    name every repo in the index: it does not index the others again.
+  - An index in Postgres that an unreleased version filled is not read any more: see "Upgrading" under
+    "Keeping the index in Postgres" in `docs/configuration.md`.
+
 ### Security
 - **Ignore three `orjson` pip-audit advisories** (`CVE-2026-111182`, `CVE-2026-111189`,
   `CVE-2026-120506`) that were failing the Dependency Audit check. No `orjson` release fixes them
   (3.13.0 is the latest). `orjson` is installed because `chromadb` requires it, and `chromadb`
   calls it only from its HTTP server and HTTP clients, which the hub never uses.
+
+### Fixed
+- **`get_example` returns the whole file.** It promised full source files and returned one chunk of
+  one, often about ten lines. It now returns the file that the hit comes from, and
+  `files[0].scope` says so: `full_file`, `excerpt` or `chunk`. An answer has at most 50,000
+  characters. A longer file comes as the lines around the match, and the new input `line_start`
+  (CLI `--line-start`) reads the rest in steps; above 1 it leaves the README out. The new field
+  `readme_truncated` says that the README was cut. `citation.line_range` gives the lines of the indexed
+  chunk, and the new field `capability_tags` has the tags that `search_examples` shows. With
+  `serve --transport http` it takes one of the search slots. `audit` calls its result large only
+  above 50 KB, not 30 KB as for the other tools. No re-index is needed.
+- **A failed write to the keyword index leaves nothing behind.** If one record of a repo could not
+  be stored, the next successful write also stored the records before it. The same goes for the
+  metadata of the index, such as the time of the last `refresh`, and for any write or delete that
+  failed only when it was committed.
+- **Docs pages keep the names of parameters and fields.** Only the description of each was indexed,
+  without its name, type, default or whether it is required, for more than 4,600 of them. Code is
+  now unchanged. Before, tags in it were removed, and two or more blank lines in a row became one.
+  Run `refresh --force` once to correct an existing index.
+- **`get_doc` no longer takes a `#` comment in an indented code block for a section.** A block
+  counted as code only if its fence was in the first column. It also no longer misses a section after
+  a long one with code: the text that two chunks share could repeat only one of the block's fences.
+  An existing index needs one `refresh --force` for the second fix.
+- **`get_doc` no longer shows the same lines twice.** A chunk repeats the end of the one before it, so
+  that search finds text at the edge, and the page repeated it too, on more than 100 pages. In code
+  this could declare a variable twice. Run `refresh --force` once to correct an existing index.
+- **`version_compatibility` is right for more dependency pins**, for examples too. With a pin such as
+  `==1.19.*`, a user on 1.20 got `"newer_required"`, and `compatible_only` left the result out. It is
+  now `"older_targeted"`. A user on a development version gets `"compatible"` if the pin allows it.
+  `Pipecat_AI` is read as `pipecat-ai`. A requirement with an environment marker no longer counts,
+  because it does not hold for everyone. A file in a subdirectory of an example, such as
+  `phonellm/server/`, now has the version that this subdirectory asks for. Run `refresh --force` once
+  for the last three.
+- **A malformed dependency file in an indexed repo no longer stops `refresh`**, for example with
+  thousands of nested brackets, and a version with thousands of digits no longer makes a search
+  fail. Both are read as no version.
+- **`refresh` indexes the framework again when a release tag is added to the commit that it has.** The
+  commit was unchanged, so the examples kept the version from before while `status` showed the new one.
+- **A tag that names no release no longer hides the release before it.** With a tag such as
+  `nightly-build` on the framework commit, or between it and the last release, neither `status` nor
+  the examples named a release. Of a release and its candidate on one commit, the release counts.
+- **`refresh` reports a file or directory that it cannot read once**, however often a repo's examples
+  and source need it.
+- **`refresh` reports a README, a docs file or a dependency file of a repo that it cannot read.**
+  The file, or the Pipecat version that it names, was left out of the index without a word, and the
+  repo counted as up to date. It is now an error of that repo, which the next `refresh` indexes
+  again. The same goes for a directory that cannot be listed, which could also stop the `refresh`, and for
+  a file or directory that is listed but cannot be looked at. A README or Python file in an example
+  that cannot be read no longer stops the `refresh`. A dependency file with valid TOML or JSON of an unexpected shape no longer stops the
+  `refresh`.
+- **`refresh` reports docs without a page as an error.** An error page that the docs site sends as a
+  success counted as an update of the docs. The next `refresh` now tries again.
+- **`check_deprecation` keeps its data when the clone of Pipecat is made anew.** If the index was
+  already up to date then, `refresh` replaced the list of deprecated APIs with an empty one.
+- **On Windows, `repos add` and `repos remove` edit the list that is in use** when `config.toml`
+  spells `PIPECAT_HUB_EXTRA_REPOS` in another case. They added a second key before, and one of the
+  two was ignored. If a file has both, the first counts, and a warning names the other.
 
 ## [0.10.2] - 2026-11-24
 

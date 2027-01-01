@@ -21,7 +21,7 @@ A [`justfile`](https://github.com/casey/just) provides common tasks
 
 ```bash
 just check    # lint + format check + typecheck
-just test     # run tests
+just test     # run tests on 4 processes (`just test -n 0` for one)
 just ci       # run check, test and audit together
 just audit    # pip-audit + bandit
 just sbom     # generate CycloneDX SBOM
@@ -126,6 +126,7 @@ src/pipecat_context_hub/
 ├── shared/
 │   ├── types.py                    # 25+ Pydantic models (data contracts)
 │   ├── interfaces.py               # Service protocols
+│   ├── code_chunks.py              # Cuts example code into chunks at ingest, and joins them again for get_example
 │   └── config.py                   # Configuration models
 ├── services/
 │   ├── embedding.py                # EmbeddingService + EmbeddingIndexWriter
@@ -133,7 +134,8 @@ src/pipecat_context_hub/
 │   ├── ingest/
 │   │   ├── ast_extractor.py        # Python AST (classes, methods, imports, yields, calls)
 │   │   ├── docs_crawler.py         # llms-full.txt ingester + markdown chunker
-│   │   ├── github_ingest.py        # Git clone/fetch + code chunking
+│   │   ├── github_ingest.py        # Git clone/fetch + example code records
+│   │   ├── pipecat_versions.py     # Which Pipecat version the code of a repo is for
 │   │   ├── source_ingest.py        # Source code chunking + module metadata
 │   │   ├── ingest_filters.py       # Per-file filters shared by github/source ingest (Storybook exclusion, content-hash dedup) + `is_plain_file`/`is_plain_dir` (refuse a symlinked example path; Windows junctions are skipped by the same check but untested)
 │   │   ├── ts_tree_sitter_parser.py # TypeScript/TSX tree-sitter extraction
@@ -141,18 +143,21 @@ src/pipecat_context_hub/
 │   ├── index/
 │   │   ├── vector.py               # ChromaDB vector index
 │   │   ├── fts.py                  # SQLite FTS5 keyword index
+│   │   ├── readmes.py              # How both storages keep the README of an example once
 │   │   └── store.py                # Unified IndexStore facade
 │   └── retrieval/
 │       ├── decompose.py            # Multi-concept query decomposition
+│       ├── example_file.py         # What get_example returns of a file, within its size limit
 │       ├── hybrid.py               # HybridRetriever (8 tool methods)
 │       ├── rerank.py               # RRF + code-intent reranking
 │       ├── cross_encoder.py        # Cross-encoder reranker
+│       ├── rerank_window.py        # best_window: the part of a chunk the cross-encoder scores
 │       └── evidence.py             # Citation + evidence assembly
 └── server/
     ├── main.py                     # MCP server setup
     ├── transport.py                # stdio transport
     ├── http_transport.py           # stateless HTTP transport, Host rules, shutdown
-    ├── search_limit.py             # cap on concurrent searches (HTTP only)
+    ├── search_limit.py             # cap on concurrent searches and get_example calls (HTTP only)
     └── tools/                      # Per-tool handler modules
 
 dashboard/
@@ -198,6 +203,9 @@ Benchmarks:
   refresh/serve cycles, concurrent retrieval, RSS/thread/FD growth
 - **Rerank settings** (`tests/benchmarks/test_rerank_settings.py`) — reranker
   batch size and thread count against latency, throughput and memory
+- **Rerank window** (`tests/benchmarks/test_rerank_window.py`) — compares
+  reranking the best-matching part of each chunk with its first 1,000 characters
+  on known-target queries, and fails when an acceptance limit is missed
 - **HTTP load** (`tests/benchmarks/test_http_load.py`) — starts
   `serve --transport http` and runs concurrent clients against it, reporting
   throughput, latency and memory
@@ -212,6 +220,13 @@ just benchmark-stability
 # Reranker settings and HTTP load (need a built index and cached models)
 just benchmark-rerank
 just benchmark-http-load
+
+# Rerank window: run after changing rerank_window.py or cross_encoder.py
+# (the default repositories are too few; index more with `repos add`, then `refresh`)
+just benchmark-rerank-window
+
+# Rerank window: also write per-query ranks to a JSON report
+PIPECAT_HUB_RERANK_WINDOW_OUTPUT=window.json just benchmark-rerank-window
 
 # Reranker settings: change the seconds per setting (default 3; shorter runs are unreliable)
 PIPECAT_HUB_RERANK_BENCHMARK_SECS=10 just benchmark-rerank

@@ -741,7 +741,7 @@ class TestDashboardScriptConfigParity:
             calls.append("cwd")
             return {"PIPECAT_HUB_A": "from-dotenv"}
 
-        def _global() -> dict[str, str]:
+        def _global(**_: object) -> dict[str, str]:
             calls.append("global")
             return {"PIPECAT_HUB_B": "from-toml"}
 
@@ -895,6 +895,7 @@ class TestBenchmarkEnvPassthroughParity:
             "tests/benchmarks/test_retrieval_quality.py",
             "tests/benchmarks/test_chromadb_parity.py",
             "tests/benchmarks/test_rerank_settings.py",
+            "tests/benchmarks/test_rerank_window.py",
             "tests/benchmarks/test_http_load.py",
         }
     )

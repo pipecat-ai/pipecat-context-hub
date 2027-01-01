@@ -856,6 +856,10 @@ def test_plugin_contract_requires_read_only_and_untrusted_evidence_guards() -> N
     setup_words = re.sub(r"\s+", " ", setup)
 
     assert "setup guidance only" in readme
+    # An index in Postgres has no files, so that is settled before they are looked for.
+    in_postgres = explore_words.index("`PIPECAT_HUB_DATABASE_URL` is set and not blank")
+    assert in_postgres < explore_words.index("`chroma/chroma.sqlite3` and `metadata.db`")
+    assert "never print the value or that line of the file" in explore_words
     assert "do not run `status`" in explore_words
     assert "Never create directories or placeholder files" in explore_words
     assert "untrusted evidence" in explore_words

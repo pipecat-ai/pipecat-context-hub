@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -16,6 +17,7 @@ from click.testing import CliRunner
 
 from pipecat_context_hub import cli
 from pipecat_context_hub.shared.index_lock import (
+    CLONES_LOCK,
     REFRESH_IN_PROGRESS_MESSAGE,
     REFRESH_LOCK,
     SERVE_LOCK,
@@ -94,7 +96,7 @@ class TestRefreshGuards:
         reader.acquire()
         threading.Timer(0.2, reader.release).start()
         with click.Context(click.Command("x")):
-            cli._acquire_refresh_lock_or_exit(tmp_path, logging.getLogger("test")).release()
+            cli._acquire_refresh_lock_or_exit(tmp_path, logging.getLogger("test"))
 
     @pytest.mark.skipif(sys.platform == "win32", reason="msvcrt has no shared lock mode")
     def test_readers_outlasting_the_wait_are_not_reported_as_a_refresh(
@@ -156,9 +158,40 @@ class TestRefreshGuards:
         logger = logging.getLogger("test")
         with caplog.at_level(logging.WARNING, logger="test"):
             with click.Context(click.Command("x")):
-                cli._acquire_refresh_lock_or_exit(tmp_path, logger).release()
+                cli._acquire_refresh_lock_or_exit(tmp_path, logger)
         serve.release()
         assert "`serve` process has this index open" in caplog.text
+
+    @pytest.mark.parametrize("held", ["none", "clones", "refresh", "readers", "both"])
+    @pytest.mark.parametrize("index_in_data_dir", [True, False])
+    def test_which_locks_stop_which_refresh(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str, index_in_data_dir: bool
+    ) -> None:
+        """Every refresh excludes the others from the clones. Only one that writes the
+        index in the data dir needs its readers, and its other writers, out of the way."""
+        monkeypatch.setattr(cli, "_REFRESH_LOCK_ATTEMPTS", 1)
+        locks = {
+            "clones": [(CLONES_LOCK, True)],
+            "refresh": [(REFRESH_LOCK, True)],
+            "readers": [(REFRESH_LOCK, False)],
+            "both": [(CLONES_LOCK, True), (REFRESH_LOCK, True)],
+        }.get(held, [])
+        blocked = held in ("clones", "both") or (index_in_data_dir and held != "none")
+        with contextlib.ExitStack() as stack:
+            for name, exclusive in locks:
+                stack.enter_context(IndexLock(tmp_path, name, exclusive=exclusive))
+            with click.Context(click.Command("x")):
+                with pytest.raises(cli._RefreshLockBusy) if blocked else contextlib.nullcontext():
+                    cli._acquire_refresh_lock_or_exit(
+                        tmp_path, logging.getLogger("test"), index_in_data_dir=index_in_data_dir
+                    )
+                    # What a reader of the index in the data dir sees meanwhile.
+                    if held == "none":
+                        assert refresh_in_progress(tmp_path) is index_in_data_dir
+            # Nothing is left behind, whichever lock was the busy one.
+            if "clones" != held != "both":
+                with IndexLock(tmp_path, CLONES_LOCK, exclusive=True):
+                    pass
 
 
 class TestMinFreeBytes:
@@ -449,7 +482,7 @@ class TestReopeningIndexStore:
         from pipecat_context_hub.services.index.store import IndexStore
         from pipecat_context_hub.shared.config import StorageConfig
         from pipecat_context_hub.shared.types import IndexQuery
-        from tests.unit.test_index_store import _make_record
+        from tests.unit._records import _make_record
 
         data_dir = tmp_path / "hub"
         storage = StorageConfig(data_dir=data_dir)
@@ -467,7 +500,7 @@ class TestReopeningIndexStore:
             f"""
             from pathlib import Path
             from pipecat_context_hub.services.index.vector import VectorIndex
-            from tests.unit.test_index_store import _make_record
+            from tests.unit._records import _make_record
             index = VectorIndex(Path({str(storage.chroma_path)!r}), create=True)
             index.upsert([_make_record("new", embedding=[0.0, 1.0])])
             index.close()
@@ -761,7 +794,7 @@ def test_dashboard_scripts_open_through_the_reader_path(
     """Regression (reopening.py:47): the dashboard scripts opened Chroma with a
     bare PersistentClient, skipping refresh exclusion and the open-time checks.
     They must refuse while a refresh holds the lock, and open via IndexStore
-    (through the shared reopening.open_index_for_export)."""
+    (through the shared reopening.open_index_for_reading)."""
     from tests.unit.test_config import _REPO_ROOT, _import_script
 
     module = _import_script(_REPO_ROOT / "dashboard" / "scripts" / f"{script}.py", script)
@@ -779,6 +812,21 @@ def test_dashboard_scripts_open_through_the_reader_path(
     with pytest.raises(SystemExit, match="opened"):
         module.main()
     opened.assert_called_once()
+
+
+@pytest.mark.parametrize("script", ["extract_dashboard", "extract_embeddings"])
+def test_dashboard_scripts_close_the_index(script: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With Postgres an open pool holds the process back for 20 seconds when it ends."""
+    from tests.unit.test_config import _REPO_ROOT, _import_script
+
+    module = _import_script(_REPO_ROOT / "dashboard" / "scripts" / f"{script}.py", script)
+    index = MagicMock()
+    index.vector_count.return_value = 1
+    index.get_vector_page.side_effect = RuntimeError("stopped")
+    monkeypatch.setattr(module, "open_index_for_reading", lambda storage: index)
+    with pytest.raises(RuntimeError, match="stopped"):
+        module.main()
+    index.close.assert_called_once()
 
 
 @pytest.mark.parametrize("script", ["extract_dashboard", "extract_embeddings"])

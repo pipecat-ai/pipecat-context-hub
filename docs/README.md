@@ -56,6 +56,17 @@ Refresh the local index when you need updated sources:
 pipecat context-hub refresh
 ```
 
+## Share One Hub
+
+By default each client starts its own server over stdio, and the index is a set of
+local files. Two options change that:
+
+- `pipecat context-hub serve --transport http` lets many clients use one server. It
+  has no authentication or TLS. See
+  [Serving over HTTP](https://github.com/pipecat-ai/pipecat-context-hub/blob/main/docs/cli.md#serving-over-http).
+- `PIPECAT_HUB_DATABASE_URL` keeps the index in Postgres with pgvector. See
+  [Keeping the index in Postgres](https://github.com/pipecat-ai/pipecat-context-hub/blob/main/docs/configuration.md#keeping-the-index-in-postgres).
+
 ## Documentation
 
 - [MCP tools, filters and search responses](https://github.com/pipecat-ai/pipecat-context-hub/blob/main/docs/tools.md)

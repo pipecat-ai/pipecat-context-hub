@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from pipecat_context_hub.server.search_limit import SearchLimit
-    from pipecat_context_hub.services.index.reopening import ReopeningIndexStore
+    from pipecat_context_hub.shared.interfaces import ManagedIndex
 
 logger = logging.getLogger(__name__)
 
@@ -425,8 +425,8 @@ def bind(host: str, port: int, allowed_hosts: Sequence[str]) -> HttpBinding:
 def default_pool_size(max_searches: int) -> int:
     """Threads for the loop's default executor.
 
-    A search reads the index twice for each of its concepts, all at once; the
-    other 8 threads are for ``get_doc`` and ``get_example``.
+    A search reads the index twice for each of its concepts, all at once, and
+    ``get_example`` uses one thread at a time; the other 8 are for ``get_doc``.
     """
     return 2 * MAX_CONCEPTS * max_searches + 8
 
@@ -623,7 +623,7 @@ async def _serve(
     *,
     binding: HttpBinding,
     search_limit: SearchLimit,
-    index_store: ReopeningIndexStore,
+    index_store: ManagedIndex,
     signals: ShutdownSignals,
 ) -> NoReturn:
     loop = asyncio.get_running_loop()
@@ -717,7 +717,7 @@ def serve_http(
     *,
     binding: HttpBinding,
     search_limit: SearchLimit,
-    index_store: ReopeningIndexStore,
+    index_store: ManagedIndex,
     signals: ShutdownSignals,
 ) -> None:
     """Serve *server* over stateless HTTP until a signal, then end the process.

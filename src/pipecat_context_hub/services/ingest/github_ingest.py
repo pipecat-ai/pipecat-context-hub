@@ -24,12 +24,22 @@ from git.exc import BadObject, GitCommandError, InvalidGitRepositoryError, NoSuc
 from packaging.version import InvalidVersion, Version
 
 from pipecat_context_hub.services.ingest.ingest_filters import (
+    Unlisted,
     hash_source,
     is_plain_dir,
     is_plain_file,
     is_storybook_file,
+    list_dir,
+    read_file,
+    unlisted_errors,
+    walk,
 )
-from pipecat_context_hub.shared.config import HubConfig
+from pipecat_context_hub.services.ingest.pipecat_versions import (
+    FrameworkVersion,
+    PipecatVersions,
+)
+from pipecat_context_hub.shared.code_chunks import chunk_code
+from pipecat_context_hub.shared.config import ChunkingConfig, HubConfig
 from pipecat_context_hub.shared.interfaces import FatalIndexError
 from pipecat_context_hub.shared.repo_access import clone_failure_message
 from pipecat_context_hub.shared.repo_slug import is_valid_repo_slug
@@ -37,7 +47,6 @@ from pipecat_context_hub.shared.terminal import shown
 from pipecat_context_hub.shared.types import ChunkedRecord, IngestResult, TaxonomyEntry
 from pipecat_context_hub.shared.versioning import (
     LATEST_SENTINEL,
-    exact_release_version,
     is_head_sentinel,
     is_latest_sentinel,
     parse_release_version,
@@ -67,7 +76,6 @@ _CODE_EXTENSIONS: frozenset[str] = frozenset(
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
         "__pycache__",
-        ".git",
         "node_modules",
         ".venv",
         "venv",
@@ -101,16 +109,6 @@ _EXTENSION_TO_LANGUAGE: dict[str, str] = {
     ".hpp": "cpp",
 }
 
-
-# ---------------------------------------------------------------------------
-# Code chunker
-# ---------------------------------------------------------------------------
-
-# Patterns that mark a logical boundary in Python code.
-_BOUNDARY_RE = re.compile(
-    r"^(?:def |class |async def |@)",
-    re.MULTILINE,
-)
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 # Tag names this tool accepts as operator input and can hand back to git
@@ -236,11 +234,6 @@ def _force_rmtree(path: Path) -> None:
     shutil.rmtree(path)
 
 
-def _estimate_tokens(text: str) -> int:
-    """Rough token estimate: ~4 chars per token."""
-    return len(text) // 4
-
-
 def repo_ref_is_tainted(repo_path: Path, commit_sha: str, tainted_refs: set[str]) -> bool:
     """Return True when *commit_sha* matches a tainted commit-ish or tag name.
 
@@ -308,125 +301,6 @@ def _resolve_origin_head_commit(git_repo: GitRepo) -> str:
         return origin.refs[0].commit.hexsha
 
 
-def _chunk_code(
-    source: str,
-    *,
-    max_tokens: int = 256,
-    overlap_tokens: int = 25,
-    prefer_boundaries: bool = True,
-) -> list[str]:
-    """Split source code into chunks respecting function/class boundaries.
-
-    Falls back to line-based splitting when boundary-aware splitting isn't
-    feasible.
-    """
-    if _estimate_tokens(source) <= max_tokens:
-        return [source]
-
-    lines = source.splitlines(keepends=True)
-
-    if prefer_boundaries:
-        chunks = _chunk_by_boundaries(lines, max_tokens=max_tokens, overlap_tokens=overlap_tokens)
-        if chunks:
-            return chunks
-
-    # Fallback: simple line-based chunking.
-    return _chunk_by_lines(lines, max_tokens=max_tokens, overlap_tokens=overlap_tokens)
-
-
-def _chunk_by_boundaries(
-    lines: list[str],
-    *,
-    max_tokens: int,
-    overlap_tokens: int,
-) -> list[str]:
-    """Split at function/class boundaries.
-
-    Returns empty list if no boundaries found (caller should fall back).
-    """
-    boundary_indices: list[int] = []
-    for i, line in enumerate(lines):
-        if _BOUNDARY_RE.match(line):
-            boundary_indices.append(i)
-
-    if not boundary_indices:
-        return []
-
-    # Build segments between boundaries.
-    segments: list[list[str]] = []
-    for idx, start in enumerate(boundary_indices):
-        end = boundary_indices[idx + 1] if idx + 1 < len(boundary_indices) else len(lines)
-        segments.append(lines[start:end])
-
-    # Prepend any leading lines (imports, module docstring) to first segment.
-    if boundary_indices[0] > 0:
-        preamble = lines[: boundary_indices[0]]
-        segments[0] = preamble + segments[0]
-
-    # Merge small adjacent segments so we don't create tiny chunks.
-    merged: list[str] = []
-    buf: list[str] = []
-    for seg in segments:
-        candidate = buf + seg
-        if _estimate_tokens("".join(candidate)) > max_tokens and buf:
-            merged.append("".join(buf))
-            buf = seg[:]
-        else:
-            buf = candidate
-    if buf:
-        merged.append("".join(buf))
-
-    # Apply overlap: prepend last N tokens worth of the previous chunk.
-    if overlap_tokens > 0 and len(merged) > 1:
-        overlap_chars = overlap_tokens * 4
-        result: list[str] = [merged[0]]
-        for i in range(1, len(merged)):
-            prev = merged[i - 1]
-            overlap_text = prev[-overlap_chars:] if len(prev) > overlap_chars else prev
-            result.append(overlap_text + merged[i])
-        return result
-
-    return merged
-
-
-def _chunk_by_lines(
-    lines: list[str],
-    *,
-    max_tokens: int,
-    overlap_tokens: int,
-) -> list[str]:
-    """Simple line-based chunking with overlap."""
-    max_chars = max_tokens * 4
-    overlap_chars = overlap_tokens * 4
-
-    chunks: list[str] = []
-    buf: list[str] = []
-    buf_chars = 0
-
-    for line in lines:
-        line_chars = len(line)
-        if buf_chars + line_chars > max_chars and buf:
-            chunks.append("".join(buf))
-            # Keep overlap from end of buffer.
-            overlap_buf: list[str] = []
-            overlap_count = 0
-            for prev_line in reversed(buf):
-                if overlap_count + len(prev_line) > overlap_chars:
-                    break
-                overlap_buf.insert(0, prev_line)
-                overlap_count += len(prev_line)
-            buf = overlap_buf + [line]
-            buf_chars = overlap_count + line_chars
-        else:
-            buf.append(line)
-            buf_chars += line_chars
-
-    if buf:
-        chunks.append("".join(buf))
-
-    return chunks
-
-
 def _make_chunk_id(repo: str, path: str, commit_sha: str, chunk_index: int) -> str:
     """Deterministic chunk ID derived from repo + path + commit + index."""
     key = f"{repo}:{path}:{commit_sha}:{chunk_index}"
@@ -491,7 +365,7 @@ _ROOT_FALLBACK_SKIP_ROOT_DIRS: frozenset[str] = frozenset(
 )
 
 
-def _find_example_dirs(repo_root: Path) -> list[Path]:
+def _find_example_dirs(repo_root: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Discover example directories within a cloned repo.
 
     Handles two repo layouts:
@@ -506,13 +380,13 @@ def _find_example_dirs(repo_root: Path) -> list[Path]:
     """
     examples_dir = repo_root / "examples"
     if is_plain_dir(examples_dir):
-        return _discover_under_examples(examples_dir)
+        return _discover_under_examples(examples_dir, unlisted)
 
     # Fall back: root-level directories (pipecat-examples pattern).
-    return _discover_root_level_examples(repo_root)
+    return _discover_root_level_examples(repo_root, unlisted)
 
 
-def _discover_under_examples(examples_dir: Path) -> list[Path]:
+def _discover_under_examples(examples_dir: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Discover example dirs under an ``examples/`` directory.
 
     Handles three layouts:
@@ -535,23 +409,22 @@ def _discover_under_examples(examples_dir: Path) -> list[Path]:
     result: list[Path] = []
     has_flat_code = False
 
-    for child in sorted(examples_dir.iterdir()):
+    for child in list_dir(examples_dir, unlisted):
         if is_plain_file(child) and child.suffix in _CODE_EXTENSIONS:
             has_flat_code = True
             continue
         if child.name in _SKIP_DIRS or not is_plain_dir(child):
             continue
         # Check if this dir directly contains code files.
-        sub_has_code = any(
-            f.suffix in _CODE_EXTENSIONS for f in child.iterdir() if is_plain_file(f)
-        )
+        entries = list_dir(child, unlisted)
+        sub_has_code = any(f.suffix in _CODE_EXTENSIONS for f in entries if is_plain_file(f))
         if sub_has_code:
             result.append(child)
         else:
             # Category/topic dir without direct code files — descend one level.
             # Covers legacy ``examples/foundational/`` and the newer topic
             # layout (``examples/voice/``, ``examples/rag/`` etc.).
-            for grandchild in sorted(child.iterdir()):
+            for grandchild in entries:
                 if is_plain_dir(grandchild) and grandchild.name not in _SKIP_DIRS:
                     result.append(grandchild)
 
@@ -562,7 +435,7 @@ def _discover_under_examples(examples_dir: Path) -> list[Path]:
     return result
 
 
-def _discover_root_level_examples(repo_root: Path) -> list[Path]:
+def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Discover example dirs at the repo root (no ``examples/`` dir).
 
     When no qualifying subdirectories are found (e.g. single-project repos
@@ -570,13 +443,14 @@ def _discover_root_level_examples(repo_root: Path) -> list[Path]:
     root itself so that ``_iter_code_files`` can recurse into it.
     """
     result: list[Path] = []
-    for child in sorted(repo_root.iterdir()):
+    for child in list_dir(repo_root, unlisted):
         if not is_plain_dir(child):
             continue
         if child.name.startswith(".") or child.name in _NON_EXAMPLE_ROOT_DIRS:
             continue
         # Only include dirs that directly contain code files.
-        has_code = any(f.suffix in _CODE_EXTENSIONS for f in child.iterdir() if is_plain_file(f))
+        entries = list_dir(child, unlisted)
+        has_code = any(f.suffix in _CODE_EXTENSIONS for f in entries if is_plain_file(f))
         if has_code:
             result.append(child)
 
@@ -590,6 +464,7 @@ def _discover_root_level_examples(repo_root: Path) -> list[Path]:
 
 def _iter_code_files(
     directory: Path,
+    unlisted: Unlisted | None = None,
     *,
     skip_root_dirs: frozenset[str] = frozenset(),
 ) -> list[Path]:
@@ -604,8 +479,13 @@ def _iter_code_files(
             top-level ``config/`` is excluded).  ``_SKIP_DIRS`` is always
             checked at all depths.
     """
+
+    def skip(entered: Path) -> bool:
+        at_top = entered.parent == directory
+        return entered.name in _SKIP_DIRS or (at_top and entered.name in skip_root_dirs)
+
     files: list[Path] = []
-    for p in sorted(directory.rglob("*")):
+    for p in walk(directory, unlisted, skip=skip):
         if not is_plain_file(p):
             continue
         if any(part in _SKIP_DIRS for part in p.parts):
@@ -627,14 +507,14 @@ def _iter_code_files(
     return files
 
 
-def _iter_root_level_code_files(directory: Path) -> list[Path]:
+def _iter_root_level_code_files(directory: Path, unlisted: Unlisted | None = None) -> list[Path]:
     """Return code files directly in *directory* (non-recursive).
 
     Captures entry-point files (e.g. ``sidekick.py``, config YAMLs) that
     sit at the repo root alongside subdirectory examples.
     """
     files: list[Path] = []
-    for p in sorted(directory.iterdir()):
+    for p in list_dir(directory, unlisted):
         if not is_plain_file(p):
             continue
         if p.suffix not in _CODE_EXTENSIONS:
@@ -656,6 +536,7 @@ def _build_taxonomy_lookup(
     repo_path: Path,
     repo_slug: str,
     commit_sha: str,
+    unlisted: Unlisted | None = None,
 ) -> dict[str, TaxonomyEntry]:
     """Run TaxonomyBuilder on a cloned repo and return a path→entry lookup.
 
@@ -665,7 +546,7 @@ def _build_taxonomy_lookup(
     """
     from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 
-    builder = TaxonomyBuilder()
+    builder = TaxonomyBuilder(unlisted)
     entries = builder.build_from_directory(repo_path, repo=repo_slug, commit_sha=commit_sha)
     lookup: dict[str, TaxonomyEntry] = {}
     for entry in entries:
@@ -756,10 +637,12 @@ def _build_readme_chunk(
     repo_slug: str,
     commit_sha: str,
     now: datetime,
+    unlisted: Unlisted | None = None,
 ) -> ChunkedRecord | None:
     """Build a doc chunk from the repo README for zero-code-chunk repos.
 
-    Returns ``None`` if no README is found or if it is empty.
+    Returns ``None`` if no README is found or if it is empty. See ``list_dir`` for
+    *unlisted*.
     """
     for name in ("README.md", "readme.md", "README.rst", "README.txt", "README"):
         readme_path = repo_path / name
@@ -768,11 +651,7 @@ def _build_readme_chunk(
     else:
         return None
 
-    try:
-        content = readme_path.read_text(encoding="utf-8", errors="replace").strip()
-    except Exception:
-        return None
-
+    content = (read_file(readme_path, unlisted) or "").strip()
     if not content:
         return None
 
@@ -802,160 +681,6 @@ def _build_readme_chunk(
             "is_readme_fallback": True,
         },
     )
-
-
-def _parse_pipecat_version_from_pyproject(path: Path) -> str | None:
-    """Extract pipecat-ai version constraint from pyproject.toml."""
-    import tomllib
-
-    try:
-        with open(path, "rb") as f:
-            data = tomllib.load(f)
-    except Exception:
-        return None
-    deps = data.get("project", {}).get("dependencies", [])
-    for dep_str in deps:
-        try:
-            from packaging.requirements import InvalidRequirement, Requirement
-
-            req = Requirement(dep_str)
-            if req.name == "pipecat-ai":
-                return str(req.specifier) or None
-        except (InvalidRequirement, TypeError):
-            continue
-    return None
-
-
-def _parse_pipecat_version_from_requirements(path: Path) -> str | None:
-    """Extract pipecat-ai version constraint from requirements.txt."""
-    from packaging.requirements import InvalidRequirement, Requirement
-
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
-        return None
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith("#") or line.startswith("-"):
-            continue
-        try:
-            req = Requirement(line)
-            if req.name == "pipecat-ai":
-                return str(req.specifier) or None
-        except (InvalidRequirement, TypeError):
-            continue
-    return None
-
-
-def _parse_pipecat_version_from_package_json(path: Path) -> str | None:
-    """Extract @pipecat-ai/client-js version from package.json."""
-    import json as _json
-
-    try:
-        data = _json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except Exception:
-        return None
-    for section in ("dependencies", "devDependencies"):
-        deps = data.get(section, {})
-        version = deps.get("@pipecat-ai/client-js")
-        if version:
-            return str(version)
-    return None
-
-
-def _is_safe_file(path: Path, repo_root_resolved: Path) -> bool:
-    """Check that a file is not a symlink and resolves within the repo root."""
-    if path.is_symlink():
-        return False
-    try:
-        path.resolve().relative_to(repo_root_resolved)
-        return True
-    except ValueError:
-        return False
-
-
-def _extract_pipecat_version(example_dir: Path, repo_root: Path) -> str | None:
-    """Walk upward from example_dir looking for pipecat-ai dependency.
-
-    Checks pyproject.toml, requirements.txt, and package.json at each level.
-    Returns the version constraint string or None.
-    """
-    resolved_root = repo_root.resolve()
-    current = example_dir
-    while current != repo_root.parent:
-        pyproject = current / "pyproject.toml"
-        if is_plain_file(pyproject) and _is_safe_file(pyproject, resolved_root):
-            version = _parse_pipecat_version_from_pyproject(pyproject)
-            if version is not None:
-                return version
-        reqs = current / "requirements.txt"
-        if is_plain_file(reqs) and _is_safe_file(reqs, resolved_root):
-            version = _parse_pipecat_version_from_requirements(reqs)
-            if version is not None:
-                return version
-        pkg_json = current / "package.json"
-        if is_plain_file(pkg_json) and _is_safe_file(pkg_json, resolved_root):
-            version = _parse_pipecat_version_from_package_json(pkg_json)
-            if version is not None:
-                return version
-        current = current.parent
-    return None
-
-
-def describe_framework_checkout(repo_path: Path) -> tuple[str | None, int | None]:
-    """Describe a checkout as (nearest release tag, commits ahead of that tag).
-
-    A ``head`` refresh tracks the default branch, where the nearest tag is a
-    floor rather than an identity — a checkout eighty commits past ``v1.5.0``
-    still describes as ``v1.5.0``. Anything comparing the index against a
-    project's installed pipecat needs the distance to tell "this index *is*
-    1.5.0" from "this index is somewhere after 1.5.0".
-
-    Returns ``(None, None)`` when the version cannot be determined — no reachable
-    tags, an unreadable repository, or output this cannot parse. Callers stamp
-    provenance from this, so a wrong answer is worse than no answer; the reason
-    is logged rather than raised.
-    """
-    try:
-        repo = GitRepo(str(repo_path))
-        described = str(repo.git.describe("--tags", "--long")).strip()
-    except GitCommandError:
-        # The ordinary case: a tag-less clone. `git describe` exits non-zero
-        # with "no names found", which is expected often enough not to log.
-        return None, None
-    except Exception as exc:
-        # A broken git install or an unreadable checkout is not the routine
-        # no-tags case — surface it at warning so it doesn't look identical
-        # to "no tags" and go unnoticed at default log verbosity.
-        logger.warning("Unexpected error describing checkout at %s: %s", repo_path, exc)
-        return None, None
-    # --long always renders as <tag>-<commits>-g<sha>. Splitting from the right
-    # keeps tags that themselves contain hyphens (e.g. v1.0.0-rc1) intact.
-    try:
-        tag, commits_ahead_str, _sha = described.rsplit("-", 2)
-        commits_ahead = int(commits_ahead_str)
-    except ValueError:
-        logger.debug("Unexpected `git describe --long` output: %r", described)
-        return None, None
-    exact_version = exact_release_version(tag)
-    if exact_version is None:
-        logger.debug("Nearest tag %r does not parse as a release; not stamping provenance", tag)
-        return None, None
-    return exact_version, commits_ahead
-
-
-def _get_framework_version(repo_path: Path) -> str | None:
-    """Get pipecat version from git tag (setuptools_scm repos).
-
-    The nearest tag only — see :func:`describe_framework_checkout` when the
-    distance from that tag matters too.
-    """
-    tag, _commits_ahead = describe_framework_checkout(repo_path)
-    return tag  # "v0.0.108" → "0.0.108"
-
-
-# Framework repo slug — examples in this repo derive version from git tag.
-_FRAMEWORK_REPO = "pipecat-ai/pipecat"
 
 
 def _build_chunk_metadata(
@@ -1005,6 +730,20 @@ def _build_chunk_metadata(
         meta["pipecat_version_pin"] = pipecat_version
 
     return meta
+
+
+def _cut_code(source: str, chunking: ChunkingConfig) -> list[str]:
+    """The chunks of *source* as they are stored.
+
+    Postgres cannot hold NUL and stores a space for it. That can change where the text is
+    cut, so it is done first, and ``join_chunks`` finds the same text in both storages.
+    """
+    return chunk_code(
+        source.replace("\0", " "),
+        max_tokens=chunking.code_max_tokens,
+        overlap_tokens=chunking.code_overlap_tokens,
+        prefer_boundaries=chunking.code_prefer_function_boundaries,
+    )
 
 
 def _compute_chunk_line_ranges(
@@ -1064,7 +803,7 @@ class GitHubRepoIngester:
         self,
         repos: list[str] | None = None,
         prefetched: dict[str, tuple[Path, str]] | None = None,
-        framework_checkout_version: str | None = None,
+        framework_version: FrameworkVersion | None = None,
     ) -> IngestResult:
         """Clone (or fetch) repos and ingest their examples.
 
@@ -1073,14 +812,13 @@ class GitHubRepoIngester:
                 configured repos from ``effective_repos``.
             prefetched: Optional mapping of ``{repo_slug: (repo_path, commit_sha)}``
                 from prior ``clone_or_fetch`` calls, avoiding redundant fetches.
-            framework_checkout_version: The concrete, already-normalized version
-                for a pinned framework checkout (e.g. from
-                ``exact_release_version``). When omitted, the framework version
-                is derived with git-describe floor semantics for an unpinned
-                default-branch refresh.
+            framework_version: The release that the framework checkout is or is
+                past, as ``refresh`` decided. When omitted, git describes the
+                checkout.
         """
         start = time.monotonic()
         all_errors: list[str] = []
+        unread: dict[Path, str] = {}
         total_upserted = 0
         prefetched = prefetched or {}
 
@@ -1089,15 +827,17 @@ class GitHubRepoIngester:
             result = await self._ingest_repo(
                 repo_slug,
                 prefetched=prefetched.get(repo_slug),
-                framework_checkout_version=framework_checkout_version,
+                framework_version=framework_version,
             )
             total_upserted += result.records_upserted
             all_errors.extend(result.errors)
+            unread |= result.unread
 
         return IngestResult(
             source="github",
             records_upserted=total_upserted,
             errors=all_errors,
+            unread=unread,
             duration_seconds=round(time.monotonic() - start, 3),
         )
 
@@ -1107,7 +847,7 @@ class GitHubRepoIngester:
         self,
         repo_slug: str,
         prefetched: tuple[Path, str] | None = None,
-        framework_checkout_version: str | None = None,
+        framework_version: FrameworkVersion | None = None,
     ) -> IngestResult:
         """Clone/fetch a single repo and ingest its example directories.
 
@@ -1115,10 +855,7 @@ class GitHubRepoIngester:
             repo_slug: GitHub repo slug (e.g. ``pipecat-ai/pipecat``).
             prefetched: Optional ``(repo_path, commit_sha)`` from a prior
                 ``clone_or_fetch`` call, avoiding a redundant fetch.
-            framework_checkout_version: Concrete, already-normalized version
-                supplied for a pinned framework checkout (e.g. from
-                ``exact_release_version``). ``None`` preserves git-describe
-                floor semantics for unpinned default-branch refreshes.
+            framework_version: See ``ingest``.
         """
         errors: list[str] = []
         records: list[ChunkedRecord] = []
@@ -1140,10 +877,14 @@ class GitHubRepoIngester:
                 logger.error(msg)
                 return IngestResult(source=repo_slug, errors=[msg])
 
-        # Build taxonomy for this repo to enrich chunk metadata.
-        taxonomy_lookup = _build_taxonomy_lookup(repo_path, repo_slug, commit_sha)
+        # Every directory and file below is read through this, so that one that cannot be is
+        # an error of this repo, never a repo with less in it.
+        unlisted: Unlisted = {}
 
-        example_dirs = _find_example_dirs(repo_path)
+        # Build taxonomy for this repo to enrich chunk metadata.
+        taxonomy_lookup = _build_taxonomy_lookup(repo_path, repo_slug, commit_sha, unlisted)
+
+        example_dirs = _find_example_dirs(repo_path, unlisted)
         if not example_dirs:
             logger.warning("No example directories found in %s", repo_slug)
 
@@ -1154,7 +895,7 @@ class GitHubRepoIngester:
         if repo_path in example_dirs and "." not in taxonomy_lookup:
             from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 
-            root_builder = TaxonomyBuilder()
+            root_builder = TaxonomyBuilder(unlisted)
             taxonomy_lookup["."] = root_builder.build_entry_for_repo_root(
                 repo_path,
                 repo=repo_slug,
@@ -1164,24 +905,13 @@ class GitHubRepoIngester:
         now = datetime.now(tz=UTC)
         chunking = self._config.chunking
 
-        # Extract pipecat version: framework repo uses git tag,
-        # other repos extract per-example-directory from dependency files.
-        is_framework = repo_slug == _FRAMEWORK_REPO
-        # Derived into its own name rather than rebound onto the parameter, so
-        # `framework_checkout_version` stays immutable and readable as the
-        # caller's input.
-        chunk_version: str | None = None
-        if is_framework:
-            if framework_checkout_version is not None:
-                # A caller-provided tag is an exact release identity, already
-                # normalized by the caller (e.g. `exact_release_version`).
-                # Unlike git-describe this must not turn a release checkout
-                # into its nearest reachable floor.
-                chunk_version = framework_checkout_version.strip()
-            else:
-                chunk_version = _get_framework_version(repo_path)
-            if chunk_version:
-                logger.debug("Framework version from git tag: %s", chunk_version)
+        versions = PipecatVersions(
+            repo_slug,
+            repo_path,
+            unlisted,
+            framework_version=framework_version,
+            api_source=False,
+        )
 
         is_root_fallback = repo_path in example_dirs
         duplicate_files_skipped = 0
@@ -1198,12 +928,6 @@ class GitHubRepoIngester:
                     repo_slug,
                 )
 
-            # Version extraction: framework uses git tag, others walk-up.
-            if is_framework:
-                ex_version = chunk_version
-            else:
-                ex_version = _extract_pipecat_version(ex_dir, repo_path)
-
             # When the repo root IS the example, skip top-level non-source
             # dirs (tests/, docs/, .github/, …) to avoid polluting example
             # search.  Only the first path component is checked so nested
@@ -1214,11 +938,13 @@ class GitHubRepoIngester:
             # examples that are already handled as separate entries.
             examples_subdir = repo_path / "examples"
             if ex_dir == examples_subdir:
-                code_files = _iter_root_level_code_files(ex_dir)
+                code_files = _iter_root_level_code_files(ex_dir, unlisted)
             elif is_root_fallback and ex_dir == repo_path:
-                code_files = _iter_code_files(ex_dir, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS)
+                code_files = _iter_code_files(
+                    ex_dir, unlisted, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS
+                )
             else:
-                code_files = _iter_code_files(ex_dir)
+                code_files = _iter_code_files(ex_dir, unlisted)
 
             # Process shallower paths first: when byte-identical content is
             # later found at a deeper path (e.g. a registry component also
@@ -1242,7 +968,7 @@ class GitHubRepoIngester:
                     code_file.resolve().relative_to(repo_path.resolve())
                     content = code_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    errors.append(f"Error reading {code_file.relative_to(repo_path)}: {exc}")
+                    unlisted[code_file] = exc
                     continue
 
                 # Skip files byte-identical to one already processed for this
@@ -1265,12 +991,7 @@ class GitHubRepoIngester:
                 source_url = f"https://github.com/{repo_slug}/blob/{commit_sha}/{rel_path}"
                 language = _EXTENSION_TO_LANGUAGE.get(code_file.suffix)
 
-                chunks = _chunk_code(
-                    content,
-                    max_tokens=chunking.code_max_tokens,
-                    overlap_tokens=chunking.code_overlap_tokens,
-                    prefer_boundaries=chunking.code_prefer_function_boundaries,
-                )
+                chunks = _cut_code(content, chunking)
                 line_ranges = _compute_chunk_line_ranges(content, chunks)
 
                 for idx, chunk_text in enumerate(chunks):
@@ -1286,7 +1007,7 @@ class GitHubRepoIngester:
                         line_end=line_end,
                         rel_path=rel_path,
                         taxonomy_entry=taxonomy_entry,
-                        pipecat_version=ex_version,
+                        pipecat_version=versions.of(code_file.parent, ex_dir),
                     )
 
                     records.append(
@@ -1324,7 +1045,7 @@ class GitHubRepoIngester:
             if "." not in taxonomy_lookup:
                 from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 
-                root_builder = TaxonomyBuilder()
+                root_builder = TaxonomyBuilder(unlisted)
                 taxonomy_lookup["."] = root_builder.build_entry_for_repo_root(
                     repo_path,
                     repo=repo_slug,
@@ -1332,17 +1053,7 @@ class GitHubRepoIngester:
                 )
             root_taxonomy = taxonomy_lookup.get(".")
 
-            # Version for root-level files: use repo-root extraction. For the
-            # framework repo, reuse the already-derived `chunk_version` (which
-            # falls back to `_get_framework_version(repo_path)` when
-            # `framework_checkout_version` is None) rather than
-            # `framework_checkout_version` directly, so a None checkout
-            # version doesn't leave root-level framework files unversioned.
-            root_version = (
-                chunk_version if is_framework else _extract_pipecat_version(repo_path, repo_path)
-            )
-
-            root_files = _iter_root_level_code_files(repo_path)
+            root_files = _iter_root_level_code_files(repo_path, unlisted)
             for code_file in root_files:
                 if code_file.is_symlink():
                     continue
@@ -1351,19 +1062,14 @@ class GitHubRepoIngester:
                     code_file.resolve().relative_to(repo_path.resolve())
                     content = code_file.read_text(encoding="utf-8", errors="replace")
                 except Exception as exc:
-                    errors.append(f"Error reading {code_file.relative_to(repo_path)}: {exc}")
+                    unlisted[code_file] = exc
                     continue
 
                 rel_path = code_file.relative_to(repo_path).as_posix()
                 taxonomy_entry = taxonomy_lookup.get(rel_path) or root_taxonomy
                 source_url = f"https://github.com/{repo_slug}/blob/{commit_sha}/{rel_path}"
                 language = _EXTENSION_TO_LANGUAGE.get(code_file.suffix)
-                chunks = _chunk_code(
-                    content,
-                    max_tokens=chunking.code_max_tokens,
-                    overlap_tokens=chunking.code_overlap_tokens,
-                    prefer_boundaries=chunking.code_prefer_function_boundaries,
-                )
+                chunks = _cut_code(content, chunking)
                 line_ranges = _compute_chunk_line_ranges(content, chunks)
 
                 for idx, chunk_text in enumerate(chunks):
@@ -1378,7 +1084,7 @@ class GitHubRepoIngester:
                         line_end=line_end,
                         rel_path=rel_path,
                         taxonomy_entry=taxonomy_entry,
-                        pipecat_version=root_version,
+                        pipecat_version=versions.of(repo_path, repo_path),
                     )
                     records.append(
                         ChunkedRecord(
@@ -1398,13 +1104,16 @@ class GitHubRepoIngester:
         # This ensures repos like iOS/Android SDKs (no code files matching
         # _CODE_EXTENSIONS) are still discoverable via search_docs.
         if not records:
-            readme_record = _build_readme_chunk(repo_path, repo_slug, commit_sha, now)
+            readme_record = _build_readme_chunk(repo_path, repo_slug, commit_sha, now, unlisted)
             if readme_record:
                 records.append(readme_record)
                 logger.info(
                     "Zero code chunks for %s — indexed README as doc chunk",
                     repo_slug,
                 )
+
+        unread = unlisted_errors(unlisted, repo_path)
+        errors.extend(unread.values())
 
         upserted = 0
         if records:
@@ -1421,6 +1130,7 @@ class GitHubRepoIngester:
             source=repo_slug,
             records_upserted=upserted,
             errors=errors,
+            unread=unread,
         )
 
     def clone_or_fetch(

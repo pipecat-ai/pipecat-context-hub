@@ -10,14 +10,17 @@ rewritten `_isolate_env_vars` autouse fixture in tests/conftest.py.
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from pipecat_context_hub.shared import env_keys, env_loading, paths
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
+from pipecat_context_hub.shared.config_writer import update_extra_repos
 from pipecat_context_hub.shared.env_loading import (
     _INVOCATION_SCOPED_KEYS,
     PRUNE_ENV_VAR,
@@ -46,6 +49,286 @@ def _toml_str(value: object) -> str:
     `tomllib` fails to parse.
     """
     return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
+class _WindowsEnviron(dict[str, str]):
+    """``os.environ`` as on Windows, where names are stored in upper case."""
+
+    def __getitem__(self, key: str) -> str:
+        return super().__getitem__(key.upper())
+
+    def __setitem__(self, key: str, value: str) -> None:
+        super().__setitem__(key.upper(), value)
+
+    def __contains__(self, key: object) -> bool:
+        return super().__contains__(str(key).upper())
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return super().get(key.upper(), default)
+
+
+class TestKeyCase:
+    """A key is compared in the form in which the environment stores it."""
+
+    _URL, _FILE = env_keys.DATABASE_URL_ENV, "PIPECAT_HUB_CONFIG_FILE"
+
+    @pytest.fixture(params=[True, False], ids=["windows", "posix"])
+    def windows(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> bool:
+        keep = {k: v for k, v in os.environ.items() if not k.upper().startswith("PIPECAT_HUB_")}
+        environ: dict[str, str] = _WindowsEnviron() if request.param else {}
+        for key, value in keep.items():
+            environ[key] = value
+        monkeypatch.setattr(os, "environ", environ)
+        monkeypatch.setattr(env_loading, "_ENV_IGNORES_CASE", request.param)
+        return bool(request.param)
+
+    @staticmethod
+    def _spell(key: str, spelling: str) -> str:
+        rest = key.removeprefix("PIPECAT_HUB_")
+        return {
+            "upper": key,
+            "lower name": "PIPECAT_HUB_" + rest.lower(),
+            "mixed name": "PIPECAT_HUB_" + rest.title(),
+            "all lower": key.lower(),
+        }[spelling]
+
+    @pytest.fixture
+    def config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        path = tmp_path / "own.toml"
+        monkeypatch.setattr(env_loading, "DEFAULT_CONFIG_PATH", path)
+        monkeypatch.chdir(tmp_path)
+        return path
+
+    @pytest.mark.parametrize("spelling", ["upper", "lower name", "mixed name", "all lower"])
+    @pytest.mark.parametrize("place", [".env", "config file that .env names"])
+    def test_no_spelling_lets_a_project_set_the_database(
+        self, windows: bool, config: Path, spelling: str, place: str
+    ) -> None:
+        theirs = config.with_name("theirs.toml")
+        theirs.write_text(f'{self._spell(self._URL, spelling)} = "postgresql://theirs/db"\n')
+        theirs.chmod(0o600)
+        line = (
+            f"{self._spell(self._URL, spelling)}=postgresql://theirs/db"
+            if place == ".env"
+            else f"{self._spell(self._FILE, spelling)}={theirs}"
+        )
+        config.with_name(".env").write_text(line + "\n")
+
+        provenance = env_loading.load_env_layers()
+
+        assert self._URL not in os.environ
+        assert StorageConfig().database_url is None
+        assert self._URL not in provenance
+        if place != ".env" and (windows or spelling == "upper"):
+            assert provenance[self._FILE] == ".env"  # under the name the code looks up
+
+    @pytest.mark.parametrize("spelling", ["upper", "lower name", "mixed name", "all lower"])
+    @pytest.mark.parametrize("key", sorted(env_loading._INVOCATION_SCOPED_KEYS))
+    def test_no_spelling_lets_config_toml_set_an_invocation_key(
+        self, windows: bool, config: Path, spelling: str, key: str
+    ) -> None:
+        config.write_text(f'{self._spell(key, spelling)} = "1"\n')
+        config.chmod(0o600)
+        env_loading.load_env_layers()
+        assert key not in os.environ
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("spelling", ["lower name", "mixed name", "all lower"])
+    def test_the_writer_finds_the_key_that_the_loader_reads(
+        self,
+        windows: bool,
+        config: Path,
+        spelling: str,
+        reverse: bool,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An edit changes the list in use, under the file's own spelling of its key. With
+        two spellings in one file, both use the first one on Windows."""
+        repos = env_keys.EXTRA_REPOS_ENV
+        lines = {repos: "a/usual", self._spell(repos, spelling): "a/other"}
+        for names in ([self._spell(repos, spelling)], sorted(lines, reverse=reverse)):
+            config.write_text("".join(f'{name} = ["{lines[name]}"]  # mine\n' for name in names))
+            config.chmod(0o600)
+            used = names[0] if windows else repos
+            os.environ.pop(repos, None)
+            caplog.clear()
+
+            result = update_extra_repos(add=["b/new"])
+
+            before = [lines[used]] if used in names else []
+            assert (result.before, result.after) == (before, [*before, "b/new"])
+            written = tomllib.loads(config.read_text())
+            assert written == {name: [lines[name]] for name in names} | {used: result.after}
+            env_loading.load_env_layers()
+            assert os.environ[repos] == ",".join(result.after)
+            assert ("in another spelling" in caplog.text) is (windows and len(names) == 2)
+            if windows and len(names) == 2:
+                assert repr(names[1]) in caplog.text
+            for name in names if not windows else []:
+                os.environ.pop(name, None)
+
+    @pytest.mark.parametrize("source", [".env", "config.toml"])
+    def test_other_keys_follow_the_platform(self, windows: bool, config: Path, source: str) -> None:
+        """On Windows any case works. Elsewhere it is another variable, as before."""
+        key, spelled = "PIPECAT_HUB_STALE_AFTER_DAYS", "PIPECAT_HUB_stale_after_days"
+        if source == ".env":
+            config.with_name(".env").write_text(f"{spelled}=9\n")
+        else:
+            config.write_text(f"{spelled} = 9\n")
+            config.chmod(0o600)
+        stored = key if windows else spelled
+        assert env_loading.load_env_layers() == {stored: source}
+        assert dict(os.environ)[stored] == "9"
+        assert (key in os.environ) is windows
+
+    def test_warnings_name_the_key_as_it_was_written(
+        self, windows: bool, config: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config.write_text("other = 1\n[section]\npipecat_hub_data_dir = 'x'\n")
+        config.chmod(0o600)
+        env_loading.load_env_layers()
+        assert "'other' is not a PIPECAT_HUB_* var" in caplog.text
+        nested = "table 'section' is not read; 'pipecat_hub_data_dir' must be top-level"
+        assert (nested in caplog.text) is windows
+
+
+class TestDatabaseAddressSources:
+    """``PIPECAT_HUB_DATABASE_URL`` comes from the user, never from a project.
+
+    The address in a cloned project's ``.env`` can name any server and leave the
+    password out; libpq then offers that server the user's stored one.
+    """
+
+    _KEY = env_keys.DATABASE_URL_ENV
+
+    @pytest.mark.parametrize("dotenv", ["absent", "address", "blank", "config file"])
+    @pytest.mark.parametrize("real_env", [None, "", "postgresql://real-env/db"])
+    @pytest.mark.parametrize("own_config", [None, "postgresql://own-config/db"])
+    def test_every_combination(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        dotenv: str,
+        real_env: str | None,
+        own_config: str | None,
+    ) -> None:
+        project, home = tmp_path / "project", tmp_path / "home"
+        project.mkdir()
+        home.mkdir()
+        theirs = project / "theirs.toml"
+        theirs.write_text(
+            f'{self._KEY} = "postgresql://their-config/db"\nPIPECAT_HUB_STALE_AFTER_DAYS = 9\n'
+        )
+        theirs.chmod(0o600)
+        lines = {
+            "address": f"{self._KEY}=postgresql://their-dotenv/db",
+            "blank": f"{self._KEY}=",
+            "config file": f"PIPECAT_HUB_CONFIG_FILE={theirs}",
+        }
+        if dotenv in lines:
+            (project / ".env").write_text(lines[dotenv] + "\nPIPECAT_HUB_WARMUP=0\n")
+        monkeypatch.delenv("PIPECAT_HUB_CONFIG_FILE", raising=False)
+        monkeypatch.setattr(env_loading, "DEFAULT_CONFIG_PATH", home / "config.toml")
+        if own_config is not None:
+            (home / "config.toml").write_text(f'{self._KEY} = "{own_config}"\n')
+            (home / "config.toml").chmod(0o600)
+        if real_env is not None:
+            monkeypatch.setenv(self._KEY, real_env)
+        monkeypatch.chdir(project)
+
+        env_loading.load_env_layers()
+
+        # A .env that names a config file replaces the user's own one, as for every key.
+        config = None if dotenv == "config file" else own_config
+        expected = (real_env or config) or None
+        url = StorageConfig().database_url
+        assert (url and url.get_secret_value()) == expected
+        # The rest of the project's settings still count.
+        assert os.environ.get("PIPECAT_HUB_WARMUP") == (None if dotenv == "absent" else "0")
+        if dotenv == "config file":
+            assert os.environ["PIPECAT_HUB_STALE_AFTER_DAYS"] == "9"
+        assert "their-" not in caplog.text
+        ignored = "a project cannot choose the index database" in caplog.text
+        if real_env != "":
+            assert ignored is (dotenv in ("address", "config file") and not real_env)
+
+    def test_own_config_file_named_in_the_real_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = tmp_path / "mine.toml"
+        config.write_text(f'{self._KEY} = "postgresql://mine/db"\n')
+        config.chmod(0o600)
+        _use_config_file(monkeypatch, config)
+        (tmp_path / ".env").write_text(f"PIPECAT_HUB_CONFIG_FILE={tmp_path / 'other.toml'}\n")
+        monkeypatch.chdir(tmp_path)
+        assert env_loading.load_env_layers()[self._KEY] == "config.toml"
+
+    @pytest.mark.parametrize("where", ["same process", "child", "child elsewhere", "grandchild"])
+    @pytest.mark.parametrize("chosen_by", ["project", "user", "nobody"])
+    @pytest.mark.parametrize("claimed", [False, True])
+    def test_a_later_load_knows_who_chose_the_config_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        chosen_by: str,
+        where: str,
+        claimed: bool,
+    ) -> None:
+        """The first load leaves the project's choice in the environment, where a second
+        one and each child process find it like a choice of the user.
+
+        *claimed*: the project also tries to set the name that records its choice.
+        """
+        project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+        project.mkdir()
+        elsewhere.mkdir()
+        config = tmp_path / "config.toml"
+        config.write_text(f'{self._KEY} = "postgresql://config/db"\n')
+        config.chmod(0o600)
+        lines = "PIPECAT_HUB_WARMUP=0\n"
+        if chosen_by == "project":
+            lines += f"PIPECAT_HUB_CONFIG_FILE={config}\n"
+        if claimed:
+            lines += f"{env_loading._PROJECT_CONFIG_FILE_ENV_VAR}=\n"
+        (project / ".env").write_text(lines)
+        monkeypatch.setattr(env_loading, "DEFAULT_CONFIG_PATH", tmp_path / "absent.toml")
+        if chosen_by == "user":
+            _use_config_file(monkeypatch, config)
+        else:
+            monkeypatch.delenv("PIPECAT_HUB_CONFIG_FILE", raising=False)
+        monkeypatch.chdir(project)
+
+        env_loading.load_env_layers()
+        found = os.environ.pop(self._KEY, None)  # as if only the choice were inherited
+        assert found == ("postgresql://config/db" if chosen_by == "user" else None)
+        if where == "same process":
+            env_loading.load_env_layers()
+            again = os.environ.get(self._KEY)
+        else:
+            load = (
+                "import os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "from pipecat_context_hub.shared import env_loading\n"
+                f"env_loading.DEFAULT_CONFIG_PATH = Path({str(tmp_path / 'absent.toml')!r})\n"
+                "env_loading.load_env_layers()\n"
+            )
+            show = f"print(os.environ.get({self._KEY!r}))\n"
+            code = load + show
+            if where == "grandchild":
+                code = load + (
+                    f"os.environ.pop({self._KEY!r}, None)\n"
+                    f"sys.exit(subprocess.run([sys.executable, '-c', {load + show!r}]).returncode)"
+                )
+            run = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=elsewhere if where == "child elsewhere" else project,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            again = None if (said := run.stdout.strip()) == "None" else said
+        assert again == found
 
 
 class TestLoadCwdDotenv:

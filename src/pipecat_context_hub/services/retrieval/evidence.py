@@ -250,10 +250,14 @@ def build_single_item_evidence(
     result: IndexResult | None,
     item_id: str,
     item_type: str,
+    *,
+    citation: Citation | None = None,
+    gap: UnknownItem | None = None,
 ) -> EvidenceReport:
     """Build evidence report for a single-item lookup (get_doc, get_example).
 
-    Used for direct ID lookups rather than search results.
+    Used for direct ID lookups rather than search results. *citation* replaces the one
+    built from *result*, and *gap* says what the answer lacks although the item was found.
     """
     if result is None:
         return EvidenceReport(
@@ -274,17 +278,15 @@ def build_single_item_evidence(
             ],
         )
 
-    # Suppress unused variable warning — `now` is intentional for the branch above.
-    citation = build_citation(result)
     return EvidenceReport(
         known=[
             KnownItem(
                 statement=f"Found {item_type} '{item_id}'.",
-                citations=[citation],
+                citations=[citation or build_citation(result)],
                 confidence=1.0,
             )
         ],
-        unknown=[],
+        unknown=[gap] if gap else [],
         confidence=1.0,
         confidence_rationale=f"Direct lookup for {item_type} '{item_id}' succeeded.",
         next_retrieval_queries=[],

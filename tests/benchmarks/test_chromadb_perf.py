@@ -47,6 +47,7 @@ import pytest
 from pipecat_context_hub.services.embedding import EmbeddingService
 from pipecat_context_hub.services.index.store import IndexStore
 from pipecat_context_hub.shared.config import EmbeddingConfig, StorageConfig
+from pipecat_context_hub.shared.env_loading import scratch_env
 from pipecat_context_hub.shared.types import IndexQuery
 
 _ENABLE_ENV = "PIPECAT_HUB_ENABLE_PERF_BENCHMARK"
@@ -54,8 +55,6 @@ _OUTPUT_ENV = "PIPECAT_HUB_PERF_OUTPUT"
 _DATA_DIR_ENV = "PIPECAT_HUB_PERF_DATA_DIR"
 _SCHEMA_VERSION = 1
 
-# Env var the refresh subprocess reads to pick its (isolated) data dir.
-_HUB_DATA_DIR_ENV = "PIPECAT_HUB_DATA_DIR"
 # Live default data dir whose repos/ clones we pre-seed to avoid re-cloning.
 _LIVE_DATA_DIR = Path.home() / ".pipecat-context-hub"
 
@@ -246,11 +245,10 @@ class TestChromaDBPerf:
         if live_repos.exists() and not perf_repos.exists():
             shutil.copytree(live_repos, perf_repos)
 
-        refresh_env = {**os.environ, _HUB_DATA_DIR_ENV: str(perf_dir)}
         start = time.perf_counter()
         proc = subprocess.Popen(
             ["uv", "run", "pipecat-context-hub", "refresh", "--force", "--reset-index"],
-            env=refresh_env,
+            env=scratch_env(perf_dir),
         )
         refresh_peak_rss = peak_rss_bytes_during(proc)
         build_seconds = time.perf_counter() - start

@@ -164,9 +164,9 @@ class _FakeGitHubRepoIngester:
         self,
         repos: list[str] | None = None,
         prefetched: dict[str, tuple[Path, str]] | None = None,
-        framework_checkout_version: str | None = None,
+        framework_version: object = None,
     ) -> IngestResult:
-        del prefetched, framework_checkout_version
+        del prefetched, framework_version
         repo_count = len(repos) if repos is not None else 0
         return IngestResult(
             source="github",
@@ -180,7 +180,7 @@ class _FakeSourceIngester:
     def __init__(self, _config: HubConfig, _writer: object, repo_slug: str) -> None:
         self._repo_slug = repo_slug
 
-    async def ingest(self) -> IngestResult:
+    async def ingest(self, **_: object) -> IngestResult:
         return IngestResult(
             source=f"source:{self._repo_slug}",
             records_upserted=1,

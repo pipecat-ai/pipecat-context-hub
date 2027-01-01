@@ -9,12 +9,15 @@ can name the key without loading the env loader.
 from __future__ import annotations
 
 __all__ = [
+    "DATABASE_URL_ENV",
     "EXTRA_REPOS_ENV",
     "TAINTED_REFS_ENV",
     "TAINTED_REPOS_ENV",
     "split_csv",
 ]
 
+# Postgres address; when set, the index lives there instead of in the data dir.
+DATABASE_URL_ENV = "PIPECAT_HUB_DATABASE_URL"
 # The single definitions of the list-valued key literals.
 EXTRA_REPOS_ENV = "PIPECAT_HUB_EXTRA_REPOS"
 # Repos skipped entirely by local policy (comma-separated `owner/repo`).

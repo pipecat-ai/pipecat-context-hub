@@ -7,6 +7,7 @@ are defined here so parallel agents can code against stable types.
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
@@ -46,13 +47,24 @@ class IndexQuery(BaseModel):
     )
     filters: dict[str, Any] = Field(
         default_factory=dict,
-        description="Metadata filters (repo, content_type, path prefix, capability_tags).",
+        description="Metadata filters (repo, content_type, path prefix, capability_tags; source_url with filter_only and without chunk_id).",
     )
     filter_only: bool = Field(
         default=False,
         description="When True, bypass text search (FTS MATCH) and return results by metadata filters only.",
     )
-    limit: int = Field(default=10, ge=1, le=500, description="Max results to return.")
+    # Enough for every chunk of the largest file that is indexed (512,000 bytes, about
+    # 1,110 chunks). The tools have their own, lower limits.
+    limit: int = Field(default=10, ge=1, le=2000, description="Max results to return.")
+
+    @model_validator(mode="after")
+    def refuse_what_would_be_ignored(self) -> IndexQuery:
+        """A search and a lookup by chunk_id do not use source_url."""
+        if "source_url" in self.filters and (not self.filter_only or "chunk_id" in self.filters):
+            raise ValueError(
+                "the filter source_url works only with filter_only and without chunk_id"
+            )
+        return self
 
 
 class IndexResult(BaseModel):
@@ -107,13 +119,25 @@ class TaxonomyEntry(BaseModel):
             "entries discovered via the legacy foundational/ tree. New topic-based "
             "examples/<topic>/<example>/ layout leaves this as None. Field remains "
             "readable for backward compatibility with persisted indexes and the "
-            "hybrid.py filter path, but is no longer written for new-layout entries."
+            "hybrid.py filter path, but is no longer written for new-layout entries. In a "
+            "get_example answer, a value of more than 500 characters, counted as escaped in "
+            "JSON, is cut and ends with '…'."
         ),
     )
     capabilities: list[CapabilityTag] = Field(
-        default_factory=list, description="Detected capability tags."
+        default_factory=list,
+        description=(
+            "Detected capability tags with confidence and source. Empty in a get_example "
+            "answer, because the index does not hold those: see its capability_tags."
+        ),
     )
-    key_files: list[str] = Field(default_factory=list, description="Primary files in this example.")
+    key_files: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Primary files in this example. get_example returns at most the first 100, in 8,000 "
+            "characters counted as escaped in JSON."
+        ),
+    )
     summary: str = Field(default="", description="Short auto-generated summary.")
     readme_content: str | None = Field(default=None, description="README contents if present.")
     commit_sha: str | None = Field(default=None, description="Git commit SHA at index time.")
@@ -213,6 +237,10 @@ class IngestResult(BaseModel):
     records_upserted: int = 0
     records_deleted: int = 0
     errors: list[str] = Field(default_factory=list)
+    unread: dict[Path, str] = Field(
+        default_factory=dict,
+        description="Those of `errors` that say which file or directory could not be read.",
+    )
     duration_seconds: float = 0.0
 
 
@@ -411,14 +439,57 @@ class GetExampleInput(BaseModel):
 
     example_id: str = Field(max_length=256)
     include_readme: bool = True
+    line_start: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Return the file from this line on. To read on after an answer with scope "
+            "'excerpt', pass its line_end + 1, until line_end equals total_lines. Above 1 the "
+            "README is left out."
+        ),
+    )
 
 
 class ExampleFile(BaseModel):
-    """A single file from an example package."""
+    """The source file of an example, or a part of it: see ``scope``."""
 
     path: str
-    content: str
-    language: str | None = None
+    content: str = Field(
+        description="The text that scope describes. A NUL character of the file is a space here."
+    )
+    language: str | None = Field(
+        default=None,
+        description=(
+            "A value of more than 500 characters, counted as escaped in JSON, is cut and ends "
+            "with '…'."
+        ),
+    )
+    # No default, so that nobody can forget to say it.
+    scope: Literal["full_file", "excerpt", "chunk"] = Field(
+        description=(
+            "What content holds. 'full_file': the whole file. 'excerpt': lines line_start to "
+            "line_end of total_lines, because the file is too long or line_start was given. "
+            "'chunk': only the indexed chunk, because the file could not be rebuilt or the "
+            "record is not example code; evidence.unknown says why."
+        )
+    )
+    line_start: int | None = Field(
+        default=None, description="First line of content in the file, from 1. Null for a chunk."
+    )
+    line_end: int | None = Field(
+        default=None, description="Last line of content in the file. Null for a chunk."
+    )
+    total_lines: int | None = Field(
+        default=None, description="Number of lines of the whole file. Null for a chunk."
+    )
+    line_truncated: bool = Field(
+        default=False,
+        description=(
+            "True when content has only a part of a line, which alone is too long. In an excerpt "
+            "that is line line_start: content begins inside it, where the indexed chunk begins, "
+            "or ends inside it, or both. In a chunk it is the last line of content."
+        ),
+    )
 
 
 class GetExampleOutput(BaseModel):
@@ -426,10 +497,30 @@ class GetExampleOutput(BaseModel):
 
     example_id: str
     metadata: TaxonomyEntry
-    files: list[ExampleFile] = Field(default_factory=list)
-    citation: Citation
+    files: list[ExampleFile] = Field(
+        default_factory=list, description="The one file that the example_id belongs to."
+    )
+    citation: Citation = Field(
+        description=(
+            "Its line_range gives the lines of the indexed chunk, without its overlap with the "
+            "chunk before it. The search can have matched in that overlap. A section of more "
+            "than 500 characters, counted as escaped in JSON, is cut and ends with '…'."
+        )
+    )
+    capability_tags: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Capability tags, as in search_examples, but at most the first 100, in 8,000 "
+            "characters counted as escaped in JSON."
+        ),
+    )
+    readme_truncated: bool = Field(
+        default=False,
+        description="True when metadata.readme_content is cut. This tool cannot return the rest.",
+    )
     detected_symbols: list[str] = Field(
-        default_factory=list, description="Top-level symbols found in code files."
+        default_factory=list,
+        description="Top-level symbols. Empty: the index does not hold them.",
     )
     evidence: EvidenceReport
 
@@ -570,7 +661,11 @@ class HubStatusOutput(BaseModel):
     commit_shas: list[str] = Field(
         default_factory=list, description="Distinct git commit SHAs in the index."
     )
-    index_path: str = Field(default="", description="Path to the index data directory.")
+    index_path: str = Field(
+        default="",
+        description="Where the index is: its data directory, or the address of its Postgres "
+        "database as postgresql://host:port/name.",
+    )
     framework_version: str | None = Field(
         default=None,
         description=(

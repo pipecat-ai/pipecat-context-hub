@@ -10,6 +10,10 @@ and HNSW safety metadata; semantic paths additionally open ChromaDB. Importing t
 or shelling out to `status` is still too slow to run on every invocation of
 another tool, so the direct metadata contract remains useful.
 
+> This applies to the default storage. With `PIPECAT_HUB_DATABASE_URL` set, the index is
+> in Postgres and `metadata.db` is missing or describes an older, separate index; use
+> `status` instead.
+
 The `index_metadata` table in `<data dir>/metadata.db` is therefore a **published
 read contract**. Read it directly, read-only, with the standard library:
 
@@ -49,6 +53,7 @@ set — e.g. a new `indexed_framework_version` can never be paired with a stale
 | `deprecation_map_commit_sha` | Pipecat commit SHA the on-disk deprecation map was built from. Cross-checked against `indexed_framework_version`'s stamp by `resolve_framework_version` — a mismatch means the map and the stamp were published in different runs (crash between the two writes), so the exact-version answer falls back to `None`/intrinsic status |
 | `framework_version` | The pin behind the indexed framework records, recorded verbatim — so a `latest` pin stores `latest`, not the tag it resolved to, and the default-branch sentinel stores `head`. Present whenever the index holds framework records, since an unspecified pin defaults to `latest` rather than to no pin — this is *not* the version the index was built from |
 | `repo:<org>/<repo>:commit_sha` | Indexed commit for each source repo |
+| `repo:<org>/<repo>:pipecat_version` | The release that `refresh` found for the indexed revision of the framework repo when it labelled the records, and how many commits that revision is past it, as `<version>+<commits>`, e.g. `1.6.0+0`. Only `pipecat-ai/pipecat` has it. Absent when no release is known, or when an older hub wrote the records. `refresh` indexes the framework again, also at an unchanged commit, if this differs from what it finds now |
 | `content_type_counts` | JSON object of record counts by content type |
 
 `indexed_framework_version` is a **floor, not an identity**: a `head` refresh

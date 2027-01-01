@@ -13,7 +13,14 @@ from pathlib import Path
 from typing import Literal
 
 from pipecat_context_hub.services.ingest.github_ingest import _discover_under_examples
-from pipecat_context_hub.services.ingest.ingest_filters import is_plain_dir, is_plain_file
+from pipecat_context_hub.services.ingest.ingest_filters import (
+    Unlisted,
+    is_plain_dir,
+    is_plain_file,
+    list_dir,
+    read_file,
+    walk,
+)
 from pipecat_context_hub.shared.types import CapabilityTag, TaxonomyEntry
 
 # ---------------------------------------------------------------------------
@@ -153,7 +160,9 @@ def _make_tag(name: str, confidence: float, source: CapabilitySource) -> Capabil
     return CapabilityTag(name=name, confidence=confidence, source=source)
 
 
-def _scannable_py_files(directory: Path, *, recursive: bool = False) -> list[Path]:
+def _scannable_py_files(
+    directory: Path, unlisted: Unlisted | None = None, *, recursive: bool = False
+) -> list[Path]:
     """Python files under *directory* that are safe to read, in sorted order.
 
     Non-regular entries (symlinks, FIFOs, devices) are skipped by ``is_plain_file``,
@@ -161,8 +170,8 @@ def _scannable_py_files(directory: Path, *, recursive: bool = False) -> list[Pat
     which makes ``read_text`` raise and abort the whole refresh) or point outside
     the clone. The same rule applies to the README and ``key_files`` listing.
     """
-    found = directory.rglob("*.py") if recursive else directory.glob("*.py")
-    return sorted(p for p in found if is_plain_file(p))
+    found = walk(directory, unlisted) if recursive else list_dir(directory, unlisted)
+    return [p for p in found if p.match("*.py") and is_plain_file(p)]
 
 
 def _dedup_tags(tags: list[CapabilityTag]) -> list[CapabilityTag]:
@@ -251,10 +260,10 @@ def _extract_summary_from_readme(readme_text: str) -> str:
     return summary
 
 
-def _find_key_files(example_dir: Path) -> list[str]:
+def _find_key_files(example_dir: Path, unlisted: Unlisted | None = None) -> list[str]:
     """Return list of notable files in an example directory."""
     key_files: list[str] = []
-    for p in sorted(example_dir.iterdir()):
+    for p in list_dir(example_dir, unlisted):
         if is_plain_file(p):
             name = p.name
             if name.endswith(".py") or name == "README.md" or name == "requirements.txt":
@@ -283,8 +292,10 @@ class TaxonomyBuilder:
       each top-level subdirectory becomes an entry with capability tags.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, unlisted: Unlisted | None = None) -> None:
+        """*unlisted* receives what cannot be listed or read (see ``list_dir``)."""
         self._entries: list[TaxonomyEntry] = []
+        self._unlisted = unlisted
 
     # -- public API --------------------------------------------------------
 
@@ -312,7 +323,7 @@ class TaxonomyBuilder:
         entries: list[TaxonomyEntry] = []
         if not is_plain_dir(root):
             return entries
-        for child in sorted(root.iterdir()):
+        for child in list_dir(root, self._unlisted):
             if is_plain_dir(child):
                 entry = self._build_entry_for_foundational(child, repo=repo, commit_sha=commit_sha)
                 entries.append(entry)
@@ -386,7 +397,7 @@ class TaxonomyBuilder:
             ".github",
             ".claude",
         }
-        for child in sorted(root.iterdir()):
+        for child in list_dir(root, self._unlisted):
             if not is_plain_dir(child):
                 continue
             # Skip hidden dirs and common non-example dirs
@@ -483,7 +494,9 @@ class TaxonomyBuilder:
             entries.extend(sibling_entries)
             self._entries.extend(sibling_entries)
             return entries
-        if examples_is_real and any(is_plain_dir(p) for p in examples_dir.iterdir()):
+        if examples_is_real and any(
+            is_plain_dir(p) for p in list_dir(examples_dir, self._unlisted)
+        ):
             return self.build_from_topic_dirs(examples_dir, repo=repo, commit_sha=commit_sha)
         # Root-level fallback (``pipecat-examples`` layout). When the repo
         # root also looks like a packaged project (contains ``src/`` or
@@ -542,14 +555,15 @@ class TaxonomyBuilder:
         summary = ""
         readme_path = example_dir / "README.md"
         if is_plain_file(readme_path):
-            readme_content = readme_path.read_text(encoding="utf-8", errors="replace")
+            readme_content = read_file(readme_path, self._unlisted)
+        if readme_content is not None:
             tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
         # Scan Python files for code-level tags
-        for py_file in _scannable_py_files(example_dir):
-            code = py_file.read_text(encoding="utf-8", errors="replace")
-            tags.extend(_infer_tags_from_code(code))
+        for py_file in _scannable_py_files(example_dir, self._unlisted):
+            code = read_file(py_file, self._unlisted)
+            tags.extend(_infer_tags_from_code(code or ""))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -557,7 +571,7 @@ class TaxonomyBuilder:
             path=f"examples/foundational/{dirname}",
             foundational_class=foundational_class,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(example_dir),
+            key_files=_find_key_files(example_dir, self._unlisted),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,
@@ -583,8 +597,8 @@ class TaxonomyBuilder:
         tags: list[CapabilityTag] = []
         tags.extend(_infer_tags_from_directory_name(stem))
 
-        code = py_file.read_text(encoding="utf-8", errors="replace")
-        tags.extend(_infer_tags_from_code(code))
+        code = read_file(py_file, self._unlisted)
+        tags.extend(_infer_tags_from_code(code or ""))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -624,7 +638,7 @@ class TaxonomyBuilder:
         if not is_plain_dir(examples_dir):
             return entries
         skip = set(skip_names) if skip_names else set()
-        for ex_dir in _discover_under_examples(examples_dir):
+        for ex_dir in _discover_under_examples(examples_dir, self._unlisted):
             # ``_discover_under_examples`` only yields real directories (never a
             # symlink or junction, as the example dir or as its enclosing topic
             # dir), so nothing here needs to re-check for links. See its
@@ -682,14 +696,15 @@ class TaxonomyBuilder:
         summary = ""
         readme_path = example_dir / "README.md"
         if is_plain_file(readme_path):
-            readme_content = readme_path.read_text(encoding="utf-8", errors="replace")
+            readme_content = read_file(readme_path, self._unlisted)
+        if readme_content is not None:
             tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
         # Scan Python files (including subdirectories) for code-level tags.
-        for py_file in _scannable_py_files(example_dir, recursive=True):
-            code = py_file.read_text(encoding="utf-8", errors="replace")
-            tags.extend(_infer_tags_from_code(code))
+        for py_file in _scannable_py_files(example_dir, self._unlisted, recursive=True):
+            code = read_file(py_file, self._unlisted)
+            tags.extend(_infer_tags_from_code(code or ""))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -697,7 +712,7 @@ class TaxonomyBuilder:
             path=rel_path,
             foundational_class=None,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(example_dir),
+            key_files=_find_key_files(example_dir, self._unlisted),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,
@@ -733,14 +748,15 @@ class TaxonomyBuilder:
         summary = ""
         readme_path = example_dir / "README.md"
         if is_plain_file(readme_path):
-            readme_content = readme_path.read_text(encoding="utf-8", errors="replace")
+            readme_content = read_file(readme_path, self._unlisted)
+        if readme_content is not None:
             tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
         # Scan Python files (including subdirectories) for code-level tags
-        for py_file in _scannable_py_files(example_dir, recursive=True):
-            code = py_file.read_text(encoding="utf-8", errors="replace")
-            tags.extend(_infer_tags_from_code(code))
+        for py_file in _scannable_py_files(example_dir, self._unlisted, recursive=True):
+            code = read_file(py_file, self._unlisted)
+            tags.extend(_infer_tags_from_code(code or ""))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -748,7 +764,7 @@ class TaxonomyBuilder:
             path=rel_path,
             foundational_class=None,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(example_dir),
+            key_files=_find_key_files(example_dir, self._unlisted),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,

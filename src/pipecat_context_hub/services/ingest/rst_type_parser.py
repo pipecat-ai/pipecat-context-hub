@@ -116,14 +116,10 @@ def parse_rst_types(rst_path: Path) -> list[RstTypeDefinition]:
 
     Returns a list of ``RstTypeDefinition`` objects, one per type section
     found in the RST file. Only processes files that contain ``.. list-table::``
-    or type-like section headers with underline patterns.
+    or type-like section headers with underline patterns. Raises ``OSError`` if
+    the file cannot be read.
     """
-    try:
-        text = rst_path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return []
-
-    lines = text.splitlines()
+    lines = rst_path.read_text(encoding="utf-8", errors="replace").splitlines()
     if not lines:
         return []
 

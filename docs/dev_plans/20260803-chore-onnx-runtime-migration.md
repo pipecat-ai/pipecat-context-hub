@@ -118,7 +118,7 @@ already containing torch-computed vectors, and retrieval remained correct.
 | `uv.lock` | regenerated — torch, triton, 15 nvidia packages, sklearn/scipy/sympy removed |
 | `.github/workflows/ci.yml`, `justfile` | drop the two torch `--ignore-vuln` entries (in lockstep — `test_audit_sync.py` enforces it) |
 | `AGENTS.md` | two security entries won't-fix → resolved; new CLI smoke item 8 |
-| `CHANGELOG.md`, `CLAUDE.md`, `docs/CONTRIBUTING.md`, `docs/security/threat-model.md`, `docs/decisions/vector-backend.md` | prose + stack updates |
+| `CHANGELOG.md`, `CLAUDE.md`, `docs/CONTRIBUTING.md`, `docs/security/threat-model.md`, `docs/decisions/20260218-vector-backend.md` | prose + stack updates |
 
 Tests added: `tests/unit/test_onnx_backend.py`,
 `tests/integration/test_onnx_parity.py` (+ committed reference fixture),

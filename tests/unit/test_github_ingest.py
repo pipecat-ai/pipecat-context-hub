@@ -14,14 +14,11 @@ import pytest
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
 from pipecat_context_hub.services.ingest.github_ingest import (
-    _FRAMEWORK_REPO,
     _ROOT_FALLBACK_SKIP_ROOT_DIRS,
     CloneResult,
     GitHubRepoIngester,
     TagNotFoundError,
-    _chunk_by_boundaries,
-    _chunk_by_lines,
-    _chunk_code,
+    _cut_code,
     _discover_root_level_examples,
     _find_example_dirs,
     _force_rmtree,
@@ -33,7 +30,14 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     _resolve_origin_head_commit,
     repo_ref_is_tainted,
 )
-from pipecat_context_hub.shared.config import HubConfig, StorageConfig
+from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO, FrameworkVersion
+from pipecat_context_hub.shared.code_chunks import (
+    _chunk_by_boundaries,
+    _chunk_by_lines,
+    chunk_code,
+    join_chunks,
+)
+from pipecat_context_hub.shared.config import ChunkingConfig, HubConfig, StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
 
 # ---------------------------------------------------------------------------
@@ -118,17 +122,17 @@ def _commit_and_push(
 
 
 # ---------------------------------------------------------------------------
-# _chunk_code tests
+# chunk_code tests
 # ---------------------------------------------------------------------------
 
 
 class TestChunkCode:
-    """Tests for the _chunk_code function."""
+    """Tests for the chunk_code function."""
 
     def test_small_file_single_chunk(self):
         """A file smaller than max_tokens returns a single chunk."""
         source = "x = 1\ny = 2\n"
-        chunks = _chunk_code(source, max_tokens=256)
+        chunks = chunk_code(source, max_tokens=256)
         assert len(chunks) == 1
         assert chunks[0] == source
 
@@ -139,7 +143,7 @@ class TestChunkCode:
             body = "\n".join(f"    line_{i}_{j} = {j}" for j in range(20))
             funcs.append(f"def func_{i}():\n{body}\n\n")
         source = "\n".join(funcs)
-        chunks = _chunk_code(source, max_tokens=100, overlap_tokens=0, prefer_boundaries=True)
+        chunks = chunk_code(source, max_tokens=100, overlap_tokens=0, prefer_boundaries=True)
         assert len(chunks) > 1
         # Each chunk should contain at least one function definition.
         for chunk in chunks:
@@ -148,13 +152,13 @@ class TestChunkCode:
     def test_line_based_fallback(self):
         """When prefer_boundaries=False, falls back to line splitting."""
         source = "\n".join(f"line_{i} = {i}" for i in range(200))
-        chunks = _chunk_code(source, max_tokens=50, overlap_tokens=5, prefer_boundaries=False)
+        chunks = chunk_code(source, max_tokens=50, overlap_tokens=5, prefer_boundaries=False)
         assert len(chunks) > 1
 
     def test_no_boundaries_falls_back(self):
         """File with no function/class defs falls back to line-based."""
         source = "\n".join(f"x_{i} = {i}" for i in range(200))
-        chunks = _chunk_code(source, max_tokens=50, overlap_tokens=0, prefer_boundaries=True)
+        chunks = chunk_code(source, max_tokens=50, overlap_tokens=0, prefer_boundaries=True)
         assert len(chunks) > 1
 
     def test_overlap_present(self):
@@ -164,7 +168,7 @@ class TestChunkCode:
             body = "\n".join(f"    v_{i}_{j} = {j}" for j in range(30))
             funcs.append(f"def func_{i}():\n{body}\n\n")
         source = "\n".join(funcs)
-        chunks = _chunk_code(source, max_tokens=80, overlap_tokens=10, prefer_boundaries=True)
+        chunks = chunk_code(source, max_tokens=80, overlap_tokens=10, prefer_boundaries=True)
         if len(chunks) >= 2:
             # The end of chunk 0 should appear at the start of chunk 1.
             tail = chunks[0][-20:]
@@ -172,8 +176,18 @@ class TestChunkCode:
 
     def test_empty_source(self):
         """Empty string returns single empty chunk."""
-        chunks = _chunk_code("", max_tokens=256)
+        chunks = chunk_code("", max_tokens=256)
         assert chunks == [""]
+
+    @pytest.mark.parametrize("before", ["", "def", "class", "async def", "async", "@", "\n", "x"])
+    @pytest.mark.parametrize("after", ["", "def f():", "f():", "\n", "\r\n"])
+    def test_what_is_stored_is_what_postgres_can_hold(self, before: str, after: str):
+        """Wherever a NUL is, its space leads to one cut, from which the file is rebuilt."""
+        source = "".join(f"{before}\0{after}{'y' * (i % 90)}\n" for i in range(150))
+        chunks = _cut_code(source, ChunkingConfig())
+        assert len(chunks) > 2 and not any("\0" in chunk for chunk in chunks)
+        pieces = join_chunks(chunks, max_tokens=256, overlap_tokens=25, prefer_boundaries=True)
+        assert pieces is not None and "".join(pieces) == source.replace("\0", " ")
 
 
 # ---------------------------------------------------------------------------
@@ -907,10 +921,8 @@ class TestGitHubRepoIngester:
     async def test_pinned_framework_ingest_uses_resolved_tag_for_chunks(self, tmp_path: Path):
         """A same-commit tag alias must retain the selected release identity.
 
-        ``framework_version`` is documented as an already-normalized value —
-        its sole real-world caller (cli.py's refresh) always passes the output
-        of ``exact_release_version()`` — so this test passes that same
-        normalized form rather than the raw resolved tag.
+        ``refresh`` passes the output of ``exact_release_version()``, so this
+        test does too, rather than the raw resolved tag.
         """
         from pipecat_context_hub.shared.versioning import exact_release_version
 
@@ -933,13 +945,13 @@ class TestGitHubRepoIngester:
         ingester = GitHubRepoIngester(config, writer)
 
         with patch(
-            "pipecat_context_hub.services.ingest.github_ingest._get_framework_version",
+            "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
             side_effect=AssertionError("pinned ingestion must not use git describe"),
         ):
             result = await ingester.ingest(
                 repos=[_FRAMEWORK_REPO],
                 prefetched={_FRAMEWORK_REPO: (repo_dir, commit_sha)},
-                framework_checkout_version=exact_release_version(selected_tag),
+                framework_version=FrameworkVersion(exact_release_version(selected_tag), 0),
             )
 
         assert result.errors == []
@@ -1062,6 +1074,70 @@ class TestGitHubRepoIngester:
         first = f"Failed to clone/fetch test-org/test-repo: {exc}"
         assert result.errors[0].startswith(first + "\n  ")
         assert result.errors[0].count("\n  ") == first.count("\n  ") + 1
+
+    async def test_a_readme_that_cannot_be_read_is_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Without one, the refresh would record the repo as complete without its README."""
+        repo_dir = _create_fake_repo(
+            tmp_path / "data" / "repos", "test-org_test-repo", {"README.txt": "A repo."}
+        )
+        read_text = Path.read_text
+
+        def fail(path: Path, *args, **kwargs):
+            if path.name == "README.txt":
+                raise OSError("disk error")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", fail)
+        ingester = GitHubRepoIngester(self._make_config(tmp_path), _make_mock_writer())
+        from git import Repo as GitRepo
+
+        sha = GitRepo(str(repo_dir)).head.commit.hexsha
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, sha, None)
+        ):
+            result = await ingester.ingest()
+
+        assert [e for e in result.errors if "README" in e and "disk error" in e]
+
+    @pytest.mark.parametrize("layout", ["examples/a/bot.py", "a/bot.py"])
+    @pytest.mark.parametrize("name", ["pyproject.toml", "requirements.txt", "package.json"])
+    async def test_a_dependency_file_that_cannot_be_read_is_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, layout: str
+    ):
+        """Without one, the refresh would record the repo as complete without its version.
+
+        The file at the root is read for each example, and is one error."""
+        code = "from pipecat.pipeline.pipeline import Pipeline\n\nPipeline([])\n"
+        repo_dir = _create_fake_repo(
+            tmp_path / "data" / "repos",
+            "test-org_test-repo",
+            {name: "", layout: code, layout.replace("a/", "b/"): code, "main.py": code},
+        )
+        read_bytes, read_text = Path.read_bytes, Path.read_text
+
+        def failing(read):
+            def wrapped(path: Path, *args, **kwargs):
+                if path.name == name:
+                    raise OSError("disk error")
+                return read(path, *args, **kwargs)
+
+            return wrapped
+
+        monkeypatch.setattr(Path, "read_bytes", failing(read_bytes))
+        monkeypatch.setattr(Path, "read_text", failing(read_text))
+        ingester = GitHubRepoIngester(self._make_config(tmp_path), _make_mock_writer())
+        from git import Repo as GitRepo
+
+        sha = GitRepo(str(repo_dir)).head.commit.hexsha
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, sha, None)
+        ):
+            result = await ingester.ingest()
+
+        assert result.errors == [f"Error reading {name}: disk error"]
+        assert result.unread == {repo_dir / name: result.errors[0]}
 
     async def test_ingest_upsert_failure_is_reported_as_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1452,6 +1528,28 @@ class TestGitHubRepoIngester:
         assert any("chatbot" in p for p in paths)
         assert any("storytelling" in p for p in paths)
 
+    async def test_a_nul_is_a_space_before_the_code_is_cut(self, tmp_path: Path):
+        """Postgres stores a space for it. "def" and a space start a function, "def" and NUL
+        do not, so cutting first would give the two storages texts that are cut differently."""
+        source = "".join(f"def\0function_{i}():\n    return '\0{i}'\n\n\n" for i in range(100))
+        repo_dir = _create_fake_repo(
+            tmp_path / "data" / "repos",
+            "test-org_test-examples",
+            {"chatbot/main.py": source, "sidekick.py": source + "# root\n"},
+        )
+        writer = _make_mock_writer()
+        config = self._make_config(tmp_path, repos=["test-org/test-examples"])
+        ingester = GitHubRepoIngester(config, writer)
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, "sha", None)
+        ):
+            await ingester.ingest()
+
+        records: list[ChunkedRecord] = writer.upsert.call_args[0][0]
+        for path, text in (("chatbot/main.py", source), ("sidekick.py", source + "# root\n")):
+            chunks = [r.content for r in records if r.path == path]
+            assert chunks == chunk_code(text.replace("\0", " ")) and len(chunks) > 2
+
 
 # ---------------------------------------------------------------------------
 # Root-level example discovery tests
@@ -1649,11 +1747,10 @@ class TestRootLevelFileCapture:
 
     async def test_framework_root_files_use_chunk_version_fallback(self, tmp_path: Path):
         """Regression (Round 4 Finding #3): for the framework repo's Layout-B
-        root-file fallback, when ``framework_checkout_version`` is None,
-        ``root_version`` must fall back through ``chunk_version`` (which uses
-        ``_get_framework_version``/git-describe) rather than staying None.
+        root-file fallback, when ``framework_version`` is None,
+        ``root_version`` must fall back through ``chunk_version`` (git-describe) rather than staying None.
 
-        Before the fix, ``root_version`` used ``framework_checkout_version``
+        Before the fix, ``root_version`` used ``framework_version``
         directly, so root-level framework files ended up with no
         ``pipecat_version_pin`` metadata whenever the checkout wasn't
         explicitly pinned (the common unpinned-refresh case).
@@ -1685,11 +1782,11 @@ class TestRootLevelFileCapture:
                 ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, commit_sha, None)
             ),
             patch(
-                "pipecat_context_hub.services.ingest.github_ingest.describe_framework_checkout",
-                return_value=("0.0.99", 3),
+                "pipecat_context_hub.services.ingest.pipecat_versions.describe_framework_checkout",
+                return_value=FrameworkVersion("0.0.99", 3),
             ),
         ):
-            # framework_checkout_version omitted (None) — the unpinned
+            # framework_version omitted (None) — the unpinned
             # default-branch refresh case.
             result = await ingester.ingest(repos=["pipecat-ai/pipecat"])
 
@@ -1701,7 +1798,7 @@ class TestRootLevelFileCapture:
         root_rec = by_path["setup.py"]
         assert root_rec.metadata.get("pipecat_version_pin") is not None, (
             "root-level framework file should fall back to chunk_version "
-            "(git-describe) when framework_checkout_version is None"
+            "(git-describe) when framework_version is None"
         )
 
     async def test_root_files_not_captured_for_examples_layout(self, tmp_path: Path):

@@ -83,7 +83,7 @@ The MCP server runs as a subprocess of your IDE. When your AI assistant needs Pi
 IDE/Agent  ←stdio→  pipecat-context-hub serve  ←→  Local index (~/.pipecat-context-hub/)
 ```
 
-No network requests are made during tool calls — all data is served from the local index.
+By default, all data is served from the local index, and tool calls make no network requests. If you [keep the index in Postgres](../configuration.md#keeping-the-index-in-postgres), they connect to that database, which can be on another machine.
 
 ## Install Command and Scopes
 
