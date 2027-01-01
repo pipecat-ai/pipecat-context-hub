@@ -1,6 +1,6 @@
 # Task: Versioned builds and release rollover
 
-**Status**: Phase 1 approved by Dr Varun on 2027-01-01; nothing is merged yet
+**Status**: Phase 1 in review in PR #187; phases 2 and 3 not started
 **Component**: ingest, index, new `builds` package
 **Plan format**: 2
 **Assigned to**: vr000m
@@ -424,8 +424,9 @@ Still open: whether the public launch includes 1.18.
 - 2027-01-01: the plan was compared with the code of 0.11.0. What changed in it: four tables for each build instead of three; `refresh` no longer continues an interrupted build, so the plan needs no exception for that; `refresh` can publish an empty build or keep old records of a failed source, so the builder must not share those steps; the ownership check has to cover the new tables.
 - 2027-01-01: with 0.11.0, the docs crawler reads 661 pages from `production`, 664 from `next/pipecat` and 618 from `238861c`, without errors. Two runs on the same commit gave identical records apart from their index times.
 - 2027-01-01: 1.20 isn't tagged yet, 14 days after 1.19.0.
-- 2027-01-01: first real builds, on 4 CPU cores. 1.19.0 has 39,347 records, took 18 minutes and uses 450 MB in the database. 1.18.0 has 38,100 records and was stored as frozen by 1.19.0. All checks passed for both, and every repo had records, so only third-party repos may be empty. The clones of all sources use 870 MB.
+- 2027-01-01: first real builds, on 4 CPU cores. 1.19.0 has 39,347 records, took 18 minutes and uses 450 MB in the database. 1.18.0 has 38,100 records and was stored as frozen by 1.19.0. `head` has 39,796 records and took 19 minutes. All checks passed for all three, and every repo had records, so only third-party repos may be empty. The clones of all sources use 870 MB.
 - 2027-01-01: the docs of 1.18 have the same content hash as a local 1.18 index that was refreshed on 2026-12-12, and its commits are those of an independent lookup of the last first-parent commits before the 1.19.0 tag. `S3RecordingStorage`, new in 1.19, is found in 1.19 and not in 1.18.
+- 2027-01-01: 1.18 was built a second time from its stored lock. The record digest was the same. With two builds of 1.18 and one each of 1.19 and `head`, the database has about 1.8 GB.
 - 2027-01-01: hub 0.11.0 and this code took turns on one database: each could write `local` after the other, and the version stayed as it was.
 
 ## Issues & Solutions
