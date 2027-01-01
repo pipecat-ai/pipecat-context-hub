@@ -279,20 +279,21 @@ def _find_key_files(
     """The notable files of an example, as POSIX paths relative to *example_dir*.
 
     These are the files directly in it. If no Python file is among them and *nested*
-    is set, those in its subfolders follow, the shallowest first.
+    is set, those in its subfolders follow, the shallowest first. Hidden subfolders
+    count only if the other ones hold no Python file.
     """
     direct = [p for p in list_dir(example_dir, unlisted) if _is_key_file(p)]
     if not nested or any(p.suffix == ".py" for p in direct):
         return [p.name for p in direct]
 
-    def skip(entered: Path) -> bool:
-        return entered.name in _SKIP_DIRS or entered.name.startswith(".")
-
     found = [
         p.relative_to(example_dir)
-        for p in walk(example_dir, unlisted, skip=skip)
+        for p in walk(example_dir, unlisted, skip=lambda entered: entered.name in _SKIP_DIRS)
         if _is_key_file(p)
     ]
+    visible = [p for p in found if not any(part.startswith(".") for part in p.parts)]
+    if any(p.suffix == ".py" for p in visible):
+        found = visible
     found.sort(key=lambda p: (len(p.parts), p.as_posix()))
     return [p.as_posix() for p in found[:_MAX_NESTED_KEY_FILES]]
 
@@ -714,7 +715,10 @@ class TaxonomyBuilder:
             path=rel_path,
             foundational_class=None,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(example_dir, self._unlisted),
+            # The subfolders of ``examples/`` are examples of their own.
+            key_files=_find_key_files(
+                example_dir, self._unlisted, nested=example_dir != repo_root / "examples"
+            ),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,

@@ -134,7 +134,8 @@ class TaxonomyEntry(BaseModel):
     key_files: list[str] = Field(
         default_factory=list,
         description=(
-            "Primary files in this example, as paths relative to its folder. Files in "
+            "Primary files in this example, as paths relative to its folder, which is "
+            "a parent folder of `path`. Files in "
             "subfolders are named only if no Python file is directly in the folder. "
             "get_example returns at most the first 100, in 8,000 "
             "characters counted as escaped in JSON."

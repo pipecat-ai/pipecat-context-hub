@@ -1259,6 +1259,18 @@ class TestKeyFiles:
         self._lay_out(tmp_path, *(f"a/{i:02}.py" for i in range(30)), "z.txt", "z/0.py")
         assert _find_key_files(tmp_path) == [f"a/{i:02}.py" for i in range(20)]
 
+    def test_hidden_files_if_no_other_folder_has_python(self, tmp_path: Path):
+        self._lay_out(tmp_path, "README.md", "web/app.ts", ".claude/server/bot.py")
+        assert _find_key_files(tmp_path) == ["README.md", ".claude/server/bot.py"]
+
+    def test_the_examples_folder_lists_no_files_of_the_examples_in_it(self, tmp_path: Path):
+        self._lay_out(tmp_path, "examples/compose.yaml", "examples/README.md", "examples/a/bot.py")
+        entries = TaxonomyBuilder().build_from_directory(tmp_path)
+        assert {e.path: e.key_files for e in entries} == {
+            "examples": ["README.md"],
+            "examples/a": ["bot.py"],
+        }
+
     def test_the_repo_root_lists_only_its_own_files(self, tmp_path: Path):
         self._lay_out(tmp_path, "README.md", "src/pkg/main.py")
         entry = TaxonomyBuilder().build_entry_for_repo_root(tmp_path)
