@@ -28,6 +28,7 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     hash_source,
     is_plain_dir,
     is_plain_file,
+    is_lockfile,
     is_storybook_file,
     list_dir,
     read_file,
@@ -512,7 +513,7 @@ def _iter_code_files(
         # Storybook CSF fixtures: shared with source_ingest.py's TS walk via
         # is_storybook_file() -- see ingest_filters.py for why this can't be
         # a check local to just one ingester.
-        if is_storybook_file(p):
+        if is_storybook_file(p) or is_lockfile(p):
             continue
         if p.stat().st_size > _MAX_FILE_BYTES:
             continue
@@ -532,7 +533,7 @@ def _iter_root_level_code_files(directory: Path, unlisted: Unlisted | None = Non
             continue
         if p.suffix not in _CODE_EXTENSIONS:
             continue
-        if is_storybook_file(p):
+        if is_storybook_file(p) or is_lockfile(p):
             continue
         if p.stat().st_size > _MAX_FILE_BYTES:
             continue

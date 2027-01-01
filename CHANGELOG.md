@@ -20,6 +20,11 @@ This changelog retains repository and Context Hub package history.
   now. **Run `pipecat-context-hub refresh --force` once after upgrading**: without it, a repo with no
   new commits is skipped and its missing folders stay missing.
 
+### Changed
+- **Lockfiles are no longer indexed as examples** (`package-lock.json`, `npm-shrinkwrap.json`,
+  `pnpm-lock.yaml`). They are generated, and with the folders above they would have been more than
+  half of the chunks of `pipecat-examples`.
+
 ## [0.11.0] - 2026-12-31
 
 **After upgrading, run `pipecat-context-hub refresh --force` once.** An existing index works without

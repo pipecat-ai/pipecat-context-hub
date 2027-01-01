@@ -182,6 +182,15 @@ def is_storybook_file(path: Path) -> bool:
     return path.name.endswith(_STORYBOOK_SUFFIXES)
 
 
+# Only those whose suffix counts as code: ``uv.lock`` or ``yarn.lock`` is never a candidate.
+_LOCKFILE_NAMES = frozenset({"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"})
+
+
+def is_lockfile(path: Path) -> bool:
+    """True for a dependency lockfile: generated, and as long as hundreds of chunks."""
+    return path.name in _LOCKFILE_NAMES
+
+
 def hash_source(text: str) -> str:
     """Content hash used to detect byte-identical files vendored at multiple
     paths within the same repo (e.g. a shadcn-style registry component also

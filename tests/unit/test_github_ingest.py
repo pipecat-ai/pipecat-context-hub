@@ -739,6 +739,14 @@ class TestIterCodeFiles:
         assert "button.stories.tsx" not in names
         assert "index.stories.ts" not in names
 
+    def test_skips_lockfiles(self, tmp_path: Path):
+        """They are generated, and made up over half of the chunks of pipecat-examples."""
+        for name in ["package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"]:
+            (tmp_path / name).write_text("{}")
+
+        assert [p.name for p in _iter_code_files(tmp_path)] == ["package.json"]
+        assert [p.name for p in _iter_root_level_code_files(tmp_path)] == ["package.json"]
+
     def test_skip_root_dirs_excludes_top_level_tests_and_docs(self, tmp_path: Path):
         """With skip_root_dirs, top-level tests/ and docs/ are excluded."""
         (tmp_path / "src" / "pkg").mkdir(parents=True)
