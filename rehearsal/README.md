@@ -52,6 +52,8 @@ uv run --extra postgres pipecat-context-hub builds create --version 1.18 --docs-
 uv run --extra postgres pipecat-context-hub builds create --version head
 ```
 
+There is no build for `latest`: it is the newest release that has one, here 1.19.
+
 ## Run it
 
 Start the setup. Ctrl-C stops everything except Postgres.
@@ -70,9 +72,12 @@ claude mcp add --transport http hub-rehearsal http://127.0.0.1:8080/latest/mcp
 
 `up` uses `PIPECAT_HUB_DATABASE_URL` and ignores your other `PIPECAT_HUB_*` settings, the
 data dir too. It restarts a hub 5 seconds after it exits, and doesn't start if one of its
-ports is in use. Closing its terminal stops everything, as Ctrl-C does. Logs and process ids
-are in `rehearsal/.run/`. To put them elsewhere, give `--run-dir DIR` to both commands, with
-the same short path: HAProxy's socket is there too, and the system limits its length.
+ports is in use. Closing its terminal stops everything, as Ctrl-C does.
+
+HAProxy logs to the terminal of `up`. The logs and process ids of the hubs are in
+`rehearsal/.run/`. To put them elsewhere, give `--run-dir DIR` to both commands, with the same
+short path: HAProxy's socket is there too, and the system limits its length. The directory
+must be yours, and nobody else may be able to write to it. `up` makes it if it doesn't exist.
 
 `check` compares each hub and each address with the version list in the database, then stops
 one of the two `/latest` hubs under load: first as described below, then by force. Don't run

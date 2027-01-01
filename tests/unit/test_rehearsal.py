@@ -1,7 +1,12 @@
-"""The local rehearsal: its settings agree, and it cleans up. Starts no hub and no HAProxy."""
+"""The local rehearsal: its settings agree, it cleans up, and its checks can fail.
+
+Starts no hub and no HAProxy.
+"""
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import importlib.util
 import json
 import os
@@ -10,6 +15,8 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -75,24 +82,164 @@ def test_the_404_answer_names_every_address() -> None:
     assert set(re.findall(r"/[\w.]+/mcp", answer)) == _map().keys()
 
 
-def test_up_refuses_a_port_in_use(
-    rehearse: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A hub left from an earlier run must not answer for the new one."""
-    monkeypatch.setattr(shutil, "which", lambda _name: "haproxy")
-    monkeypatch.setattr(rehearse, "PROXY_PORTS", ())
-    with socket.create_server(("127.0.0.1", 0)) as leftover:
-        port = leftover.getsockname()[1]
-        monkeypatch.setattr(rehearse, "HUBS", (("hub_latest/a", "latest", port),))
-        with pytest.raises(SystemExit, match=f"in use: port {port}"):
-            rehearse.up(tmp_path / "run")
-    assert not (tmp_path / "run").exists()
+def test_the_statistics_are_for_this_machine_only() -> None:
+    """A web page that gives its own name this address must not read them."""
+    stats = CONFIG.split("\nfrontend stats\n")[1]
+    rules = re.findall(r"^    (http-request .*)$", stats, flags=re.M)
+    assert rules[0] == (
+        "http-request deny unless { req.hdr(host),field(1,:) -m str -i 127.0.0.1 localhost }"
+    )
+
+
+def test_python_optimize_removes_no_check() -> None:
+    tree = ast.parse((REHEARSAL / "rehearse.py").read_text(encoding="utf-8"))
+    assert [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)] == []
+
+
+def test_no_request_goes_to_a_proxy(rehearse: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def answer() -> None:
+            connection, _ = server.accept()
+            with connection:
+                connection.recv(10_000)
+                connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        with rehearse.http_client(timeout=5) as client:
+            assert client.get(f"http://127.0.0.1:{server.getsockname()[1]}/").text == "ok"
+        thread.join()
+    # Nobody makes a client in another way.
+    assert (REHEARSAL / "rehearse.py").read_text(encoding="utf-8").count("httpx.Client(") == 1
 
 
 # -- up ------------------------------------------------------------------------
 
 posix = pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX signals")
 SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
+
+
+def _is_free(rehearse: ModuleType, run_dir: Path, lock: str) -> bool:
+    with rehearse.locked(run_dir / lock) as held:
+        return bool(held)
+
+
+@posix
+@pytest.mark.parametrize("command", ["up", "check"])
+@pytest.mark.parametrize(
+    ("mode", "mine", "safe"),
+    [
+        (0o700, True, True),
+        (0o755, True, True),
+        (0o775, True, False),
+        (0o757, True, False),
+        (0o1777, True, False),
+        (0o700, False, False),
+    ],
+)
+def test_the_run_directory_is_ours_alone(
+    rehearse: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    mode: int,
+    mine: bool,
+    safe: bool,
+) -> None:
+    def next_step(_run_dir: Path) -> None:
+        raise InterruptedError
+
+    uid = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: uid if mine else uid + 1)
+    monkeypatch.setattr(shutil, "which", lambda _name: "haproxy")
+    monkeypatch.setattr(rehearse, "refuse_ports_in_use", next_step)
+    monkeypatch.setattr(rehearse, "published_releases", next_step)
+    tmp_path.chmod(mode)
+    with pytest.raises(InterruptedError if safe else SystemExit, match=None if safe else "chmod"):
+        getattr(rehearse, command)(tmp_path)
+    assert safe or list(tmp_path.iterdir()) == []
+
+
+@posix
+@pytest.mark.parametrize("umask", [0o002, 0o000, 0o022])
+def test_up_makes_a_private_run_directory(
+    rehearse: ModuleType, default_signals: None, machine: Machine, tmp_path: Path, umask: int
+) -> None:
+    machine.at_start = lambda _process: signal.raise_signal(signal.SIGINT)
+    before = os.umask(umask)
+    try:
+        rehearse.up(tmp_path / "run")
+    finally:
+        os.umask(before)
+    assert (tmp_path / "run").stat().st_mode & 0o777 == 0o700
+
+
+@contextlib.contextmanager
+def _port(state: str) -> Iterator[int]:
+    """A port on which something happened."""
+    with socket.socket() as server:
+        if state != "strict":
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if state == "shared":
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        server.bind(("0.0.0.0" if state == "everywhere" else "127.0.0.1", 0))
+        port = server.getsockname()[1]
+        if state in ("bound", "strict"):
+            yield port
+            return
+        if state != "unused":
+            server.listen()
+        if state in ("listens", "shared", "everywhere"):
+            yield port
+            return
+        if state != "unused":
+            client = socket.create_connection(("127.0.0.1", port))
+            server.accept()[0].close()  # who closes first keeps the port
+            assert client.recv(1) == b""
+            if state == "half closed":
+                server.close()
+                yield port
+                client.close()
+                return
+            client.close()
+    yield port
+
+
+@posix
+@pytest.mark.parametrize(
+    ("state", "used"),
+    [
+        ("unused", False),
+        ("half closed", False),
+        ("closed", False),
+        ("bound", True),
+        ("strict", True),
+        ("listens", True),
+        ("shared", True),
+        ("everywhere", True),
+    ],
+)
+def test_up_refuses_a_port_in_use(
+    rehearse: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    state: str,
+    used: bool,
+) -> None:
+    """A hub left from an earlier run must not answer for the new one."""
+    monkeypatch.setattr(rehearse, "PROXY_PORTS", ())
+    with _port(state) as port:
+        monkeypatch.setattr(rehearse, "HUBS", (("hub_latest/a", "latest", port),))
+        if used:
+            with pytest.raises(SystemExit, match=f"in use: port {port}"):
+                rehearse.refuse_ports_in_use(tmp_path)
+        else:
+            rehearse.refuse_ports_in_use(tmp_path)
 
 
 @pytest.fixture
@@ -121,6 +268,25 @@ def test_a_signal_ends_a_wait_and_nothing_else(
 
 
 @posix
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_a_signal_ends_a_wait_whose_condition_is_true(
+    rehearse: ModuleType, default_signals: None, when: str
+) -> None:
+    pause = rehearse.stop_on_signals()
+
+    def condition() -> bool:
+        if when == "during":
+            signal.raise_signal(signal.SIGINT)
+        return True
+
+    rehearse.wait_until(lambda: True, "nothing", pause)
+    if when == "before":
+        signal.raise_signal(signal.SIGINT)
+    with pytest.raises(rehearse.Stopped):
+        rehearse.wait_until(condition, "nothing", pause)
+
+
+@posix
 def test_nohup_still_works(rehearse: ModuleType, default_signals: None) -> None:
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     pause = rehearse.stop_on_signals()
@@ -135,6 +301,7 @@ class FakeProcess:
         self.name, self.pid = name, pid
         self.returncode: int | None = None
         self.stubborn = False
+        self.env: dict[str, str] = {}
         self.polls_left = 1000
 
     def poll(self) -> int | None:
@@ -165,11 +332,12 @@ class Machine:
         self.started: list[FakeProcess] = []
         self.at_start: Callable[[FakeProcess], object] = lambda _process: None
 
-    def popen(self, argv: list[str], **_options: Any) -> FakeProcess:
+    def popen(self, argv: list[str], **options: Any) -> FakeProcess:
         name = self.names.get(argv[-1], "haproxy")
         self.started.append(process := FakeProcess(name, 1000 + len(self.started)))
+        process.env = options["env"]
         if name == "haproxy":
-            process.polls_left = 10
+            process.polls_left = 3
         self.at_start(process)
         return process
 
@@ -211,6 +379,152 @@ PROCESSES = ("hub_latest/a", "hub_latest/b", "hub_head/a", "hub_1_19/a", "hub_1_
 def _assert_clean(machine: Machine, run_dir: Path) -> None:
     assert [process.name for process in machine.started if process.poll() is None] == []
     assert list(run_dir.glob("*.pid")) == []
+
+
+@posix
+def test_only_the_hubs_get_the_database(
+    rehearse: ModuleType, default_signals: None, machine: Machine, tmp_path: Path
+) -> None:
+    with pytest.raises(SystemExit, match="HAProxy exited"):
+        rehearse.up(tmp_path)
+    given = {process.name: rehearse.DATABASE_URL_ENV in process.env for process in machine.started}
+    assert given == {name: name != "haproxy" for name in PROCESSES}
+
+
+@posix
+def test_one_up_at_a_time(
+    rehearse: ModuleType,
+    default_signals: None,
+    machine: Machine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first holds the directory from before the port probe until all processes ended."""
+    steps: dict[str, bool] = {}
+
+    def second(step: str) -> None:
+        files = {file: file.read_text() for file in tmp_path.glob("*.pid")}
+        started = len(machine.started)
+        with pytest.raises(SystemExit, match="Another `up` runs"):
+            rehearse.up(tmp_path)
+        assert {file: file.read_text() for file in tmp_path.glob("*.pid")} == files
+        assert len(machine.started) == started
+        steps[step] = True
+
+    terminate = FakeProcess.terminate
+
+    def terminated(process: FakeProcess) -> None:
+        second("cleanup")
+        terminate(process)
+
+    monkeypatch.setattr(rehearse, "refuse_ports_in_use", lambda _run_dir: second("probe"))
+    monkeypatch.setattr(FakeProcess, "terminate", terminated)
+    machine.at_start = lambda _process: second("start")
+    with pytest.raises(SystemExit, match="HAProxy exited"):
+        rehearse.up(tmp_path)
+    assert list(steps) == ["probe", "start", "cleanup"]
+    assert _is_free(rehearse, tmp_path, rehearse.UP_LOCK)
+
+
+@posix
+def test_a_process_that_we_start_does_not_get_the_lock(
+    rehearse: ModuleType, tmp_path: Path
+) -> None:
+    with rehearse.locked(tmp_path / "lock") as held:
+        assert held
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        assert _is_free(rehearse, tmp_path, "lock")
+    finally:
+        child.communicate(b"\n")
+
+
+@posix
+def test_pid_files_of_a_killed_up_go_when_the_ports_are_free(
+    rehearse: ModuleType,
+    default_signals: None,
+    machine: Machine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    left = tmp_path / "hub_latest_a.pid"
+    left.write_text("99")
+
+    def refuse(_run_dir: Path) -> None:
+        raise SystemExit("in use")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rehearse, "refuse_ports_in_use", refuse)
+        with pytest.raises(SystemExit, match="in use"):
+            rehearse.up(tmp_path)
+    assert left.exists()  # the message names it
+    machine.at_start = lambda _process: signal.raise_signal(signal.SIGINT)
+    monkeypatch.setattr(
+        rehearse, "published_releases", lambda _run_dir: {} if left.exists() else RELEASES
+    )
+    rehearse.up(tmp_path)
+
+
+@posix
+@pytest.mark.parametrize("suspended", [False, True])
+def test_up_notices_an_exit_only_under_the_lock(
+    rehearse: ModuleType,
+    default_signals: None,
+    machine: Machine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suspended: bool,
+) -> None:
+    """From then on the system can give the process id to another process.
+
+    A `check` that is suspended while it holds the lock keeps `up` from that, but not from
+    its end.
+    """
+    monkeypatch.setattr(rehearse, "LOCK_SECS", 0.05)
+    noticed: list[bool] = []
+
+    def watched(name: str) -> None:
+        method = getattr(FakeProcess, name)
+
+        def watch(process: FakeProcess, *args: Any, **options: Any) -> Any:
+            noticed.append(not _is_free(rehearse, tmp_path, rehearse.PIDS_LOCK))
+            return method(process, *args, **options)
+
+        monkeypatch.setattr(FakeProcess, name, watch)
+
+    for name in ("poll", "terminate", "wait"):
+        watched(name)
+    with contextlib.ExitStack() as check:
+
+        def suspend(process: FakeProcess) -> None:
+            if process.name == "haproxy" and suspended:
+                machine.started[0].returncode = -9  # nobody may see this while starting
+                check.enter_context(rehearse.locked(tmp_path / rehearse.PIDS_LOCK))
+                threading.Timer(0.3, signal.raise_signal, [signal.SIGINT]).start()
+
+        machine.at_start = suspend
+        if suspended:
+            rehearse.up(tmp_path)
+        else:
+            with pytest.raises(SystemExit, match="HAProxy exited"):
+                rehearse.up(tmp_path)
+    assert noticed and all(noticed)
+    monkeypatch.undo()
+    _assert_clean(machine, tmp_path)
+
+
+@posix
+def test_cleanup_needs_no_run_directory(
+    rehearse: ModuleType, default_signals: None, machine: Machine, tmp_path: Path
+) -> None:
+    def delete(process: FakeProcess) -> None:
+        if process.name == "haproxy":
+            shutil.rmtree(tmp_path / "run")
+            signal.raise_signal(signal.SIGINT)
+
+    machine.at_start = delete
+    rehearse.up(tmp_path / "run")
+    _assert_clean(machine, tmp_path / "run")
 
 
 @posix
@@ -262,7 +576,8 @@ def test_cleanup_reaches_every_process(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Even if a pid file cannot be written, a process cannot be told, and signals come."""
+    """Even if the pid file of one hub cannot be written, another hub cannot be told to
+    stop, and a signal comes each time that a process is told."""
     terminate = FakeProcess.terminate
 
     def interrupted(process: FakeProcess) -> None:
@@ -305,6 +620,7 @@ def test_up_refuses_a_hub_that_answers_for_another_version(
     _assert_clean(machine, tmp_path)
 
 
+@posix
 def test_a_pid_file_names_a_running_hub_or_is_gone(
     rehearse: ModuleType, machine: Machine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -404,28 +720,68 @@ def test_a_hub_must_answer_from_the_listed_commit(
             rehearse.check_version(None, "url", version, {version: listed})
 
 
-def test_check_asks_every_hub_and_every_address(
-    rehearse: ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    asked = []
+class Proxy:
+    """Hubs behind a proxy. All but 1.18 serve the same release, so their answers are equal."""
 
-    def call(_client: object, url: str, tool: str, _arguments: object) -> dict[str, Any]:
-        if tool == "search_api":
-            return {"hits": [] if "1.18" in url else [rehearse.NEW_IN_1_19]}
-        asked.append(url)
-        version = {f"http://127.0.0.1:{port}/mcp": name for _, name, port in rehearse.HUBS} | {
+    def __init__(self, rehearse: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.rehearse = rehearse
+        self.counts = dict.fromkeys((name for name, _, _ in rehearse.HUBS), 0)
+        self.version = {f"http://127.0.0.1:{port}/mcp": name for _, name, port in rehearse.HUBS} | {
             rehearse.FRONT + route: name for route, name in rehearse.ROUTES.items()
         }
-        release, ahead = RELEASES[version[url]]
+        self.leads_to = {
+            rehearse.FRONT + route: [name for name, of, _ in rehearse.HUBS if of == version]
+            for route, version in rehearse.ROUTES.items()
+        }
+        self.asked: list[str] = []
+        for name in ("call", "servers"):
+            monkeypatch.setattr(rehearse, name, getattr(self, name))
+
+    def servers(self, _client: object) -> dict[str, dict[str, str]]:
+        return {name: {"stot": str(count)} for name, count in self.counts.items()}
+
+    def call(self, _client: object, url: str, tool: str, _arguments: object) -> dict[str, Any]:
+        for hub in self.leads_to.get(url, [])[:1]:
+            self.counts[hub] += 1
+        if tool == "search_api":
+            return {"hits": [] if "1.18" in url else [self.rehearse.NEW_IN_1_19]}
+        self.asked.append(url)
+        release, ahead = RELEASES[self.version[url]]
         return {
             "indexed_framework_version": f"v{release}",
             "indexed_framework_commits_ahead": ahead,
         }
 
-    monkeypatch.setattr(rehearse, "call", call)
-    client = SimpleNamespace(post=lambda *_args, **_options: SimpleNamespace(status_code=404))
-    rehearse.check_routes(client, RELEASES)
+    def check_routes(self) -> None:
+        answer = SimpleNamespace(status_code=404)
+        client = SimpleNamespace(post=lambda *_args, **_options: answer)
+        self.rehearse.check_routes(client, RELEASES)
+
+
+def test_check_asks_every_hub_and_every_address(
+    rehearse: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy = Proxy(rehearse, monkeypatch)
+    proxy.check_routes()
+    asked = proxy.asked
     assert len(asked) == len(set(asked)) == len(rehearse.HUBS) + len(rehearse.ROUTES)
+
+
+@pytest.mark.parametrize("route", _map())
+@pytest.mark.parametrize(
+    "hub", ["hub_latest/a", "hub_latest/b", "hub_head/a", "hub_1_19/a", "hub_1_18/a", None]
+)
+def test_an_address_must_reach_its_own_backend(
+    rehearse: ModuleType, monkeypatch: pytest.MonkeyPatch, route: str, hub: str | None
+) -> None:
+    """Also if the answers don't show it. None: no hub got the request."""
+    proxy = Proxy(rehearse, monkeypatch)
+    proxy.leads_to[rehearse.FRONT + route] = [hub] if hub else []
+    if hub and hub.startswith(_map()[route] + "/"):
+        proxy.check_routes()
+    else:
+        with pytest.raises(RuntimeError, match=f"{route} reached"):
+            proxy.check_routes()
 
 
 @pytest.mark.parametrize("fails", ["nothing", "body", "drain", "both"])
@@ -465,34 +821,45 @@ class Setup:
 
     def __init__(self, rehearse: ModuleType, run_dir: Path) -> None:
         self.rehearse, self.run_dir = rehearse, run_dir
-        self.pid, self.status = 100, "UP"
+        self.pid = 100
+        self.drained = False
+        #: Waits before a stopped hub is back.
+        self.waits_until_back = 0
         self.killed: list[int] = []
         self.calls = {"hub_latest/a": 0, "hub_latest/b": 0}
         self.errors: list[Exception] = []
         self.patience = 10.0
         self.exits_in_drain = self.idle_after_return = self.never_idle = False
+        self.b_waits_for_a = self.drain_does_nothing = False
+        self.stop_at = ""
+        self.stopped = False
         self.start()
+
+    @property
+    def status(self) -> str:
+        if self.waits_until_back:
+            return "DOWN"
+        return "DRAIN" if self.drained else "UP"
 
     def start(self) -> None:
         self.pid += 1
         self.rehearse.pid_file(self.run_dir, "hub_latest/a").write_text(str(self.pid))
 
     def set_state(self, _run_dir: Path, _hub: str, state: str) -> None:
-        self.status = "DRAIN" if state == "drain" else "UP"
-        if state == "drain" and self.exits_in_drain:
+        self.drained = state == "drain"
+        if self.drained and self.exits_in_drain:
             self.start()
 
     def kill(self, pid: int, _sig: int) -> None:
+        assert not _is_free(self.rehearse, self.run_dir, self.rehearse.PIDS_LOCK)
         self.killed.append(pid)
         if pid != self.pid:
             raise ProcessLookupError
-        self.status = "DOWN"
-        self.start()
+        self.waits_until_back = 20
 
     def servers(self, _client: object) -> dict[str, dict[str, str]]:
+        self.stopped |= self.stop_at == "idle" and self.drained
         status = self.status
-        if status == "DOWN":
-            self.status = "UP"
         busy = "1" if self.never_idle else "0"
         return {
             name: {"status": status, "scur": busy, "stot": str(count)}
@@ -503,14 +870,25 @@ class Setup:
         time.sleep(0.001)
         if self.errors:
             raise self.errors.pop()
-        idle = self.status != "UP" or (self.killed and self.idle_after_return)
-        for name in self.calls:
-            if name == "hub_latest/b" or not idle:
-                self.calls[name] += 1
+        idle = self.killed and self.idle_after_return
+        if not idle and (self.status == "UP" or self.drain_does_nothing):
+            self.calls["hub_latest/a"] += 1
+        while self.b_waits_for_a and self.status != "UP":
+            time.sleep(0.001)
+        self.calls["hub_latest/b"] += 1
+
+    def pause(self, _secs: float) -> None:
+        if self.stopped:
+            raise self.rehearse.Stopped("Stopped by a signal.")
+        if self.waits_until_back:
+            self.waits_until_back -= 1
+            if not self.waits_until_back:
+                self.start()
+        time.sleep(0.001)
 
 
 @pytest.fixture
-def setup(rehearse: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Setup:
+def setup(rehearse: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Setup]:
     if not hasattr(signal, "SIGKILL"):
         pytest.skip("POSIX signals")
     setup = Setup(rehearse, tmp_path)
@@ -525,13 +903,13 @@ def setup(rehearse: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         wait_until(condition, what, pause, setup.patience)
 
     monkeypatch.setattr(rehearse, "wait_until", wait_briefly)
-    return setup
+    monkeypatch.setattr(rehearse, "LOCK_SECS", 0.05)
+    with rehearse.locked(tmp_path / rehearse.UP_LOCK):
+        yield setup
 
 
 def _lose_a_hub(setup: Setup, *, planned: bool) -> None:
-    setup.rehearse.check_losing_a_hub(
-        None, setup.run_dir, lambda _secs: time.sleep(0.001), planned=planned
-    )
+    setup.rehearse.check_losing_a_hub(None, setup.run_dir, setup.pause, planned=planned)
 
 
 @pytest.mark.parametrize("planned", [True, False])
@@ -544,6 +922,93 @@ def test_check_stops_the_hub_that_runs_after_the_drain(setup: Setup) -> None:
     setup.exits_in_drain = True
     _lose_a_hub(setup, planned=True)
     assert setup.killed == [102]
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_the_other_hub_must_answer_while_the_first_is_away(setup: Setup, planned: bool) -> None:
+    """Not only once the first is back."""
+    setup.b_waits_for_a, setup.patience = True, 0.5
+    with pytest.raises(SystemExit, match="hub_latest/b to answer"):
+        _lose_a_hub(setup, planned=planned)
+    assert setup.status == "UP"
+
+
+@pytest.mark.parametrize("planned", [True, False])
+def test_the_first_hub_may_get_no_search_while_it_is_out(setup: Setup, planned: bool) -> None:
+    setup.drain_does_nothing = True
+    with pytest.raises(RuntimeError, match="hub_latest/a got searches while it was out"):
+        _lose_a_hub(setup, planned=planned)
+
+
+@pytest.mark.parametrize("stop_at", ["idle", "pid"])
+def test_no_hub_is_stopped_after_a_stop_request(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, stop_at: str
+) -> None:
+    """The request comes with the answer that ends the wait, or just before the signal."""
+    setup.stop_at = stop_at
+    running_pid = setup.rehearse.running_pid
+
+    def interrupted(run_dir: Path, hub: str) -> Any:
+        setup.stopped = True
+        return running_pid(run_dir, hub)
+
+    if stop_at == "pid":
+        monkeypatch.setattr(setup.rehearse, "running_pid", interrupted)
+    with pytest.raises(setup.rehearse.Stopped):
+        _lose_a_hub(setup, planned=True)
+    assert setup.killed == []
+    assert setup.status == "UP"
+
+
+@pytest.mark.parametrize("fails", [1, 2, 4])
+def test_the_searches_end_if_one_cannot_start(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, fails: int
+) -> None:
+    started: list[threading.Thread] = []
+    start = threading.Thread.start
+
+    def start_some(thread: threading.Thread) -> None:
+        if len(started) == fails - 1:
+            raise RuntimeError("can't start new thread")
+        thread.daemon = True  # so that a failure of this test ends
+        start(thread)
+        started.append(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start_some)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        _lose_a_hub(setup, planned=True)
+    assert [thread.is_alive() for thread in started] == [False] * (fails - 1)
+
+
+@pytest.mark.parametrize("busy", [True, False])
+@pytest.mark.parametrize("up_runs", [True, False])
+@pytest.mark.parametrize("content", ["101", "99", "1", "0", "-1", None])
+def test_check_signals_only_a_hub_that_up_has(
+    rehearse: ModuleType,
+    setup: Setup,
+    tmp_path: Path,
+    content: str | None,
+    up_runs: bool,
+    busy: bool,
+) -> None:
+    """*busy*: `up` is changing the pid files. 99: the hub exited, and `up` has yet to see it."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    if content is not None:
+        rehearse.pid_file(run_dir, "hub_latest/a").write_text(content)
+    setup.run_dir = run_dir
+    with contextlib.ExitStack() as others:
+        for name, taken in ((rehearse.UP_LOCK, up_runs), (rehearse.PIDS_LOCK, busy)):
+            if taken:
+                others.enter_context(rehearse.locked(run_dir / name))
+        if content == "101" and up_runs and not busy:
+            assert rehearse.signal_hub(run_dir, "hub_latest/a", 15, setup.pause) == 101
+        else:
+            with pytest.raises(RuntimeError, match="is not running|is not a hub"):
+                rehearse.signal_hub(run_dir, "hub_latest/a", 15, setup.pause)
+    assert setup.killed == (
+        [int(content)] if content in ("101", "99") and up_runs and not busy else []
+    )
 
 
 @pytest.mark.parametrize("planned", [True, False])
@@ -585,7 +1050,7 @@ def test_the_hub_must_serve_searches_when_it_is_back(setup: Setup, planned: bool
 )
 def test_every_failed_search_counts(setup: Setup, error: Exception) -> None:
     setup.errors = [error]
-    with pytest.raises(AssertionError, match="failed searches: .+: 1}"):
+    with pytest.raises(RuntimeError, match="failed searches: .+: 1}"):
         _lose_a_hub(setup, planned=True)
 
 

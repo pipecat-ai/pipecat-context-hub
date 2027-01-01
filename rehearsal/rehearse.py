@@ -15,6 +15,7 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -28,6 +29,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+if sys.platform != "win32":
+    import fcntl
 
 HERE = Path(__file__).resolve().parent
 PROXY_PORTS = (8080, 8404)
@@ -48,10 +52,19 @@ START_SECS = 120
 # HAProxy needs up to three checks, one each second, to see that a hub is gone. A hub that
 # is back sooner could be stopped and started without HAProxy noticing.
 RESTART_SECS = 5
+# Empty files in the run directory. `up` holds the first one as long as it runs.
+UP_LOCK, PIDS_LOCK = "up.lock", "pids.lock"
+# A suspended process can hold PIDS_LOCK forever. So nobody waits longer than this.
+LOCK_SECS = 5
 HUB = str(Path(sys.executable).with_name("pipecat-context-hub"))
 
 
 # -- calling a hub -------------------------------------------------------------
+
+
+def http_client(timeout: float) -> httpx.Client:
+    """A client for this machine only, so it ignores HTTP_PROXY and the like."""
+    return httpx.Client(timeout=timeout, trust_env=False)
 
 
 def call(client: httpx.Client, url: str, tool: str, arguments: dict[str, Any]) -> Any:
@@ -135,16 +148,61 @@ def set_state(run_dir: Path, hub: str, state: str) -> None:
             raise RuntimeError(answer.decode())
 
 
+# -- the run directory ---------------------------------------------------------
+
+
+def refuse_unsafe(run_dir: Path) -> None:
+    """Exit if another user could choose what we run with, or which process we signal."""
+    found = run_dir.stat()
+    if found.st_uid != os.getuid() or found.st_mode & 0o022:
+        raise SystemExit(
+            f"{run_dir} must belong to you, and nobody else may write to it. Give another "
+            f"--run-dir, or, if you trust what is in this one, run: chmod go-w '{run_dir}'"
+        )
+
+
+@contextlib.contextmanager
+def locked(file: Path, secs: float = 0) -> Iterator[bool]:
+    """Hold the lock on *file*, and say whether we got it within *secs*.
+
+    The system releases it when this process ends. The processes that we start don't get it.
+    """
+    deadline = time.monotonic() + secs
+    try:
+        lock = file.open("ab")
+    except FileNotFoundError:  # somebody deleted the directory: nothing is left to guard
+        yield True
+        return
+    with lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+            except BlockingIOError:
+                held = False
+            if held or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        yield held
+
+
 def pid_file(run_dir: Path, name: str) -> Path:
     return run_dir / f"{name.replace('/', '_')}.pid"
 
 
 def running_pid(run_dir: Path, hub: str) -> int | None:
-    """The process that is *hub* at this moment. `up` deletes the file when a hub exits."""
+    """The process that is *hub*.
+
+    The system can give the id of a hub to a new process once `up` has noticed the exit. `up`
+    does that, and deletes the file, under PIDS_LOCK. So hold it from here to a signal.
+    """
     try:
-        return int(pid_file(run_dir, hub).read_text())
+        pid = int(pid_file(run_dir, hub).read_text())
     except FileNotFoundError:
         return None
+    if pid < 2:
+        raise RuntimeError(f"{pid_file(run_dir, hub)} holds {pid}, which is not a hub")
+    return pid
 
 
 # -- waiting and signals -------------------------------------------------------
@@ -189,6 +247,7 @@ def wait_until(
     while True:
         try:
             if condition():
+                pause(0)  # a stop request counts, whatever the condition says
                 return
         except httpx.HTTPError:
             pass  # not listening yet
@@ -200,12 +259,17 @@ def wait_until(
 # -- up ------------------------------------------------------------------------
 
 
+def plain_environment() -> dict[str, str]:
+    """This environment, with no hub setting of the user's."""
+    return {key: value for key, value in os.environ.items() if not key.startswith("PIPECAT_HUB_")}
+
+
 def hub_environment(run_dir: Path, version: str | None = None) -> dict[str, str]:
     """This environment, with no hub setting of the user's except the database."""
     url = os.environ.get(DATABASE_URL_ENV)
     if not url:
         raise SystemExit(f"Set {DATABASE_URL_ENV} to the database that `builds create` filled.")
-    env = {key: value for key, value in os.environ.items() if not key.startswith("PIPECAT_HUB_")}
+    env = plain_environment()
     env[DATABASE_URL_ENV] = url
     env["PIPECAT_HUB_DATA_DIR"] = str(run_dir / "data")
     env["PIPECAT_HUB_CONFIG_FILE"] = str(run_dir / "no-config.toml")
@@ -235,15 +299,23 @@ def start_hub(processes: Processes, name: str, version: str, port: int, run_dir:
     os.replace(unfinished, file)
 
 
+def exited(processes: Processes, run_dir: Path) -> set[str]:
+    """Who has exited. If `check` is about to signal a hub, nobody: ask again later."""
+    with locked(run_dir / PIDS_LOCK) as held:
+        names = {name for name, process in processes.items() if held and process.poll() is not None}
+        for name in names:
+            pid_file(run_dir, name).unlink(missing_ok=True)
+    return names
+
+
 def supervise(processes: Processes, run_dir: Path, pause: Callable[[float], None]) -> None:
     """Start each hub that exits again, after RESTART_SECS, until HAProxy exits."""
     restart_at: dict[str, float] = {}
-    while processes["haproxy"].poll() is None:
+    while "haproxy" not in (gone := exited(processes, run_dir)):
         for name, version, port in HUBS:
-            if processes[name].poll() is None:
+            if name not in gone:
                 continue
             if name not in restart_at:
-                pid_file(run_dir, name).unlink(missing_ok=True)
                 restart_at[name] = time.monotonic() + RESTART_SECS
                 code = processes[name].returncode
                 print(f"{name} exited ({code}); starting it again in {RESTART_SECS} s", flush=True)
@@ -269,18 +341,35 @@ def stop_all(processes: Processes, run_dir: Path) -> None:
             pid_file(run_dir, name).unlink(missing_ok=True)
 
 
+def in_use(port: int) -> bool:
+    """Whether a process has *port*, even one that doesn't listen yet: a hub that is loading."""
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            return True
+    # Connections of a process that ended keep its port for a minute. They must not count,
+    # so SO_REUSEADDR. But with it, Linux doesn't count a loading hub either. Such a hub has
+    # no connections, so there we set it only if the port has some.
+    reuse = True
+    if sys.platform == "linux":
+        connections = Path("/proc/net/tcp").read_text()
+        reuse = re.search(rf"^ *\d+: 0100007F:{port:04X} ", connections, re.M) is not None
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
 def refuse_ports_in_use(run_dir: Path) -> None:
-    """Exit if something listens where a hub or HAProxy should.
+    """Exit if something has a port that a hub or HAProxy needs.
 
     A hub left from an earlier run would answer for the new one, which cannot start, and
     HAProxy shares its port with another HAProxy without an error.
     """
-    used = []
-    for port in (*PROXY_PORTS, *(port for _, _, port in HUBS)):
-        with socket.socket() as probe:
-            probe.settimeout(1)
-            if probe.connect_ex(("127.0.0.1", port)) == 0:
-                used.append(str(port))
+    used = [str(port) for port in (*PROXY_PORTS, *(port for _, _, port in HUBS)) if in_use(port)]
     if used:
         raise SystemExit(
             f"Already in use: port {', '.join(used)}. If an earlier run left its hubs "
@@ -292,8 +381,19 @@ def up(run_dir: Path) -> None:
     haproxy = shutil.which("haproxy")
     if haproxy is None:
         raise SystemExit("haproxy is not installed (macOS: brew install haproxy).")
-    refuse_ports_in_use(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    refuse_unsafe(run_dir)
+    with locked(run_dir / UP_LOCK) as held:
+        if not held:
+            raise SystemExit(f"Another `up` runs with {run_dir}. Stop that one first.")
+        refuse_ports_in_use(run_dir)
+        for left in run_dir.glob("*.pid"):  # by an `up` that was killed; its hubs are gone
+            left.unlink()
+        run(haproxy, run_dir)
+
+
+def run(haproxy: str, run_dir: Path) -> None:
+    """Start everything, supervise it, and stop it. The caller holds UP_LOCK."""
     releases = published_releases(run_dir)
     missing = {version for _, version, _ in HUBS} - releases.keys()
     if missing:
@@ -303,16 +403,17 @@ def up(run_dir: Path) -> None:
     processes: Processes = {}
 
     def all_run() -> bool:
-        exited = [name for name, process in processes.items() if process.poll() is not None]
-        if exited:
-            raise SystemExit(f"{', '.join(exited)} exited. See above, or the logs in {run_dir}.")
+        if gone := exited(processes, run_dir):
+            raise SystemExit(
+                f"{', '.join(sorted(gone))} exited. See above, or the logs in {run_dir}."
+            )
         return True
 
     try:
         for name, version, port in HUBS:
             start_hub(processes, name, version, port, run_dir)
         # A stop request waits for a running call, so the timeout is short.
-        with httpx.Client(timeout=5) as client:
+        with http_client(timeout=5) as client:
             for name, version, port in HUBS:
 
                 def answers(version: str = version, port: int = port) -> bool:
@@ -326,7 +427,7 @@ def up(run_dir: Path) -> None:
             processes["haproxy"] = subprocess.Popen(
                 [haproxy, "-db", "-f", "haproxy.cfg"],
                 cwd=HERE,
-                env={**os.environ, "REHEARSAL_RUN_DIR": str(run_dir)},
+                env={**plain_environment(), "REHEARSAL_RUN_DIR": str(run_dir)},
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
             )
@@ -340,10 +441,11 @@ def up(run_dir: Path) -> None:
     except Stopped:
         print("Stopping.")
     finally:
-        # The proxy goes first, so that it reports no hub as failed.
-        proxy = processes.pop("haproxy", None)
-        stop_all({"haproxy": proxy} if proxy is not None else {}, run_dir)
-        stop_all(processes, run_dir)
+        with locked(run_dir / PIDS_LOCK, LOCK_SECS):
+            # The proxy goes first, so that it reports no hub as failed.
+            proxy = processes.pop("haproxy", None)
+            stop_all({"haproxy": proxy} if proxy is not None else {}, run_dir)
+            stop_all(processes, run_dir)
 
 
 # -- check ---------------------------------------------------------------------
@@ -353,23 +455,39 @@ def describe(exc: BaseException) -> str:
     return str(exc).partition("\n")[0] or repr(exc)
 
 
+def require(claim: bool, otherwise: str) -> None:
+    """Not `assert`, which `python -O` removes."""
+    if not claim:
+        raise RuntimeError(otherwise)
+
+
+def served(client: httpx.Client) -> dict[str, int]:
+    """Requests that each hub got through HAProxy. Health checks don't count."""
+    return {name: int(row["stot"]) for name, row in servers(client).items()}
+
+
 def check_routes(client: httpx.Client, releases: dict[str, tuple[str, int]]) -> None:
     # An address of two hubs shows the version of only one of them.
     for _, version, port in HUBS:
         check_version(client, f"http://127.0.0.1:{port}/mcp", version, releases)
     for route, version in ROUTES.items():
+        before = served(client)
         check_version(client, FRONT + route, version, releases)
         release, ahead = releases[version]
         if version not in ("latest", "head"):
-            assert release.split(".")[:2] == version.split("."), f"{route}: Pipecat {release}"
+            require(release.split(".")[:2] == version.split("."), f"{route}: Pipecat {release}")
         hits = call(client, FRONT + route, "search_api", {"query": NEW_IN_1_19})["hits"]
         found = any(NEW_IN_1_19 in json.dumps(hit) for hit in hits)
-        assert found == (version != "1.18"), f"{route}: {NEW_IN_1_19} found: {found}"
+        require(found == (version != "1.18"), f"{route}: {NEW_IN_1_19} found: {found}")
+        # Two versions can be the same release today, so the answers don't show a wrong route.
+        reached = {name for name, count in served(client).items() if count != before[name]}
+        own = {name for name, of, _ in HUBS if of == version}
+        require(bool(reached) and reached <= own, f"{route} reached {sorted(reached)}")
         past = f" and {ahead} commits" if ahead else ""
         print(f"ok  {route} is Pipecat {release}{past}; finds {NEW_IN_1_19}: {found}")
     for path in ("/1.17/mcp", "/mcp", "/", "/1.19/mcp/x"):
         status = client.post(FRONT + path, json={}).status_code
-        assert status == 404, f"{path} gave {status}"
+        require(status == 404, f"{path} gave {status}")
     print("ok  an address that does not exist gets 404")
 
 
@@ -388,15 +506,18 @@ def drained(run_dir: Path, hub: str) -> Iterator[None]:
     set_state(run_dir, hub, "ready")
 
 
-def signal_hub(run_dir: Path, hub: str, sig: signal.Signals) -> int:
+def signal_hub(run_dir: Path, hub: str, sig: signal.Signals, pause: Callable[[float], None]) -> int:
     """Send *sig* to the process of *hub*, and return its id."""
-    pid = running_pid(run_dir, hub)
-    try:
-        if pid is not None:
+    with (
+        contextlib.suppress(ProcessLookupError),
+        locked(run_dir / PIDS_LOCK, LOCK_SECS) as held,
+        locked(run_dir / UP_LOCK) as no_up,  # an `up` that was killed leaves its pid files
+    ):
+        pid = running_pid(run_dir, hub)
+        if held and not no_up and pid is not None:
+            pause(0)
             os.kill(pid, sig)
             return pid
-    except ProcessLookupError:
-        pass
     raise RuntimeError(f"{hub} is not running under `up` with {run_dir}")
 
 
@@ -413,7 +534,7 @@ def check_losing_a_hub(
     stop = threading.Event()
 
     def search() -> None:
-        with httpx.Client(timeout=90) as own:
+        with http_client(timeout=90) as own:
             while not stop.is_set():
                 try:
                     call(own, f"{FRONT}/latest/mcp", "search_api", {"query": "voice activity"})
@@ -421,42 +542,45 @@ def check_losing_a_hub(
                 except Exception as exc:  # anything else than an answer is a failed search
                     results[describe(exc)] += 1
 
-    def lose_the_hub() -> None:
-        stopped = signal_hub(run_dir, hub, signal.SIGTERM if planned else signal.SIGKILL)
-        wait_until(
-            lambda: servers(client)[hub]["status"].startswith("DOWN"), "it to go down", pause, 30
-        )
-        during = results["answered"]
-        wait_until(lambda: results["answered"] >= during + 8, "the other hub to answer", pause)
-        wait_until(
-            lambda: running_pid(run_dir, hub) not in (None, stopped),
-            "the hub to start again",
-            pause,
-        )
-
-    def served() -> dict[str, int]:
-        """Requests that each hub got from clients. Health checks don't count."""
-        figures = servers(client)
-        return {name: int(figures[name]["stot"]) for name in (hub, other)}
-
-    clients = [threading.Thread(target=search) for _ in range(4)]
-    for thread in clients:
-        thread.start()
+    clients: list[threading.Thread] = []
     try:
+        for _ in range(4):
+            thread = threading.Thread(target=search)
+            thread.start()
+            clients.append(thread)
         wait_until(lambda: results["answered"] >= 8, "searches to run", pause)
-        if planned:
-            with drained(run_dir, hub):
+        with contextlib.ExitStack() as service:
+
+            def take_out() -> None:
+                service.enter_context(drained(run_dir, hub))
                 wait_until(
                     lambda: servers(client)[hub]["scur"] == "0", "its searches to end", pause, 30
                 )
-                lose_the_hub()
-        else:
-            lose_the_hub()
+
+            if planned:
+                take_out()
+            stopped = signal_hub(run_dir, hub, signal.SIGTERM if planned else signal.SIGKILL, pause)
+            wait_until(
+                lambda: servers(client)[hub]["status"].startswith("DOWN"),
+                "it to go down",
+                pause,
+                30,
+            )
+            if not planned:
+                take_out()  # so that its replacement cannot answer for the other hub
+            before, during = served(client)[hub], results["answered"]
+            wait_until(lambda: results["answered"] >= during + 8, f"{other} to answer", pause)
+            require(served(client)[hub] == before, f"{hub} got searches while it was out")
+            wait_until(
+                lambda: running_pid(run_dir, hub) not in (None, stopped),
+                "the hub to start again",
+                pause,
+            )
         wait_until(lambda: servers(client)[hub]["status"] == "UP", "the hub to come back", pause)
-        back = served()
+        back = served(client)
         # More than the failures allowed below, so a hub that only fails cannot pass.
         wait_until(
-            lambda: all(count >= back[name] + 8 for name, count in served().items()),
+            lambda: all(served(client)[name] >= back[name] + 8 for name in (hub, other)),
             "searches on both hubs",
             pause,
         )
@@ -468,22 +592,23 @@ def check_losing_a_hub(
     # A killed hub loses the searches it was running: at most one for each client.
     allowed = 0 if planned else len(clients)
     what = "a planned stop of a hub" if planned else "a hub killed"
-    assert sum(failed.values()) <= allowed, f"{what}: failed searches: {failed}"
+    require(sum(failed.values()) <= allowed, f"{what}: failed searches: {failed}")
     print(f"ok  {what} under load: {results['answered']} answered, failed: {failed}")
 
 
 def check(run_dir: Path) -> None:
     if not run_dir.is_dir():
         raise SystemExit(f"{run_dir} does not exist. Run `up` first, with the same --run-dir.")
+    refuse_unsafe(run_dir)
     releases = published_releases(run_dir)
-    with httpx.Client(timeout=90) as client:
+    with http_client(timeout=90) as client:
         try:
             check_routes(client, releases)
             pause = stop_on_signals()  # from here on, a hub can be out of service
             check_losing_a_hub(client, run_dir, pause, planned=True)
             check_losing_a_hub(client, run_dir, pause, planned=False)
             metrics = client.get(f"{STATS}/metrics").text
-            assert "haproxy_server_status" in metrics, "no metrics"
+            require("haproxy_server_status" in metrics, "no metrics")
             print("ok  HAProxy serves metrics for Prometheus")
         except Exception as exc:
             raise SystemExit(f"FAILED  {describe(exc)}") from exc
