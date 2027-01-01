@@ -8,8 +8,9 @@ tags. Fully automated — no manual curation file required.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from pipecat_context_hub.services.ingest.github_ingest import (
@@ -274,9 +275,11 @@ def _is_key_file(path: Path) -> bool:
 
 
 def _find_key_files(
-    example_dir: Path, unlisted: Unlisted | None = None, *, nested: bool = True
+    example_dir: Path, path: str, unlisted: Unlisted | None = None, *, nested: bool = True
 ) -> list[str]:
-    """The notable files of an example, as POSIX paths relative to *example_dir*.
+    """The notable files of an example, as POSIX paths from the repo root.
+
+    *path* is that of *example_dir*, as the entry of the example gives it.
 
     These are the files directly in it. If no Python file is among them and *nested*
     is set, those in its subfolders follow, the shallowest first. Hidden subfolders
@@ -284,7 +287,7 @@ def _find_key_files(
     """
     direct = [p for p in list_dir(example_dir, unlisted) if _is_key_file(p)]
     if not nested or any(p.suffix == ".py" for p in direct):
-        return [p.name for p in direct]
+        return [(PurePosixPath(path) / p.name).as_posix() for p in direct]
 
     found = [
         p.relative_to(example_dir)
@@ -295,7 +298,16 @@ def _find_key_files(
     if any(p.suffix == ".py" for p in visible):
         found = visible
     found.sort(key=lambda p: (len(p.parts), p.as_posix()))
-    return [p.as_posix() for p in found[:_MAX_NESTED_KEY_FILES]]
+    return [(PurePosixPath(path) / p).as_posix() for p in found[:_MAX_NESTED_KEY_FILES]]
+
+
+@dataclass(frozen=True)
+class _Group:
+    """A root-level folder that only holds examples. Its README is read once for all."""
+
+    name: str
+    readme_content: str | None
+    summary: str
 
 
 # ---------------------------------------------------------------------------
@@ -381,9 +393,8 @@ class TaxonomyBuilder:
             root,
             repo=repo,
             commit_sha=commit_sha,
-            nested_key_files=False,
+            is_repo_root=True,
         )
-        entry = entry.model_copy(update={"path": "."})
         self._entries.append(entry)
         return entry
 
@@ -410,15 +421,15 @@ class TaxonomyBuilder:
         """
         if not is_plain_dir(root):
             return []
+        examples = [d for d in _discover_root_level_examples(root, self._unlisted) if d != root]
+        groups = {
+            folder: self._read_group(folder) for folder in {d.parent for d in examples} - {root}
+        }
         entries = [
             self._build_entry_for_example(
-                ex_dir,
-                repo=repo,
-                commit_sha=commit_sha,
-                group=ex_dir.parent if ex_dir.parent != root else None,
+                ex_dir, repo=repo, commit_sha=commit_sha, group=groups.get(ex_dir.parent)
             )
-            for ex_dir in _discover_root_level_examples(root, self._unlisted)
-            if ex_dir != root
+            for ex_dir in examples
         ]
         self._entries.extend(entries)
         return entries
@@ -548,6 +559,7 @@ class TaxonomyBuilder:
     ) -> TaxonomyEntry:
         """Build a TaxonomyEntry for a single foundational example directory."""
         dirname = example_dir.name
+        rel_path = f"examples/foundational/{dirname}"
         example_id = f"foundational-{dirname}"
         foundational_class: str | None = dirname if _FOUNDATIONAL_DIR_RE.match(dirname) else None
 
@@ -571,10 +583,10 @@ class TaxonomyBuilder:
         return TaxonomyEntry(
             example_id=example_id,
             repo=repo,
-            path=f"examples/foundational/{dirname}",
+            path=rel_path,
             foundational_class=foundational_class,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(example_dir, self._unlisted),
+            key_files=_find_key_files(example_dir, rel_path, self._unlisted),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,
@@ -609,7 +621,7 @@ class TaxonomyBuilder:
             path=f"examples/foundational/{py_file.name}",
             foundational_class=foundational_class,
             capabilities=_dedup_tags(tags),
-            key_files=[py_file.name],
+            key_files=[f"examples/foundational/{py_file.name}"],
             summary="",
             readme_content=None,
             commit_sha=commit_sha,
@@ -717,7 +729,7 @@ class TaxonomyBuilder:
             capabilities=_dedup_tags(tags),
             # The subfolders of ``examples/`` are examples of their own.
             key_files=_find_key_files(
-                example_dir, self._unlisted, nested=example_dir != repo_root / "examples"
+                example_dir, rel_path, self._unlisted, nested=rel_path != "examples"
             ),
             summary=summary,
             readme_content=readme_content,
@@ -725,14 +737,20 @@ class TaxonomyBuilder:
             indexed_at=datetime.now(UTC),
         )
 
+    def _read_group(self, folder: Path) -> _Group:
+        readme_path = folder / "README.md"
+        readme = read_file(readme_path, self._unlisted) if is_plain_file(readme_path) else None
+        summary = "" if readme is None else _extract_summary_from_readme(readme)
+        return _Group(folder.name, readme, summary)
+
     def _build_entry_for_example(
         self,
         example_dir: Path,
         *,
         repo: str,
         commit_sha: str | None,
-        group: Path | None = None,
-        nested_key_files: bool = True,
+        group: _Group | None = None,
+        is_repo_root: bool = False,
     ) -> TaxonomyEntry:
         """Build a TaxonomyEntry for an example subdirectory.
 
@@ -743,10 +761,12 @@ class TaxonomyBuilder:
             group: The root-level folder that holds this example and its siblings.
                 Its name gives tags too, and its README stands in for a missing one.
                 That README gives no tags, because it describes the siblings as well.
-            nested_key_files: See ``nested`` of ``_find_key_files``.
+            is_repo_root: The example is the whole repo, so its ``path`` is ``"."``,
+                and its key files are only those directly in it.
         """
         dirname = example_dir.name
         rel_path = f"{group.name}/{dirname}" if group else dirname
+        path = "." if is_repo_root else rel_path
         example_id = f"example-{rel_path.replace('/', '-')}"
 
         tags: list[CapabilityTag] = []
@@ -759,10 +779,9 @@ class TaxonomyBuilder:
             readme_content = read_file(readme_path, self._unlisted)
         if readme_content is not None:
             tags.extend(_infer_tags_from_readme(readme_content))
-        elif group is not None and is_plain_file(group / "README.md"):
-            readme_content = read_file(group / "README.md", self._unlisted)
-        if readme_content is not None:
             summary = _extract_summary_from_readme(readme_content)
+        elif group is not None:
+            readme_content, summary = group.readme_content, group.summary
 
         # Scan Python files (including subdirectories) for code-level tags
         for py_file in _scannable_py_files(example_dir, self._unlisted, recursive=True):
@@ -772,10 +791,10 @@ class TaxonomyBuilder:
         return TaxonomyEntry(
             example_id=example_id,
             repo=repo,
-            path=rel_path,
+            path=path,
             foundational_class=None,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(example_dir, self._unlisted, nested=nested_key_files),
+            key_files=_find_key_files(example_dir, path, self._unlisted, nested=not is_repo_root),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,

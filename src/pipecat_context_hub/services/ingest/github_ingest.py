@@ -495,6 +495,9 @@ def _split_group(folder: Path, code_files: list[Path]) -> list[Path]:
     one example. Hidden subfolders count as neither. If only they hold source code,
     *folder* is one example. A subfolder with only config counts, or its files would
     be in no example.
+
+    This is for repos without ``examples/`` only. Under ``examples/``, every subfolder
+    of a topic is an example, whatever its name (``_discover_under_examples``).
     """
     visible = [
         (name, f.suffix)

@@ -1576,7 +1576,7 @@ class TestGitHubRepoIngester:
         assert "daily" not in inbound["capability_tags"]  # The README of the group says it.
         assert inbound["readme_content"].startswith("# Twilio")
         assert outbound["readme_content"].startswith("# Outbound")
-        assert inbound["key_files"] == ["bot.py"]
+        assert inbound["key_files"] == ["twilio-chatbot/inbound/bot.py"]
         assert records["open-telemetry/arize/bot.py"].metadata["execution_mode"] == "cloud"
         assert records["open-telemetry/jaeger/bot.py"].metadata["execution_mode"] == "local"
 
@@ -1605,7 +1605,7 @@ class TestGitHubRepoIngester:
         client = records["simple-chatbot/client/src/app.ts"].metadata
         assert "openai" in client["capability_tags"]
         assert client["readme_content"].startswith("# Simple")
-        assert client["key_files"] == ["README.md", "server/bot.py"]
+        assert client["key_files"] == ["simple-chatbot/README.md", "simple-chatbot/server/bot.py"]
 
     async def test_a_nul_is_a_space_before_the_code_is_cut(self, tmp_path: Path):
         """Postgres stores a space for it. "def" and a space start a function, "def" and NUL

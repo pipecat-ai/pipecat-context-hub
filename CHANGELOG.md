@@ -28,8 +28,9 @@ This changelog retains repository and Context Hub package history.
   `pnpm-lock.yaml`). They are generated, and with the folders above they would have been more than
   half of the chunks of `pipecat-examples`. A lockfile alone does not make its folder an
   example.
-- **`key_files` names files in subfolders** when an example has no Python file directly in its
-  folder, as paths relative to that folder (`server/bot.py`), at most 20.
+- **`key_files` holds paths from the repo root**, like `path` (`simple-chatbot/server/bot.py`), no
+  longer bare names such as `bot.py`. If an example has no Python file directly in its folder, files
+  in its subfolders are named, at most 20. An index keeps the old names until a `refresh --force`.
 
 ## [0.11.0] - 2026-12-31
 

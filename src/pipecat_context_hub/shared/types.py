@@ -134,9 +134,8 @@ class TaxonomyEntry(BaseModel):
     key_files: list[str] = Field(
         default_factory=list,
         description=(
-            "Primary files in this example, as paths relative to its folder, which is "
-            "a parent folder of `path`. Files in "
-            "subfolders are named only if no Python file is directly in the folder. "
+            "Primary files in this example, as paths from the repo root, like `path`. Files "
+            "in subfolders are named only if no Python file is directly in the example's folder. "
             "get_example returns at most the first 100, in 8,000 "
             "characters counted as escaped in JSON."
         ),
@@ -413,7 +412,10 @@ class ExampleHit(BaseModel):
     # continue to annotate results; None for topic-layout entries.
     foundational_class: str | None = None
     capability_tags: list[str] = Field(default_factory=list)
-    key_files: list[str] = Field(default_factory=list)
+    key_files: list[str] = Field(
+        default_factory=list,
+        description="Primary files in this example, as paths from the repo root, like `path`.",
+    )
     repo: str
     path: str
     commit_sha: str | None = None

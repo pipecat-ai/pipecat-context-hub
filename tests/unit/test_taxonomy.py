@@ -5,9 +5,12 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from pipecat_context_hub.services.ingest import taxonomy
+from pipecat_context_hub.services.ingest.ingest_filters import read_file
 from pipecat_context_hub.services.ingest.taxonomy import (
     _find_key_files,
     TaxonomyBuilder,
@@ -344,8 +347,14 @@ class TestTaxonomyBuilderFoundational:
         entries = builder.build_from_foundational(foundational_dir)
         entry_map = {e.example_id: e for e in entries}
 
-        assert "bot.py" in entry_map["foundational-01-say-one-thing"].key_files
-        assert "README.md" in entry_map["foundational-01-say-one-thing"].key_files
+        assert (
+            "examples/foundational/01-say-one-thing/bot.py"
+            in entry_map["foundational-01-say-one-thing"].key_files
+        )
+        assert (
+            "examples/foundational/01-say-one-thing/README.md"
+            in entry_map["foundational-01-say-one-thing"].key_files
+        )
 
     def test_commit_sha_propagated(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
@@ -455,11 +464,13 @@ class TestTaxonomyBuilderFlatFoundational:
             assert entry.readme_content is None
             assert entry.summary == ""
 
-    def test_key_files_is_filename(self, flat_foundational_dir: Path):
+    def test_key_files_is_the_file(self, flat_foundational_dir: Path):
         builder = TaxonomyBuilder()
         entries = builder.build_from_foundational(flat_foundational_dir)
         entry_map = {e.example_id: e for e in entries}
-        assert entry_map["foundational-01-say-one-thing"].key_files == ["01-say-one-thing.py"]
+        assert entry_map["foundational-01-say-one-thing"].key_files == [
+            "examples/foundational/01-say-one-thing.py"
+        ]
 
     def test_build_from_directory_auto_detects_flat(self, tmp_path: Path):
         """build_from_directory handles flat foundational layout."""
@@ -526,8 +537,8 @@ class TestTaxonomyBuilderExamplesRepo:
         entries = builder.build_from_examples_repo(examples_repo_dir)
         entry_map = {e.example_id: e for e in entries}
 
-        assert "main.py" in entry_map["example-chatbot"].key_files
-        assert "requirements.txt" in entry_map["example-chatbot"].key_files
+        assert "chatbot/main.py" in entry_map["example-chatbot"].key_files
+        assert "chatbot/requirements.txt" in entry_map["example-chatbot"].key_files
 
     def test_empty_dir(self, tmp_path: Path):
         builder = TaxonomyBuilder()
@@ -1217,6 +1228,15 @@ class TestExampleInAGroup:
         for entry in (inbound, outbound):
             assert {t.name for t in entry.capabilities} == {"twilio", "chatbot"}
 
+    def test_the_readme_of_the_group_is_read_once(self, tmp_path: Path):
+        files = {f"group/{i}/bot.py": "x = 1\n" for i in range(3)}
+        with patch.object(taxonomy, "read_file", wraps=read_file) as read:
+            entries = self._entries(tmp_path, {"group/README.md": "# G\n\nAll.\n", **files})
+
+        assert [e.summary for p, e in entries.items() if p != "solo"] == ["All."] * 3
+        readme = tmp_path / "group" / "README.md"
+        assert [c.args[0] for c in read.call_args_list].count(readme) == 1
+
     def test_a_group_without_a_readme(self, tmp_path: Path):
         entries = self._entries(tmp_path, {"moq/agent-server/bot.py": "x = 1\n"})
         entry = entries["moq/agent-server"]
@@ -1232,7 +1252,7 @@ class TestKeyFiles:
 
     def test_direct_python_files_are_enough(self, tmp_path: Path):
         self._lay_out(tmp_path, "b.py", "README.md", "a.py", "app.ts", "sub/c.py")
-        assert _find_key_files(tmp_path) == ["README.md", "a.py", "b.py"]
+        assert _find_key_files(tmp_path, "x/ex") == ["x/ex/README.md", "x/ex/a.py", "x/ex/b.py"]
 
     def test_nested_files_the_shallowest_first(self, tmp_path: Path):
         self._lay_out(
@@ -1247,7 +1267,7 @@ class TestKeyFiles:
             ".claude/h.py",
             "server/venv/v.py",
         )
-        assert _find_key_files(tmp_path) == [
+        assert _find_key_files(tmp_path, ".") == [
             "README.md",
             "client/README.md",
             "server/bot.py",
@@ -1257,18 +1277,18 @@ class TestKeyFiles:
 
     def test_at_most_twenty(self, tmp_path: Path):
         self._lay_out(tmp_path, *(f"a/{i:02}.py" for i in range(30)), "z.txt", "z/0.py")
-        assert _find_key_files(tmp_path) == [f"a/{i:02}.py" for i in range(20)]
+        assert _find_key_files(tmp_path, "ex") == [f"ex/a/{i:02}.py" for i in range(20)]
 
     def test_hidden_files_if_no_other_folder_has_python(self, tmp_path: Path):
         self._lay_out(tmp_path, "README.md", "web/app.ts", ".claude/server/bot.py")
-        assert _find_key_files(tmp_path) == ["README.md", ".claude/server/bot.py"]
+        assert _find_key_files(tmp_path, ".") == ["README.md", ".claude/server/bot.py"]
 
     def test_the_examples_folder_lists_no_files_of_the_examples_in_it(self, tmp_path: Path):
         self._lay_out(tmp_path, "examples/compose.yaml", "examples/README.md", "examples/a/bot.py")
         entries = TaxonomyBuilder().build_from_directory(tmp_path)
         assert {e.path: e.key_files for e in entries} == {
-            "examples": ["README.md"],
-            "examples/a": ["bot.py"],
+            "examples": ["examples/README.md"],
+            "examples/a": ["examples/a/bot.py"],
         }
 
     def test_the_repo_root_lists_only_its_own_files(self, tmp_path: Path):
@@ -1382,7 +1402,7 @@ class TestSymlinkedPythonFiles:
         (entry,) = [e for e in entries if e.example_id == "example-my-example"]
         assert "deepgram" in self._code_tags(entry)
         assert entry.readme_content is None
-        assert entry.key_files == ["bot.py"]
+        assert entry.key_files == [f"{entry.path}/bot.py"]
 
     @pytest.mark.parametrize("layout", ["root", "topic", "foundational"])
     def test_a_symlinked_readme_is_not_read(self, tmp_path: Path, layout: str):
@@ -1411,7 +1431,7 @@ class TestSymlinkedPythonFiles:
         (entry,) = entries
         assert entry.readme_content is None
         assert entry.summary == ""
-        assert "README.md" not in entry.key_files
+        assert not any(name.endswith("README.md") for name in entry.key_files)
 
     def test_a_symlinked_flat_foundational_file_is_skipped(self, tmp_path: Path):
         outside = tmp_path / "outside.py"

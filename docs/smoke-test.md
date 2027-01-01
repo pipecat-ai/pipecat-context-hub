@@ -767,7 +767,7 @@ the indexed pipecat version; re-verify against the current registry if they drif
     Expect hits under `twilio-chatbot/` and `simple-chatbot/`. Both folders were missing from the
     index, as were 24 others of the 41, because no code file sits directly in them.
     `twilio-chatbot/inbound` and `twilio-chatbot/outbound` are examples of their own, and
-    `simple-chatbot` is one: its `key_files` name `server/` files. Then
+    `simple-chatbot` is one: its `key_files` name `simple-chatbot/server/` files. Then
     `search-examples "tracing" --repo pipecat-ai/pipecat-examples --execution-mode local` must
     find examples under `open-telemetry/`, and `p2p-webrtc/voice-agent/bot.py` must be indexed.
     Offline counterparts: `assert_no_example_dir_missed` in `tests/smoke/invariants.py` and
