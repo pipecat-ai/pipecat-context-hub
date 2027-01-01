@@ -49,6 +49,8 @@ Rollover:
 - `/latest` moves only when the new version's first build has passed its checks and been published.
 - If the new version's build fails, the old version stays frozen, `/latest` keeps serving it, the run exits non-zero, and the next run tries again.
 - Freezing is recorded and permanent. Deleting the 1.20 tag doesn't thaw 1.19; only an explicit operator command does.
+- **The release check comes before all other work**, as the first step of every run, and also on its own about every hour. Nothing else is scheduled ahead of it.
+- **A freeze stops the old version at once.** No new build of it starts. A running one stops at its next source, and its unpublished build is dropped. It can't go live even if it has just finished.
 - If the list of releases can't be read, the run changes nothing.
 - A patch for a frozen version gives one new build: the frozen lock with only the Pipecat commit changed. The version stays frozen, and `/latest` doesn't move.
 
@@ -56,9 +58,10 @@ Out of scope: serving several versions, hosting the database, backups, the sched
 
 ## Review Focus
 
-- **The rule that prevents mixed versions** is "check releases, then resolve commits, then check releases again". A release published between the two checks discards the lock. Any path that resolves a branch without both checks is a bug.
+- **The rule that prevents mixed versions** is "check releases, then resolve commits, then check releases again". A release published between the two checks discards the lock. Any path that resolves a branch without both checks is a bug. A third check just before publishing is there to stop the old version at once: a build resolved before the release holds nothing newer.
+- **A freeze must not wait for a running build.** It takes no run lock. It is one short transaction on the version's row, and publishing locks the same row and refuses if the state changed since the run began. So the two can come in any order.
 - **Order of writes.** The freeze is committed before the build starts, and `/latest` moves in the same transaction that publishes the new build.
-- **A run that lost its lock must not write.** Postgres releases an advisory lock when its session ends, for example after a network failure. The freeze, publish and `/latest` writes therefore use the session that holds the lock, so they fail with it.
+- **A run that lost its lock must not write.** Postgres releases an advisory lock when its session ends, for example after a network failure. The publish and `/latest` writes therefore use the session that holds the lock, so they fail with it. A freeze is safe without one.
 - **A versioned build starts empty.** A Postgres `refresh` starts from a copy of the live build and takes back sources that failed (`_settle_sources` in `cli.py`). The builder must use neither, or records from outside the lock could get in.
 - **A connection lost during the publishing commit leaves the outcome unknown.** The run exits 1 and reports that. The next run reads what is live before it decides anything.
 - **Cleanup touches only version addresses.** The same database can hold a `local` index whose `refresh` is running, and its unpublished build must survive. Released cleanup already works on one address at a time.
@@ -88,7 +91,9 @@ Everything is in the `pipecat_hub` schema that hub 0.11.0 creates, in table form
 | Table | Holds |
 |---|---|
 | `chunk_N`, `vec_N`, `post_N`, `readme_N` | The text, vectors, keywords and example READMEs of build number N, which is random. Written once, never changed after publishing, and dropped with the build |
-| `build` | One row for each build: address, format and times. *New:* its name, lock, lock digest, deprecation map, and a report with the check results and a digest of its records |
+| `build` | One row for each build: address, format and times |
+| `locked_build` (*new*) | One row for each versioned build: its name, lock, lock digest, and a report with the check results and a digest of its records |
+| `deprecation_map` (*new*) | The lists of deprecated APIs, each stored once under its own hash. A build's metadata names the one that belongs to it |
 | `metadata` | What `refresh` records about an index, for each build |
 | `live` | One row for each address: its live build and the one before |
 | `version` (*new*) | One row for each version: Pipecat version, `active` or `frozen`, when and by which release it was frozen, `hold`, and when a run last found it up to date |
@@ -99,7 +104,7 @@ Everything is in the `pipecat_hub` schema that hub 0.11.0 creates, in table form
 - A version can have a row here and none in `live`: it is known but has no good build yet.
 - **"Up to date" is not the age of the build.** If no source changed, a run makes no new build. So a run records the time at which it confirmed a version, and monitoring uses that time to notice a schedule that has stopped.
 - A build is named `<pipecat version or head>-<UTC time>-<first 8 characters of the lock digest>`, for people and for the version list.
-- The deprecation map moves from a file into `build`, for `local` too. Today there is one file for each Pipecat commit in the data directory, so `refresh` must run on every machine that serves. This removes that limit. The map takes about 0.6 MB.
+- The deprecation map moves from a file into the database, for `local` too. Today there is one file for each Pipecat commit in the data directory, so `refresh` must run on every machine that serves. This removes that limit. The map takes about 0.6 MB.
 - The clone cache stays on the disk of the machine that builds. A build takes `clones.lock`, as `refresh` does, because both work in the same clones.
 
 ### The lock
@@ -121,7 +126,7 @@ Everything is in the `pipecat_hub` schema that hub 0.11.0 creates, in table form
 
 Commits are full 40-character SHAs. The digest is the SHA-256 of `version`, `pipecat_version` and `sources` in canonical JSON, so an unchanged digest means there is nothing to build.
 
-It is stored in the build's row, and `builds show VERSION --lock` prints it. **The locks are the one thing that can't be made again:** with them, every index can be rebuilt from Git. Plan 5 saves a copy of each outside the database.
+It is stored with the build, and `builds show VERSION --lock` prints it. **The locks are the one thing that can't be made again:** with them, every index can be rebuilt from Git. Plan 5 saves a copy of each outside the database.
 
 ### The build report
 
@@ -157,7 +162,8 @@ The public view of the tables above, made from one consistent read of them. It i
 | Moment | 1.19 | 1.20 | `/latest` |
 |---|---|---|---|
 | Before 1.20 | Active, refreshed every 12 hours | Not in the list; its code is in `/head` | 1.19 |
-| First run after the v1.20.0 tag | Frozen, in a transaction of its own | Building | 1.19 |
+| First check after the v1.20.0 tag, hourly or in a run | Frozen, in a transaction of its own; a running refresh stops and is dropped | Not started, or building in a run | 1.19 |
+| The run that follows | Frozen | Building | 1.19 |
 | The 1.20 build passes | Frozen | Active and live | 1.20, in the same transaction |
 | The 1.20 build fails | Frozen | No build; retried on the next run | 1.19 |
 | A later run | Skipped, whatever changed upstream | Refreshed every 12 hours | 1.20 |
@@ -205,8 +211,8 @@ For up to 12 hours after a release, a new version may carry the previous version
 
 - Add `hosted_sources.toml`: the docs repo with its two branches, and the repos from the architecture page (8 defaults, 4 more from `pipecat-ai`, 4 third-party), each with `may_be_empty` where few or no records are expected.
 - Give `PostgresIndexStore` and `PostgresServingIndex` an address, `local` by default, and the writer a mode that always starts empty and drops an unfinished build. Its `reset` option already does both.
-- Add the new columns and tables. Add the tables to the ownership check that runs before each write (`_UNSAFE_OBJECTS`). An existing 0.11.0 database gets them without a new index, and a 0.11.0 hub can still read its `local` index there.
-- Store the deprecation map with the build, and read it from the build that a tool call uses.
+- Add the new tables. The released ones don't change, because changing them would block searches for a moment. Add the tables to the ownership check that runs before each write (`_UNSAFE_OBJECTS`). An existing 0.11.0 database gets them without a new index, and a 0.11.0 hub can still read its `local` index there.
+- Store the deprecation map in the database, and read the one that belongs to the build that a tool call uses.
 - Let `publish()` take further writes into its transaction, for `/latest` and the version's row, run on a session it is given, and refuse an empty build when asked to.
 - Add an optional clone cache path to `StorageConfig`, defaulting to `data_dir / "repos"`, and use it in both ingesters.
 - Fetch a given commit directly when the clone doesn't have it. `checkout_commit` already checks out one that it has.
@@ -225,7 +231,10 @@ For up to 12 hours after a release, a new version may carry the previous version
 **Goal:** One command, safe to run on a schedule and to interrupt, keeps every version in its right state.
 
 - Write the decision as a pure function: release tags, the current version list, the hosted sources and the time go in; an ordered list of actions with reasons comes out. It does no I/O, so every release pattern is a table row in a test.
-- `builds update` takes one advisory lock for all versions, drops unfinished builds of version addresses, lists the tags, writes any freezes, builds a new version if there is one, then refreshes the active version and `head` when they are due and their lock has changed. One failed build doesn't stop the others; the exit code reports it. `create`, `rollback`, `resume` and `thaw` take the same lock.
+- `builds check` lists the release tags and freezes what has a successor. It builds nothing, takes no run lock, and finishes in seconds, so it can run every hour. `builds update` starts with the same function.
+- A build looks at its version's state before each source and stops if it was frozen. Just before publishing, it lists the tags once more.
+- `/head` isn't paused by a release. If 1.20 and `/head` are both due, 1.20 is built first.
+- `builds update` checks the releases first and freezes what it must, even while another run is busy. Then it takes one advisory lock for all versions, drops unfinished builds of version addresses, and decides. It builds a new version if there is one, then it refreshes the active version and `head` when they are due and their lock has changed. If a release stops a refresh of 1.19, the same run goes on to build 1.20. One failed build doesn't stop the others; the exit code reports it. `create`, `rollback`, `resume` and `thaw` take the same lock.
 - Recheck the tags after resolving a lock. If they changed, start the decision again, once.
 - When two releases appeared since the last run, build the skipped one as of the next one's tag time and freeze it, so that no version is missing.
 - On an empty database, build only the newest version and `head`. Others are added with `builds create`.
@@ -272,6 +281,9 @@ Each of these is a test of its own:
 |---|---|
 | The 1.20 build fails, then succeeds on the next run | 1.19 frozen throughout; `/latest` moves only on success |
 | GitHub is unreachable when tags are listed | Non-zero exit; the database is unchanged |
+| 1.20.0 is tagged while 1.19 is being refreshed, and `builds check` runs | 1.19 is frozen at once; the refresh stops and publishes nothing; its tables are gone after the next run |
+| The same, without a `builds check` in between | The check before publishing finds the release, freezes 1.19 and drops the build |
+| GitHub is unreachable at the check before publishing | Nothing is published; 1.19 keeps its live build and stays active |
 | 1.20.0 is tagged between the two release checks | The 1.19 lock is discarded; 1.19 is frozen without it |
 | The process is killed after the freeze, during the build, or just before publishing | The next run completes the rollover from an empty build; no partial build is visible |
 | The lock's session is cut during a build, and a second run starts | Only the second run publishes |
@@ -342,10 +354,11 @@ A change to the table format needs care: a hub reads only builds of its own form
 
 | Seam | Writer | Reader | Contract |
 |---|---|---|---|
-| `version`, `latest` and `live` | `builds` commands | Plan 3 | Changed only under the lock; a build named in `live` always exists |
+| `version`, `latest` and `live` | `builds` commands | Plan 3 | Changed only under the lock, except for a freeze; a build named in `live` always exists |
 | `versions.json` | One function over those tables | Plans 3, 6 and 7 | Schema 1 above |
 | `chunk_N`, `vec_N`, `post_N`, `readme_N` | Phase 1 builder | Plan 3 | Never changed once published; readable with a read-only role |
 | Address | `PostgresIndexStore` | `PostgresServingIndex`, plan 3 | A version name or `local` |
+| `builds check` | Phase 2 | The rehearsal, plans 4 and 5 | Hourly. Never waits for a build. Exit 0: checked, with or without a freeze. 1: the tags couldn't be read |
 | `builds update` | Phase 2 | The rehearsal, plans 4 and 5 | Safe to repeat or kill. Exit 0: all good or nothing to do. 1: a build or lookup failed, and what was live still is. 75: another run holds the lock |
 | Clone cache path | Phase 1, `StorageConfig` | Both ingesters | Defaults to today's location |
 | Repo list | `hosted_sources.toml` | Builder only | Never merged with user settings |
@@ -358,7 +371,9 @@ graph TD
     T -->|failed| X[Exit 1, change nothing]
     T --> D[Decide actions]
     D --> F[Commit freezes]
-    F --> R[Resolve lock]
+    F --> W{Something to build?}
+    W -->|no| Z[Exit 0]
+    W -->|yes| R[Resolve lock]
     R --> C{Tags unchanged?}
     C -->|no, once| D
     C -->|yes| L{Lock changed?}
@@ -366,7 +381,9 @@ graph TD
     L -->|yes| B[Build in new tables]
     B --> K{Checks pass?}
     K -->|no| E[Keep the live build, exit 1 at the end]
-    K -->|yes| P[Publish in one transaction: new build, and latest if newest]
+    K -->|yes| G{Same releases, and not frozen meanwhile?}
+    G -->|no| H[Drop the build]
+    G -->|yes| P[Publish in one transaction: new build, and latest if newest]
 ```
 
 ## Acceptance Criteria
@@ -392,6 +409,8 @@ From Dr Varun, 2027-01-01:
 
 4. A rehearsal without Docker comes before plan 4. It serves 1.18 and 1.19 at the same time and refreshes only 1.19 and `/head`.
 5. The 1.18 in the shared database is built from Git. Dr Varun's backup of a local 1.18 index is used only to test routing and compare results, because it holds other repos and predates 0.11.0.
+
+6. The release check runs ahead of all other scheduled work, and a new release stops the old version's refreshes at once. Running the check every hour is Claude's proposal.
 
 Still open: whether the public launch includes 1.18.
 
