@@ -1,0 +1,4 @@
+# Address       Backend in haproxy.cfg
+/1.18/mcp       hub_1_18
+/1.19/mcp       hub_1_19
+/latest/mcp     hub_1_19
