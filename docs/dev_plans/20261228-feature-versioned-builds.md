@@ -1,6 +1,6 @@
 # Task: Versioned builds and release rollover
 
-**Status**: Planned (in review; storage parts checked against 0.11.0; nothing is built)
+**Status**: Phase 1 approved by Dr Varun on 2027-01-01; nothing is merged yet
 **Component**: ingest, index, new `builds` package
 **Plan format**: 2
 **Assigned to**: vr000m
@@ -91,12 +91,13 @@ Everything is in the `pipecat_hub` schema that hub 0.11.0 creates, in table form
 | `build` | One row for each build: address, format and times. *New:* its name, lock, lock digest, deprecation map, and a report with the check results and a digest of its records |
 | `metadata` | What `refresh` records about an index, for each build |
 | `live` | One row for each address: its live build and the one before |
-| `version` (*new*) | One row for each version: Pipecat version, `active` or `frozen`, when and by which release it was frozen, and `hold` |
+| `version` (*new*) | One row for each version: Pipecat version, `active` or `frozen`, when and by which release it was frozen, `hold`, and when a run last found it up to date |
 | `latest` (*new*) | One row: the version that `/latest` serves |
 
 - **The address of a build is its version name**: `1.19`, `1.20` or `head`. A local hub's address stays `local`, so both can share a database.
 - **So what is frozen?** The version's row says `frozen`, and nothing moves its `live` row to a newer refresh again. The four tables it points to hold Pipecat, the docs and all the other repos together, so they freeze as one.
 - A version can have a row here and none in `live`: it is known but has no good build yet.
+- **"Up to date" is not the age of the build.** If no source changed, a run makes no new build. So a run records the time at which it confirmed a version, and monitoring uses that time to notice a schedule that has stopped.
 - A build is named `<pipecat version or head>-<UTC time>-<first 8 characters of the lock digest>`, for people and for the version list.
 - The deprecation map moves from a file into `build`, for `local` too. Today there is one file for each Pipecat commit in the data directory, so `refresh` must run on every machine that serves. This removes that limit. The map takes about 0.6 MB.
 - The clone cache stays on the disk of the machine that builds. A build takes `clones.lock`, as `refresh` does, because both work in the same clones.
@@ -172,8 +173,13 @@ The public view of the tables above, made from one consistent read of them. It i
 |---|---|
 | Deciding what to freeze, build or skip; making, checking and publishing builds in Postgres; the version list; rollback; the rollover tests | 2 (this one) |
 | Serving many addresses from one hub, resolving `/latest`, hiding the database host that `get_hub_status` shows today, answering for unknown versions, replacing the "run refresh" age notice, which would otherwise appear in every answer from a frozen version after 7 days | 3 |
-| Running the refresh container locally | 4 |
-| The schedule, the hosted database with its backups and read-only role, copies of the locks, an alert when a run fails or a new release has no build after two runs | 5 |
+| The rehearsal without Docker: HAProxy, two hubs, one Postgres, and a scheduled `builds update` | Local rehearsal, before plan 4 |
+| The same parts as containers | 4 |
+| The schedule on AWS, the hosted database with its backups and read-only role, copies of the locks, an alert when a run fails or a new release has no build after two runs | 5 |
+
+**The local rehearsal follows each phase of this plan.** Before Phase 1, HAProxy can route `/1.18` and `/1.19` to two hubs with an index each. After Phase 1, both versions come from one database. After Phase 2, a scheduler runs `builds update`, and a simulated 1.20 release shows the handover. Until plan 3, a hub still answers for one version. The schedule calls one command and decides nothing itself, so the same command later runs as a Kubernetes job.
+
+**How a run notices 1.20.** It looks at Pipecat's release tags, not at what `/latest` points to. `/latest` is the result of a run, so it can't announce a release.
 
 ### Source branches
 
@@ -204,7 +210,7 @@ For up to 12 hours after a release, a new version may carry the previous version
 - Let `publish()` take further writes into its transaction, for `/latest` and the version's row, run on a session it is given, and refuse an empty build when asked to.
 - Add an optional clone cache path to `StorageConfig`, defaulting to `data_dir / "repos"`, and use it in both ingesters.
 - Fetch a given commit directly when the clone doesn't have it. `checkout_commit` already checks out one that it has.
-- Resolve a lock from branches and tags. With `--as-of TIME`, ignore later tags and take each branch's last first-parent commit before that time. With `--lock FILE`, use the file.
+- Resolve a lock from branches and tags. `builds create` for a version that already has a successor resolves it as of the successor's tag and stores it as frozen, so 1.18 is never refreshed. `--docs-commit` overrides the docs commit. With `--as-of TIME`, ignore later tags and take each branch's last first-parent commit before that time. With `--lock FILE`, use the file.
 - Read the docs with `git show <commit>:llms-full.txt`, apply the crawler's size limit, and pass the text to `DocsCrawler.ingest(prefetched_text=…)`. It reports text without any page as an error, which fails the build.
 - Write a builder that composes the existing ingesters over an empty index. Don't call `refresh`: most of its code handles changes to an existing index. Move two things into helpers that both use, so they can't drift: deciding which Pipecat release the checkout is, which now labels every source record, and the metadata stamped for it.
 - Run the checks below on the unpublished build, store the report, then publish.
@@ -292,7 +298,7 @@ To show that these tests can fail, one more test removes the freeze step and exp
 
 **The 1.18 docs commit is `238861c` (2026-12-07).** The branch history doesn't show when `production` moved, and in December 1.19 docs were merged into `main` before the release, so the tag time alone would pick the wrong commit. The replay therefore takes `--docs-commit` for 1.18. This commit comes from Dr Varun's local index, last refreshed on 2026-12-12 with Pipecat 1.18.0: the hash it stored for the live docs matches that commit's `llms-full.txt` byte for byte, and its docs records don't mention 1.19.0. Releases from 1.20 on don't have this problem.
 
-The result is also a real, frozen 1.18 build, so `/1.18` can be served at little extra cost if it's wanted.
+The result is also a real, frozen 1.18 build. The rehearsal serves it next to 1.19.
 
 ### 3. The real 1.20
 
@@ -340,7 +346,7 @@ A change to the table format needs care: a hub reads only builds of its own form
 | `versions.json` | One function over those tables | Plans 3, 6 and 7 | Schema 1 above |
 | `chunk_N`, `vec_N`, `post_N`, `readme_N` | Phase 1 builder | Plan 3 | Never changed once published; readable with a read-only role |
 | Address | `PostgresIndexStore` | `PostgresServingIndex`, plan 3 | A version name or `local` |
-| `builds update` | Phase 2 | Plans 4 and 5 | Safe to repeat or kill. Exit 0: all good or nothing to do. 1: a build or lookup failed, and what was live still is. 75: another run holds the lock |
+| `builds update` | Phase 2 | The rehearsal, plans 4 and 5 | Safe to repeat or kill. Exit 0: all good or nothing to do. 1: a build or lookup failed, and what was live still is. 75: another run holds the lock |
 | Clone cache path | Phase 1, `StorageConfig` | Both ingesters | Defaults to today's location |
 | Repo list | `hosted_sources.toml` | Builder only | Never merged with user settings |
 
@@ -382,7 +388,12 @@ From Dr Varun, 2026-12-28:
 2. A release freezes everything in the older version together: Pipecat, the docs and all the other repos, as they were at that time. Docs corrections don't thaw it.
 3. The hubs share one external database instead of each holding files. Postgres with pgvector came first, as an option chosen by an environment variable. It was released in 0.11.0 on 2026-12-31, and this plan builds on it.
 
-Still open: whether to publish 1.18 at launch, given that the replay produces it anyway. This plan leaves it out until someone asks.
+From Dr Varun, 2027-01-01:
+
+4. A rehearsal without Docker comes before plan 4. It serves 1.18 and 1.19 at the same time and refreshes only 1.19 and `/head`.
+5. The 1.18 in the shared database is built from Git. Dr Varun's backup of a local 1.18 index is used only to test routing and compare results, because it holds other repos and predates 0.11.0.
+
+Still open: whether the public launch includes 1.18.
 
 ## Progress
 
