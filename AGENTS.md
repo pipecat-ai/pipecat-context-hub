@@ -301,7 +301,7 @@ scripts/                      # Not packaged; scripts run by `just` recipes and 
 ├── curate_repo_catalog.py    # `just catalog-curate`: report-only curation (file counts, code-search vendor candidates)
 └── catalog_script_common.py  # shared by both: catalog loading, GitHub headers, validated_body (the one response validator)
 
-rehearsal/                    # Not packaged; the global hub's first hop on one machine: HAProxy (haproxy.cfg, versions.map) in front of several hubs, started and tested by rehearse.py
+rehearsal/                    # Not packaged; several hubs on one machine behind HAProxy (haproxy.cfg, versions.map), started and tested by rehearse.py
 
 .claude/skills/context-hub-session-audit/SKILL.md   # agent front end for `audit`: share-or-discard flow, organizer judgment rubric
 
