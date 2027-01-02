@@ -186,27 +186,27 @@ def is_storybook_file(path: Path) -> bool:
 # The suffixes of config and data, which hold no program.
 DATA_SUFFIXES: frozenset[str] = frozenset({".json", ".yaml", ".yml", ".toml"})
 
-# By stem, because a tool can write its lockfile with another suffix (``conda-lock --lockfile``).
+# By form, not by exact name: a tool can put a branch, project, platform or environment into the
+# name, and write another suffix (``conda-lock --lockfile``). Another ``*.lock.*`` can be config.
 # ``uv.lock`` or ``yarn.lock`` is never a candidate: its suffix does not count as code.
-_LOCKFILE_STEMS: frozenset[str] = frozenset(
-    {
-        "package-lock",
-        "npm-shrinkwrap",
-        "pnpm-lock",
-        "shrinkwrap",  # pnpm before version 3
-        "conda-lock",
-        "packages.lock",  # NuGet
-    }
+_LOCKFILE_RE = re.compile(
+    rf"""
+    (?: package-lock | npm-shrinkwrap
+      | shrinkwrap                      # pnpm before version 3
+      | pnpm-lock (?: \..+ )?           # one for each git branch: gitBranchLockfile
+      | packages (?: \..+ )? \.lock     # NuGet, also one for each project
+      | (?: .+\. )? conda-lock
+      | conda-[^.]+ \.lock              # conda-lock, rendered for one platform
+    ) (?: {"|".join(re.escape(suffix) for suffix in sorted(DATA_SUFFIXES))} )
+    | pylock (?: \.[^.]+ )? \.toml      # PEP 751: a name without a dot
+    """,
+    re.VERBOSE,
 )
-# PEP 751: ``pylock.toml``, or ``pylock.<name>.toml`` with no other dot.
-_PYLOCK_RE = re.compile(r"pylock(\.[^.]+)?\.toml")
 
 
 def is_lockfile(path: Path) -> bool:
     """True for a dependency lockfile: generated, and as long as hundreds of chunks."""
-    return (path.stem in _LOCKFILE_STEMS and path.suffix in DATA_SUFFIXES) or _PYLOCK_RE.fullmatch(
-        path.name
-    ) is not None
+    return _LOCKFILE_RE.fullmatch(path.name) is not None
 
 
 def hash_source(text: str) -> str:

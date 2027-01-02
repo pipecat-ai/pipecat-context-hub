@@ -17,7 +17,10 @@ import pytest
 from git import Repo as GitRepo
 
 from pipecat_context_hub.services.ingest import ingest_filters
-from pipecat_context_hub.services.ingest.github_ingest import GitHubRepoIngester
+from pipecat_context_hub.services.ingest.github_ingest import (
+    _CODE_EXTENSIONS,
+    GitHubRepoIngester,
+)
 from pipecat_context_hub.services.ingest.ingest_filters import (
     DATA_SUFFIXES,
     Unlisted,
@@ -44,32 +47,55 @@ class TestHashSource:
         assert hash_source("export const x = 1;\n") != hash_source("export const x = 2;\n")
 
 
+# The stems of lockfiles: fixed ones, and forms with a variable part, which can contain a dot or not.
+_FIXED_LOCKS = ["package-lock", "npm-shrinkwrap", "shrinkwrap", "pnpm-lock", "packages.lock"]
+_FIXED_LOCKS += ["conda-lock", "pylock"]
+_DOTTED_FORMS = ["pnpm-lock.{}", "packages.{}.lock", "{}.conda-lock"]
+_UNDOTTED_FORMS = ["conda-{}.lock", "pylock.{}"]
+_UNDOTTED_PARTS = ["dev", "linux-64", "My_App"]
+_DOTTED_PARTS = ["a.b", "release.1.0"]
+_LOCKS = {
+    *_FIXED_LOCKS,
+    *(form.format(part) for form in _DOTTED_FORMS for part in _UNDOTTED_PARTS + _DOTTED_PARTS),
+    *(form.format(part) for form in _UNDOTTED_FORMS for part in _UNDOTTED_PARTS),
+}
+_NO_LOCKS = {
+    *(form.format("") for form in _DOTTED_FORMS + _UNDOTTED_FORMS),
+    *(form.format(part) for form in _UNDOTTED_FORMS for part in _DOTTED_PARTS),
+    *(f"my-{stem}" for stem in _FIXED_LOCKS),
+    *(f"{stem}-notes" for stem in _FIXED_LOCKS),
+    *("package-lock.foo", "npm-shrinkwrap.foo", "shrinkwrap.foo", "conda-lock.foo"),
+    *("lock", "package", "packages", "packages.foo", "pylocks", "conda", "conda-env"),
+    *("versions.lock", "my-package-lock-notes", "my-conda-linux-64.lock", "Package-Lock"),
+}
+
+
 class TestIsLockfile:
-    STEMS = ("package-lock", "npm-shrinkwrap", "pnpm-lock", "shrinkwrap", "conda-lock")
-
-    @pytest.mark.parametrize("suffix", sorted(DATA_SUFFIXES))
-    @pytest.mark.parametrize("stem", [*STEMS, "packages.lock"])
-    def test_every_stem_with_every_data_suffix(self, stem: str, suffix: str):
-        assert is_lockfile(Path(stem + suffix))
-        assert not is_lockfile(Path(f"my-{stem}{suffix}"))
-        assert not is_lockfile(Path(f"{stem}-notes{suffix}"))
-
-    @pytest.mark.parametrize("suffix", [".py", ".js", ".ts", ".jsx", ".tsx", ""])
-    @pytest.mark.parametrize("stem", [*STEMS, "packages.lock", "pylock"])
-    def test_source_code_is_no_lockfile(self, stem: str, suffix: str):
-        assert not is_lockfile(Path(stem + suffix))
-
-    @pytest.mark.parametrize("name", ["pylock.toml", "pylock.dev.toml"])
-    def test_pep_751(self, name: str):
-        assert is_lockfile(Path(name))
+    @pytest.mark.parametrize("suffix", [*sorted(_CODE_EXTENSIONS), ".lock", ".JSON", ""])
+    @pytest.mark.parametrize("stem", sorted(_LOCKS | _NO_LOCKS))
+    def test_every_form_with_every_suffix(self, stem: str, suffix: str):
+        suffixes = {".toml"} if stem.startswith("pylock") else DATA_SUFFIXES
+        expected = stem in _LOCKS and suffix in suffixes
+        assert is_lockfile(Path("env", stem + suffix)) is expected
 
     @pytest.mark.parametrize(
-        "name",
-        ["lock.json", "package.json", "packages.json", "pylock.a.b.toml", "pylocks.toml"]
-        + ["pylock.json", "my-package-lock-notes.yaml"],
+        ("name", "expected"),
+        [
+            ("pnpm-lock.feature-x.yaml", True),
+            ("packages.My.App.lock.json", True),
+            ("superlock.conda-lock.yml", True),
+            ("conda-linux-64.lock.yml", True),
+            ("pylock.dev.toml", True),
+            ("pylock.a.b.toml", False),
+            ("pnpm-lock..yaml", False),
+            ("packages..lock.json", False),
+            ("conda-.lock.yml", False),
+            (".conda-lock.yml", False),
+            ("versions.lock.json", False),
+        ],
     )
-    def test_other_names(self, name: str):
-        assert not is_lockfile(Path(name))
+    def test_names_written_out(self, name: str, expected: bool):
+        assert is_lockfile(Path(name)) is expected
 
 
 class TestIsStorybookFile:

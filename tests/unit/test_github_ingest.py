@@ -740,7 +740,12 @@ class TestExampleCodeFiles:
         assert "button.stories.tsx" not in names
         assert "index.stories.ts" not in names
 
-    @pytest.mark.parametrize("lockfile", ["conda-lock.yaml", "pylock.toml", "packages.lock.json"])
+    @pytest.mark.parametrize(
+        "lockfile",
+        ["conda-lock.yaml", "pylock.toml", "packages.lock.json"]
+        + ["pnpm-lock.feature-x.yaml", "packages.My.App.lock.json"]
+        + ["superlock.conda-lock.yml", "conda-linux-64.lock.yml"],
+    )
     def test_a_lockfile_does_not_displace_the_source_code(self, tmp_path: Path, lockfile: str):
         for path in (f"env/{lockfile}", "src/pkg/bot.py"):
             (tmp_path / path).parent.mkdir(parents=True)

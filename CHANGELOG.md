@@ -13,8 +13,9 @@ This changelog retains repository and Context Hub package history.
 ## [Unreleased]
 
 ### Changed
-- **Lockfiles are no longer indexed as examples** (`package-lock`, `npm-shrinkwrap`, `pnpm-lock`,
-  `shrinkwrap`, `conda-lock` and `packages.lock` with the suffix `.json`, `.yaml`, `.yml` or
+- **Lockfiles are no longer indexed as examples** (`package-lock`, `npm-shrinkwrap`, `shrinkwrap`,
+  `pnpm-lock`, `pnpm-lock.<branch>`, `packages.lock`, `packages.<project>.lock`, `conda-lock`,
+  `<name>.conda-lock` and `conda-<platform>.lock` with the suffix `.json`, `.yaml`, `.yml` or
   `.toml`, and `pylock.toml`, `pylock.<name>.toml`). They are generated, and with the folders below
   they would have been more than half of the chunks of `pipecat-examples`. A lockfile alone does not
   make its folder an example.
