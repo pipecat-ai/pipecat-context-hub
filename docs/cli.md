@@ -275,8 +275,9 @@ PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that ve
   nothing, and `refresh` refuses to run where `PIPECAT_HUB_INDEX_VERSION` names a version.
   `builds fetch-models` downloads the two models if they are missing. It needs no database.
 - **A build that fails is not published**, and the one that was live stays live. Any file that
-  cannot be read fails it, and so does a check: a repo without records, a search that finds
-  nothing, or less than 80% of the records from before (`--accept-shrink` allows that).
+  cannot be read fails it, and so does a check: a repo without records (unless
+  `data/hosted_sources.toml` marks it `may_be_empty`), a search that finds nothing, or less than
+  80% of the records from before (`--accept-shrink` allows that).
 - **Each build has a lock**, which lists its commits. `builds show 1.19 --lock` prints it, and
   `builds create --lock FILE` makes the same index again. Every lock, a stored one too, may name
   only the sources in that fixed list, and the commit of Pipecat has to be the one of its release tag. A commit of
@@ -299,7 +300,8 @@ PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that ve
   does not, so a version that was only built that way counts from when its build went live.
   `status` shows both in `index_version` and `index_version_checked_at`.
 - **Nothing is scheduled yet.** A version freezes when `builds create` is run for it after the
-  next release.
+  next release, also if that run then fails or finds a build
+  of another machine running. A run that is refused because of one in the same data directory freezes nothing.
 - **Exit codes:** 0 published or up to date, 1 a lock that may not be built or a failed build, 2
   the database cannot be used, 75 another build or `refresh` is running. If the connection is lost
   while a build is published, the code is 2 too, and the build may be live: look with `builds show`

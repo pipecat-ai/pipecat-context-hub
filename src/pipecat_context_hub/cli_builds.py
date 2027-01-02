@@ -171,7 +171,7 @@ def create_command(
         from pipecat_context_hub.builds.resolve import ResolveError
         from pipecat_context_hub.services.index.postgres_versions import VersionChangedError
 
-        _require_free_disk(config.storage.data_dir)
+        _require_free_disk(config.storage.data_dir, command="builds create")
         _acquire_refresh_lock_or_exit(config.storage.data_dir, logger, index_in_data_dir=False)
         try:
             _create(config, name, as_of, docs_commit, lock_file, force, accept_shrink, dry_run)
@@ -227,6 +227,7 @@ def _create(
     # Nothing is written through this one before there is a store: it makes the clones.
     cloner = GitHubRepoIngester(config, EmbeddingIndexWriter(None, embedding))
     resolver = Resolver(sources, cloner)
+    ended: str | None = None
     try:
         chosen = choose_lock(
             name,
@@ -238,20 +239,31 @@ def _create(
             as_of=as_of,
             docs_commit=docs_commit,
         )
+        ended = chosen.superseded_by
     except (LockError, ResolveError):
         # If a release has ended the version, that holds all the same. Not looked at for a lock
         # from a file, which says nothing about it, or for an earlier time.
         if known is not None and given is None and as_of is None and not dry_run:
             with contextlib.suppress(ResolveError):  # the first error is the one to report
-                if (ended := resolver.superseded_by(name)) is not None:
-                    freeze(config.storage, {name: ended})
+                ended = resolver.superseded_by(name)
         raise
+    finally:
+        # Now, because what follows can fail or find another build running, and the version
+        # would stay active. One without a row gets its state when its build starts.
+        if known is not None and ended is not None and not dry_run:
+            freeze(config.storage, {name: ended})
     lock, superseded_by, compared = chosen.lock, chosen.superseded_by, chosen.compared
     if dry_run:
         echo_json(lock.to_json())
         return
-    if not force and live is not None and live.readable and live.lock_digest == lock.digest:
-        confirm_up_to_date(config.storage, name, superseded_by, compared=compared)
+    if (
+        not force
+        and known is not None
+        and live is not None
+        and live.readable
+        and live.lock_digest == lock.digest
+    ):
+        confirm_up_to_date(config.storage, known, compared=compared)
         echo(f"{name} is up to date: {live.name}")
         return
 

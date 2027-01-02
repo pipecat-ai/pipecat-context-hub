@@ -361,8 +361,10 @@ def _min_free_bytes(env: dict[str, str] | None = None) -> int:
         return default
 
 
-def _require_free_disk(data_dir: Path, *, min_free: int | None = None) -> None:
-    """Abort `refresh` before it writes anything if the volume is nearly full."""
+def _require_free_disk(
+    data_dir: Path, *, min_free: int | None = None, command: str = "refresh"
+) -> None:
+    """Abort *command* before it writes anything if the volume is nearly full."""
     required = _min_free_bytes() if min_free is None else min_free
     if required <= 0:
         return
@@ -375,8 +377,8 @@ def _require_free_disk(data_dir: Path, *, min_free: int | None = None) -> None:
         return  # can't tell; never block a refresh on a failed probe
     if free < required:
         raise click.ClickException(
-            f"Refusing to refresh: only {free / 1024**3:.1f} GB free on the volume holding "
-            f"{shown_path(data_dir)} (need {required / 1024**3:.1f} GB). Free up space, or set "
+            f"Refusing to run `{command}`: only {free / 1024**3:.1f} GB free on the volume "
+            f"holding {shown_path(data_dir)} (need {required / 1024**3:.1f} GB). Free up space, or set "
             f"{_MIN_FREE_GB_ENV}=0 to skip this check."
         )
 
@@ -406,9 +408,9 @@ def _acquire_refresh_lock_or_exit(
 ) -> None:
     """Take the exclusive locks of a refresh, released when the click command ends.
 
-    Every refresh on a data dir works in the same repo clones, so each takes the
-    clones lock. One that also rewrites the index there takes the refresh lock,
-    which makes its readers wait: two of them would interleave writes to the same
+    Every refresh on a data dir works in the same repo clones, and so does `builds
+    create`, so each takes the clones lock. One that also rewrites the index there
+    takes the refresh lock, which makes its readers wait: two of them would interleave writes to the same
     Chroma HNSW files. *index_in_data_dir* is False with Postgres storage: such a
     refresh leaves an index in the data dir alone, and must not stop its readers.
     A live `serve` is only warned about, never refused: it is a
@@ -419,7 +421,7 @@ def _acquire_refresh_lock_or_exit(
         clones.acquire()
     except IndexLockedError as exc:
         raise _RefreshLockBusy(
-            f"Another `refresh` is already running on {shown_path(data_dir)}. "
+            f"Another `refresh` or `builds create` is already running on {shown_path(data_dir)}. "
             "Wait for it to finish; both would work in the same repo clones."
         ) from exc
     click.get_current_context().call_on_close(clones.release)

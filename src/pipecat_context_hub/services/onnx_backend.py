@@ -426,7 +426,8 @@ class OnnxCrossEncoder:
 def ensure_downloaded(model_name: str) -> None:
     """Pre-download every file the backend needs for ``model_name``.
 
-    Called by the commands that download (``shared/model_loading.py``), so a
+    Called by the commands that download (``download_models`` in
+    ``services/embedding.py``, through ``EmbeddingService.ensure_model``), so a
     first run fails there with a clear error rather than mid-query under
     ``HF_HUB_OFFLINE=1``.
     """

@@ -163,17 +163,49 @@ def _register(conn: _Conn, name: str, pipecat_version: str, superseded_by: str |
     return str(row[0])
 
 
-def confirm_up_to_date(
-    storage: StorageConfig, name: str, superseded_by: str | None, *, compared: bool
+def _refuse_change_since(
+    conn: _Conn, name: str, read: VersionRow | None, *, may_be_frozen: bool
 ) -> None:
-    """Record that the live build of the version *name* is what this run would build. Only if it
-    was *compared* with the newest commits of its sources is it up to date as of now."""
+    """Lock the row of the version *name* and refuse if it is not as in *read*, apart from a
+    freeze if *may_be_frozen*."""
+    row = conn.execute(
+        "SELECT state FROM pipecat_hub.version WHERE name = %s FOR UPDATE", (name,)
+    ).fetchone()
+    if row is None:
+        return  # no code deletes one, so there was none before either
+    # A statement of its own: one that waited for the lock would still see the build from before.
+    found = conn.execute(
+        "SELECT k.name FROM pipecat_hub.live l"
+        " JOIN pipecat_hub.locked_build k ON k.build = l.build WHERE l.address = %s",
+        (name,),
+    ).fetchone()
+    state, build = row[0], None if found is None else found[0]
+    live = None if read is None else read.live
+    if build != (None if live is None else live.name):
+        what = f"got the build {build}"
+    elif state != (ACTIVE if read is None else read.state) and not (
+        state == FROZEN and may_be_frozen
+    ):
+        what = f"became {state}"
+    else:
+        return
+    raise VersionChangedError(
+        f"{name} {what} after this run had looked at it, so nothing is built. Run the command again"
+    )
+
+
+def confirm_up_to_date(storage: StorageConfig, read: VersionRow, *, compared: bool) -> None:
+    """Record that the live build of *read* is what this run would build. Only if it was
+    *compared* with the newest commits of its sources is it up to date as of now.
+
+    :class:`VersionChangedError` if the version has another build by now.
+    """
     with _writing(storage) as conn:
         assert conn is not None  # nosec B101 - it has a live build
-        _register(conn, name, "", superseded_by)
+        _refuse_change_since(conn, read.name, read, may_be_frozen=True)
         if compared:
             conn.execute(
-                "UPDATE pipecat_hub.version SET checked_at = now() WHERE name = %s", (name,)
+                "UPDATE pipecat_hub.version SET checked_at = now() WHERE name = %s", (read.name,)
             )
 
 
@@ -217,7 +249,7 @@ class VersionIndexStore(PostgresIndexStore):
         super().__init__(storage, reset=True, address=name)
         try:
             with self._using() as conn, conn.transaction():
-                self._refuse_change_since(conn, read, superseded_by)
+                _refuse_change_since(conn, name, read, may_be_frozen=superseded_by is not None)
                 #: The state that the version has when the build starts.
                 self.state = _register(conn, name, pipecat_version, superseded_by)
         except BaseException:
@@ -225,33 +257,6 @@ class VersionIndexStore(PostgresIndexStore):
                 self.drop()
             self.close()
             raise
-
-    def _refuse_change_since(
-        self, conn: _Conn, read: VersionRow | None, superseded_by: str | None
-    ) -> None:
-        row = conn.execute(
-            "SELECT v.state, k.name FROM pipecat_hub.version v"
-            " LEFT JOIN pipecat_hub.live l ON l.address = v.name"
-            " LEFT JOIN pipecat_hub.locked_build k ON k.build = l.build"
-            " WHERE v.name = %s FOR UPDATE OF v",
-            (self._address,),
-        ).fetchone()
-        if row is None:
-            return  # no code deletes one, so there was none before either
-        state, build = row
-        live = None if read is None else read.live
-        if build != (None if live is None else live.name):
-            what = f"got the build {build}"
-        elif state != (ACTIVE if read is None else read.state) and not (
-            state == FROZEN and superseded_by is not None
-        ):
-            what = f"became {state}"
-        else:
-            return
-        raise VersionChangedError(
-            f"{self._address} {what} after this run had looked at it, so nothing is built. Run "
-            "the command again"
-        )
 
     def served_version(self) -> ServedVersion:
         """The version that is being built, as it is if the build goes live now."""

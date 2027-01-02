@@ -41,6 +41,9 @@ in one transaction, so a reader never observes a partially-updated related-key
 set — e.g. a new `indexed_framework_version` can never be paired with a stale
 `indexed_framework_commits_ahead` from a previous refresh.
 
+`builds create` writes the same keys into each version's build in Postgres, before it publishes
+that build. `last_refresh_at` is then the time of the build.
+
 ## Contracted keys
 
 | Key | Meaning |
@@ -100,7 +103,7 @@ key's meaning changes; adding a key is backwards compatible and does not bump it
 Treat a value **higher** than you understand as "unknown" and stay silent rather
 than guessing.
 
-The keys are written on refresh, so an index built by an older hub simply lacks
+The keys are written on refresh and by `builds create`, so an index built by an older hub simply lacks
 the newer ones. `last_refresh_at` and `repo:*:commit_sha` predate the contract
 and are present on essentially every index in the wild, so a staleness check
 works immediately; version comparison starts working after the next refresh.

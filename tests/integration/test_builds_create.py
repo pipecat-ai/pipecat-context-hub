@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -39,6 +43,7 @@ from pipecat_context_hub.services.index.postgres_versions import (  # noqa: E402
 from pipecat_context_hub.services.ingest.source_ingest import SourceIngester  # noqa: E402
 from pipecat_context_hub.shared.config import SourceConfig, StorageConfig  # noqa: E402
 from pipecat_context_hub.shared.index_metadata import rebuild_command  # noqa: E402
+from pipecat_context_hub.shared.index_lock import CLONES_LOCK, IndexLock  # noqa: E402
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError  # noqa: E402
 from tests.integration._release_world import (  # noqa: E402
     DOCS,
@@ -451,6 +456,19 @@ def test_a_version_that_changes_under_a_run(
         return found.live.name if found is not None and found.live is not None else None
 
     unchanged = live()
+    if read is not None:
+        # A freeze does not make the build another one. Anything else does, or may.
+        kept = other in (None, "freezes")
+        before_it = read_versions(storage).rows["1.19"]
+        with (
+            contextlib.nullcontext()
+            if kept
+            else pytest.raises(VersionChangedError, match="after this run had looked at it")
+        ):
+            confirm_up_to_date(storage, read, compared=True)
+        after_it = read_versions(storage).rows["1.19"]
+        assert (after_it.checked_at != before_it.checked_at) == kept
+        assert replace(after_it, checked_at=before_it.checked_at) == before_it
     if state is None:
         with pytest.raises(VersionChangedError, match="after this run had looked at it"):
             open_store()
@@ -470,6 +488,56 @@ def test_a_version_that_changes_under_a_run(
             assert live() == "new"
     finally:
         store.close()
+
+
+def test_a_build_that_goes_live_while_the_old_one_is_confirmed(world: _World) -> None:
+    """The run waits for the row that the publishing one holds, and then must see its build."""
+    _ok(world.create("1.19"))
+    read = read_versions(world.storage()).rows["1.19"]
+    _ok(world.create("1.19", "--force"))
+    newer = world.show()["versions"]["1.19"]["build"]
+    world.admin.execute("UPDATE pipecat_hub.live SET build = previous, previous = build")
+    refused: list[VersionChangedError] = []
+
+    def confirm() -> None:
+        try:
+            confirm_up_to_date(world.storage(), read, compared=True)
+        except VersionChangedError as exc:
+            refused.append(exc)
+
+    thread = threading.Thread(target=confirm)
+    with world.admin.transaction():
+        world.admin.execute("UPDATE pipecat_hub.live SET build = previous, previous = build")
+        world.admin.execute("UPDATE pipecat_hub.version SET commits_ahead = 0")
+        thread.start()
+        deadline = time.monotonic() + 20
+        while world.admin.execute(
+            "SELECT NOT EXISTS (SELECT FROM pg_locks WHERE NOT granted"
+            " AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        ).fetchone()[0]:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+    thread.join(20)
+    assert [newer in str(exc) for exc in refused] == [True]
+
+
+def test_another_build_goes_live_while_the_commits_are_looked_up(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one that this run compared is not live any more, so it says nothing about that."""
+    _ok(world.create("1.19"))
+    world.admin.execute("UPDATE pipecat_hub.version SET checked_at = NULL")
+    resolve = Resolver.resolve
+
+    def overtaken(self: Resolver, *args: Any, **kwargs: Any) -> Any:
+        found = resolve(self, *args, **kwargs)
+        world.admin.execute("UPDATE pipecat_hub.locked_build SET name = 'another'")
+        return found
+
+    monkeypatch.setattr(Resolver, "resolve", overtaken)
+    result = world.create("1.19")
+    assert result.exit_code == 1 and "got the build another" in result.output
+    assert read_versions(world.storage()).rows["1.19"].checked_at is None
 
 
 def test_frozen_before_the_build_starts(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -514,7 +582,7 @@ def test_the_tables_of_another_user(world: _World, caplog: pytest.LogCaptureFixt
     """Their owner could run code with the rights of whoever builds, also where nothing has to
     be built. `builds show` only reads, and readers trust the owner."""
     _ok(world.create("1.19"))
-    checked = read_versions(world.storage()).rows["1.19"].checked_at
+    row = read_versions(world.storage()).rows["1.19"]
     role = sql.Identifier(f"other_{uuid.uuid4().hex[:12]}")
     world.admin.execute(sql.SQL("CREATE ROLE {}").format(role))
     try:
@@ -526,8 +594,8 @@ def test_the_tables_of_another_user(world: _World, caplog: pytest.LogCaptureFixt
             assert "`builds create` as that user" in caplog.text
             assert "`refresh`" not in caplog.text
         with pytest.raises(IndexUnavailableError, match="belongs to the database user"):
-            confirm_up_to_date(world.storage(), "1.19", None, compared=True)
-        assert read_versions(world.storage()).rows["1.19"].checked_at == checked
+            confirm_up_to_date(world.storage(), row, compared=True)
+        assert read_versions(world.storage()).rows["1.19"] == row
         _ok(world.run("builds", "show"))
     finally:
         world.admin.execute(sql.SQL("DROP OWNED BY {0} CASCADE").format(role))
@@ -910,6 +978,49 @@ def test_an_ended_version_that_may_not_be_built(
         assert version().live == before.live
 
 
+@pytest.mark.parametrize("stopped_by", ["another build", "the models"])
+@pytest.mark.parametrize("why", ["--force", "--lock", "--docs-commit", "never built", "format"])
+def test_an_ended_version_whose_build_cannot_start(
+    world: _World, monkeypatch: pytest.MonkeyPatch, why: str, stopped_by: str
+) -> None:
+    """The freeze waits for nothing: until it is done, the version would follow its sources."""
+    _ok(world.create("1.19"))
+    options = {
+        "--force": ["--force"],
+        "--lock": ["--force", "--lock", world.save_lock("1.19")],
+        "--docs-commit": ["--force", "--docs-commit", world.git(DOCS, "rev-parse", "production")],
+    }.get(why, [])
+    if why == "never built":
+        world.admin.execute("DELETE FROM pipecat_hub.live")
+    elif why == "format":
+        world.admin.execute("UPDATE pipecat_hub.build SET format = format - 1")
+    world.release("1.20.0")
+
+    def version() -> Any:
+        return read_versions(world.storage()).rows["1.19"]
+
+    before = version()
+    _ok(world.create("1.19", "--dry-run", *options))
+    assert version() == before and before.state == "active"
+    with contextlib.ExitStack() as stack:
+        if stopped_by == "another build":
+            other = VersionIndexStore(world.storage(), "head", "1.19.0", None, None, compared=True)
+            stack.callback(other.close)
+            assert world.create("1.19", *options).exit_code == 75
+        else:
+            patch = stack.enter_context(monkeypatch.context())
+
+            def offline(self: EmbeddingService) -> None:
+                raise OSError("offline")
+
+            patch.setattr(EmbeddingService, "ensure_model", offline)
+            with pytest.raises(OSError, match="offline"):
+                world.create("1.19", *options)
+        assert (version().state, version().superseded_by) == ("frozen", "1.20.0")
+        assert version().live == before.live
+    assert "(frozen)" in _ok(world.create("1.19", *options))  # the next run completes it
+
+
 def test_a_minor_release_after_a_major_one(world: _World) -> None:
     """1.19 is named as ended by 1.20.0, but nothing from after 2.0.0 gets into it."""
     world.release("2.0.0")
@@ -1008,6 +1119,18 @@ def test_beside_an_unfinished_refresh(world: _World) -> None:
         other.close()
     assert world.show()["versions"]["head"]["build"] is None
     assert "no build yet" in _ok(world.run("builds", "show"))
+
+
+def test_what_stops_a_build_on_this_machine(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Either command can hold the clones, and the one that is refused is this one."""
+    with IndexLock(world.root / "data", CLONES_LOCK, exclusive=True):
+        for args in (["builds", "create", "--version", "1.19"], ["refresh"]):
+            result = world.run(*args)
+            assert result.exit_code == 75
+            assert "Another `refresh` or `builds create` is already running" in result.output
+    monkeypatch.setenv("PIPECAT_HUB_MIN_FREE_GB", str(10**9))
+    result = world.create("1.19")
+    assert result.exit_code == 1 and "Refusing to run `builds create`: only" in result.output
 
 
 def test_without_a_build(

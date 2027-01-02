@@ -138,7 +138,7 @@ class CrossEncoderReranker:
         )
 
     def ensure_model(self) -> None:
-        """Pre-download the model (called by ``model_loading.download_models``).
+        """Pre-download the model (called by ``services.embedding.download_models``).
 
         Safe to call even if the model is already cached — ``CrossEncoder``
         will use the cached version. Runs synchronously.

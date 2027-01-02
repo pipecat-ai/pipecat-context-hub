@@ -3908,7 +3908,7 @@ class TestAddress:
         monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(tmp_path))
         monkeypatch.setenv("PIPECAT_HUB_MIN_FREE_GB", str(10**9))
         result = CliRunner().invoke(cli.main, ["refresh", "--reset-index"])
-        assert result.exit_code == 1 and "Refusing to refresh" in result.output
+        assert result.exit_code == 1 and "Refusing to run `refresh`" in result.output
 
     def test_smoke_script_leaves_the_database_alone(self, tmp_path: Path, monkeypatch: Any) -> None:
         """Its refreshes taint and purge repos, which must never reach the operator's index."""

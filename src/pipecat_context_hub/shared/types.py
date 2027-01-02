@@ -674,8 +674,8 @@ class HubStatusOutput(BaseModel):
     index_version_checked_at: str | None = Field(
         default=None,
         description="ISO timestamp of when index_version was last compared with its sources. "
-        "last_refresh_at is then only when it was built. None if it never was, or for an index "
-        "that `refresh` made.",
+        "None if it never was, and its age then counts from when its build went live. None too "
+        "for an index that `refresh` made. For a version, last_refresh_at says only when it was built.",
     )
     framework_version: str | None = Field(
         default=None,

@@ -203,8 +203,8 @@ For up to 12 hours after a release, a new version may carry the previous version
 ### Phase 1: Build one version from a lock
 
 **Impl files:** `src/pipecat_context_hub/builds/{__init__,lock,sources,resolve,choose,builder,checks,versions}.py, src/pipecat_context_hub/data/hosted_sources.toml, src/pipecat_context_hub/cli_builds.py, src/pipecat_context_hub/cli.py, src/pipecat_context_hub/shared/{config,index_metadata}.py, src/pipecat_context_hub/services/ingest/github_ingest.py, src/pipecat_context_hub/services/index/{postgres,postgres_versions,reopening}.py`
-**Test files:** `tests/unit/test_builds_lock.py, tests/integration/test_builds_create.py, tests/integration/_release_world.py`
-**Test command:** `uv run pytest tests/unit/test_builds_lock.py tests/integration/test_builds_create.py -v`
+**Test files:** `tests/unit/test_builds_lock.py, tests/unit/test_builds_choose.py, tests/integration/test_builds_create.py, tests/integration/_release_world.py`
+**Test command:** `uv run pytest tests/unit/test_builds_lock.py tests/unit/test_builds_choose.py tests/integration/test_builds_create.py -v`
 **Validation cmd:** `uv run pipecat-context-hub builds create --version 1.19`
 **Goal:** `builds create` makes a checked, immutable build of 1.19 or head from a lock, and the same lock makes the same records again.
 

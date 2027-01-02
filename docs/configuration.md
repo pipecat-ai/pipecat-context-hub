@@ -160,9 +160,10 @@ are left as they were. The two are separate: a `refresh` updates only the one in
 - **Results** are the same as with the files for keyword search. For meaning-based search,
   Postgres compares every record and Chroma uses an approximation, so Postgres can find a
   close match that Chroma misses.
-- **The data directory is still used**, for the clones of the repos and for the list of
-  deprecated APIs. So run `refresh` on each machine that runs `serve`: another machine's
-  `serve` finds the index, but `check_deprecation` reports that its data is missing until
+- **The data directory is still used**, for the clones of the repos and, with the `local` index,
+  for the list of deprecated APIs. (A version has that list in its build. A machine that serves
+  one runs `builds fetch-models`, not `refresh`.) So run `refresh` on each machine that runs
+  `serve` for the `local` index: another machine's `serve` finds the index, but `check_deprecation` reports that its data is missing until
   that machine has run `refresh` for the same Pipecat commit. There is one such file for each
   indexed Pipecat commit, `deprecation_map_pg_<commit>.json`, of about 0.6 MB. Old ones are not deleted, because
   another database may use them; you can delete them yourself.

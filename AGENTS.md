@@ -180,9 +180,10 @@ decides their content is the lock alone, and `builds/choose.py`'s `choose_lock` 
 lock: from a file, the stored one, or the sources now. It checks the one it chose, wherever it came
 from. A frozen version follows no branch: it is built from its stored lock, or looked up only as of
 the first later release. If its lock is refused, a version that has ended is frozen all the same.
+`_create` freezes one that has a row before it downloads the models and takes the lock that builds share.
 Only a lock from the newest commits sets `checked_at`. `publish_version` locks the row of the version
-and refuses if its state changed, so a freeze needs no other lock. `VersionIndexStore` takes the row
-that the run read, and refuses a version that has changed since. A command that writes reads with
+and refuses if its state changed, so a freeze needs no other lock. `VersionIndexStore` and `confirm_up_to_date` take the row
+that the run read, and refuse a version that has changed since. A command that writes reads with
 `read_versions(to_write=True)`, which checks the owners of the tables before it reads them, but
 after it has looked whether they exist. A table that builds share goes into `_SHARED_TABLES`. The metadata keys that `refresh` and the builder both write
 are in `shared/index_metadata.py`. An answer from a version (`IndexReader.served_version`) must not
