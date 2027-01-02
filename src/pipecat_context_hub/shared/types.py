@@ -134,10 +134,10 @@ class TaxonomyEntry(BaseModel):
     key_files: list[str] = Field(
         default_factory=list,
         description=(
-            "Primary files in this example, as paths from the repo root, like `path`. Files "
-            "in subfolders are named only if no Python file is directly in the example's folder, and "
-            "then at most 20 files; never those of an example that is the repo root. An index "
-            "from before this version can hold bare file names until `refresh --force`. "
+            "Primary files in this example, at most 20, as paths from the repo root, like `path`. "
+            "Files in subfolders are named only if no Python file is directly in the example's "
+            "folder; never those of an example that is the repo root. An index from before this "
+            "version can hold bare file names, and more of them, until `refresh --force`. "
             "get_example returns at most the first 100, in 8,000 "
             "characters counted as escaped in JSON."
         ),
@@ -417,8 +417,9 @@ class ExampleHit(BaseModel):
     key_files: list[str] = Field(
         default_factory=list,
         description=(
-            "Primary files in this example, as paths from the repo root, like `path`. An index "
-            "from before this version can hold bare file names until `refresh --force`."
+            "Primary files in this example, at most 20, as paths from the repo root, like `path`. "
+            "An index from before this version can hold bare file names, and more of them, until "
+            "`refresh --force`."
         ),
     )
     repo: str

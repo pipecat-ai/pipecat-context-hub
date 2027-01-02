@@ -129,8 +129,8 @@ _DIR_TAG_MAP: dict[str, str] = {
     "storytelling": "storytelling",
 }
 
-# An example can have hundreds of nested files, and each of its chunks carries this list.
-_MAX_NESTED_KEY_FILES = 20
+# An example can have hundreds of files, and each search hit in it carries this list.
+_MAX_KEY_FILES = 20
 
 # Regex to detect a numbered foundational directory like "07-interruptible".
 _FOUNDATIONAL_DIR_RE = re.compile(r"^\d{2,}-")
@@ -264,6 +264,9 @@ def _find_key_files(files: list[Path], example_dir: Path, repo_root: Path) -> li
     These are the files directly in *example_dir*. If no Python file is among them, those
     in its subfolders follow, the shallowest first; of the repo root, never. Hidden
     subfolders count only if the other ones hold no Python file.
+
+    At most ``_MAX_KEY_FILES`` are named. If that would leave out every Python file, the first
+    one takes the last place, so a list that had one still does.
     """
     # As POSIX: Windows sorts paths without case, and an index must not depend on that.
     found = [p.relative_to(example_dir) for p in files if _is_key_file(p)]
@@ -275,8 +278,11 @@ def _find_key_files(files: list[Path], example_dir: Path, repo_root: Path) -> li
         visible = [p for p in found if not any(part.startswith(".") for part in p.parts)]
         if any(p.suffix == ".py" for p in visible):
             found = visible
-        found = found[:_MAX_NESTED_KEY_FILES]
-    return [(example_dir / p).relative_to(repo_root).as_posix() for p in found]
+    named = found[:_MAX_KEY_FILES]
+    code = [p for p in found if p.suffix == ".py"]
+    if code and code[0] not in named:
+        named[-1] = code[0]
+    return [(example_dir / p).relative_to(repo_root).as_posix() for p in named]
 
 
 def _example_id(path: str) -> str:

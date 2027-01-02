@@ -1325,6 +1325,43 @@ class TestKeyFiles:
         self._lay_out(tmp_path / "ex", *(f"a/{i:02}.py" for i in range(30)), "z.txt", "z/0.py")
         assert self._key_files(tmp_path, "ex") == [f"ex/a/{i:02}.py" for i in range(20)]
 
+    # The files of an example that come before its Python files, in the order of the list, and
+    # the folder of the Python files. "" is the example's own folder.
+    PLACES: dict[str, tuple[str, list[str], str]] = {
+        "direct": ("ex", ["README.md", "requirements.txt"], ""),
+        "nested": ("ex", ["README.md"], "z/"),
+        "nested, after many files that are no code": (
+            "ex",
+            [f"{i:02}/{name}" for i in range(15) for name in ("README.md", "requirements.txt")],
+            "z/",
+        ),
+        "hidden": ("ex", ["README.md"], ".h/"),
+        "hidden, after many files that are no code": (
+            "ex",
+            [f"{i:02}/README.md" for i in range(30)],
+            "z/.h/",
+        ),
+        "repo root": (".", ["README.md", "requirements.txt"], ""),
+    }
+
+    @pytest.mark.parametrize("python_files", [0, 1, 17, 18, 19, 20, 21, 90])
+    @pytest.mark.parametrize("place", PLACES)
+    def test_the_first_twenty_with_a_python_file(
+        self, tmp_path: Path, place: str, python_files: int
+    ):
+        """Of ``examples/voice`` of pipecat, 90 files were in every search hit."""
+        example, before, folder = self.PLACES[place]
+        code = [f"{folder}z{i:02}.py" for i in range(python_files)]
+        self._lay_out(tmp_path / example, *before, *code)
+        names = [p if example == "." else f"{example}/{p}" for p in before + code]
+
+        expected = names[:20]
+        if code and len(before) >= 20:
+            expected = [*names[:19], names[len(before)]]
+        found = self._key_files(tmp_path, example)
+        assert found == expected
+        assert any(name.endswith(".py") for name in found) is (python_files > 0)
+
     def test_hidden_files_if_no_other_folder_has_python(self, tmp_path: Path):
         self._lay_out(tmp_path / "ex", "README.md", "web/app.ts", ".claude/server/bot.py")
         assert self._key_files(tmp_path, "ex") == ["ex/README.md", "ex/.claude/server/bot.py"]
