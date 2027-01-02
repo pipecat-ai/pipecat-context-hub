@@ -63,52 +63,73 @@ def assert_discovery_yields_code_files(repo_root: Path) -> None:
     )
 
 
+# Which source files must be in an example, by the layout of the repo. ``parts`` is the path of a
+# file from the repo root. ``.git`` and ``_SKIP_DIRS`` are left out before, at every depth and in
+# every layout. Each rule says all that its layout leaves out, so a name or a dot that counts in
+# one layout has no effect in another.
+
+
+def _must_have_beside_examples_dir(parts: tuple[str, ...]) -> bool:
+    """``_discover_under_examples``: all in ``examples/``, hidden or not, and nothing beside it."""
+    return parts[0] == "examples"
+
+
+def _is_example_folder(name: str) -> bool:
+    return not name.startswith(".") and name not in _NON_EXAMPLE_ROOT_DIRS
+
+
+def _must_have_in_root_level_folders(parts: tuple[str, ...], split: set[str]) -> bool:
+    """``_discover_root_level_examples``: files directly in the root, and all in example folders.
+
+    ``_split_group`` leaves out the hidden subfolders of the folders in *split*.
+    """
+    if len(parts) == 1:
+        return True
+    is_in_hidden_subfolder = len(parts) > 2 and parts[1].startswith(".")
+    return _is_example_folder(parts[0]) and not (parts[0] in split and is_in_hidden_subfolder)
+
+
+def _must_have_in_only_root(parts: tuple[str, ...]) -> bool:
+    """``_example_files`` of the root alone: all, hidden or not, but its non-source folders."""
+    return len(parts) == 1 or parts[0] not in _ROOT_FALLBACK_SKIP_ROOT_DIRS
+
+
 def assert_no_example_dir_missed(repo_root: Path) -> None:
     """Every source file that is part of an example must be a file of a discovered one.
 
     The other invariants check only what discovery returns, so they passed while
     26 of the 41 folders of pipecat-examples were missing. What ingest reads as source
-    code is ingest's own rule here. Only the choice of the folders is checked without
-    the discovery code.
-
-    Files directly in the repo root, or in ``examples/`` if there is one, are part of an
-    example in every layout. Of a root-level folder that was split into its subfolders, the
-    hidden ones are left out on purpose. If the repo root is the only example, it has every
-    folder but those that the fallback leaves out.
+    code is ingest's own rule here. The layout and the choice of the folders are checked
+    without the discovery code. Only which folders are split is taken from its result:
+    this check is about missing files, not about how they are grouped.
     """
-    # By name, here and below: Windows paths that differ only in case are equal.
-    examples = [p for p in repo_root.iterdir() if p.name == "examples" and is_plain_dir(p)]
-    base = examples[0] if examples else repo_root
     discovered = _iter_discovered_dirs(repo_root)
+    # By name, here and below: Windows paths that differ only in case are equal.
     indexed = {
         f.relative_to(repo_root).as_posix()
         for d in discovered
         for f in _example_code_files(d, repo_root, discovered)
     }
-    example_parts = [d.relative_to(repo_root).parts for d in discovered]
-    only_root = example_parts == [()]
-    split = {parts[0] for parts in example_parts if len(parts) == 2}
+    never_read = {".git", *_SKIP_DIRS}
+    code_files = [
+        parts
+        for path in repo_root.rglob("*")
+        if path.suffix in _CODE_EXTENSIONS
+        and never_read.isdisjoint(parts := path.relative_to(repo_root).parts)
+        and _is_code_file(path)
+    ]
+    source_files = [parts for parts in code_files if Path(parts[-1]).suffix in _SOURCE_EXTENSIONS]
 
-    def is_left_out(parts: tuple[str, ...]) -> bool:
-        if ".git" in parts or _SKIP_DIRS.intersection(parts):
-            return True
-        if len(parts) == 1:
-            return False
-        if only_root:
-            return parts[0] in _ROOT_FALLBACK_SKIP_ROOT_DIRS
-        if parts[0].startswith("."):
-            return True
-        return not examples and (
-            parts[0] in _NON_EXAMPLE_ROOT_DIRS or (parts[0] in split and parts[1].startswith("."))
-        )
+    if any(p.name == "examples" and is_plain_dir(p) for p in repo_root.iterdir()):
+        wanted = [p for p in source_files if _must_have_beside_examples_dir(p)]
+    elif any(len(p) == 2 and _is_example_folder(p[0]) for p in code_files):
+        example_parts = [d.relative_to(repo_root).parts for d in discovered]
+        split = {parts[0] for parts in example_parts if len(parts) == 2}
+        wanted = [p for p in source_files if _must_have_in_root_level_folders(p, split)]
+    else:
+        wanted = [p for p in source_files if _must_have_in_only_root(p)]
 
-    missed: set[str] = set()
-    for path in base.rglob("*"):
-        if path.suffix not in _SOURCE_EXTENSIONS or is_left_out(path.relative_to(base).parts):
-            continue
-        name = path.relative_to(repo_root).as_posix()
-        if name not in indexed and _is_code_file(path):
-            missed.add(name)
+    missed = {"/".join(parts) for parts in wanted} - indexed
     assert not missed, f"Source files that no discovered example has: {sorted(missed)!r}"
 
 

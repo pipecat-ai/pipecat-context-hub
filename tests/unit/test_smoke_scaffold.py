@@ -26,7 +26,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from pipecat_context_hub.services.ingest import taxonomy
-from pipecat_context_hub.services.ingest.github_ingest import _example_code_files
+from pipecat_context_hub.services.ingest.github_ingest import (
+    _example_code_files,
+    _find_example_dirs,
+)
 from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 from tests.smoke import invariants
 
@@ -339,47 +342,81 @@ def test_no_example_dir_missed_reports_a_folder_that_discovery_drops(
         invariants.assert_no_example_dir_missed(tmp_path)
 
 
-# In each layout: a source file, and whether an example must have it.
+# For each layout: its other files, the source files that an example must have, and those that
+# are left out. Each path is tried alone beside the other files.
+_COVERAGE: dict[str, tuple[list[str], list[str], list[str]]] = {
+    "examples folder": (
+        ["examples/voice/one/bot.py", "examples/solo/bot.py"],
+        ["examples/bot.py", "examples/.eslintrc.js"]
+        + ["examples/solo/sub/a.py", "examples/solo/.hidden/a.py", "examples/solo/tests/a.py"]
+        + ["examples/docs/a.py", "examples/src/pkg/a.py", "examples/tests/one/a.py"]
+        + ["examples/.tutorials/bot.py", "examples/.tutorials/two/bot.py"]
+        + ["examples/voice/two/bot.py", "examples/voice/.two/bot.py", "examples/voice/docs/a.py"]
+        + ["examples/voice/one/.hidden/a.py", "examples/voice/one/config/a.py"],
+        ["main.py", "other/bot.py", "src/pkg/a.py", ".claude/h.py", "tests/t.py"]
+        + ["examples/venv/v.py", "examples/voice/venv/v.py", "examples/voice/one/venv/v.py"]
+        + ["examples/solo/venv/v.py", "examples/.tutorials/venv/v.py"]
+        + [".git/a.py", "examples/.git/a.py", "examples/voice/.git/a.py"]
+        + ["examples/voice/one/.git/a.py", "examples/solo/.git/a.py"],
+    ),
+    "examples folder without code": (
+        ["examples/README.md"],
+        ["examples/one/bot.py"],
+        ["main.py", "solo/bot.py", "src/pkg/a.py"],
+    ),
+    "root-level folders": (
+        ["solo/bot.py", "group/one/bot.py"],
+        ["main.py", ".eslintrc.js"]
+        + ["solo/sub/a.py", "solo/.hidden/a.py", "solo/tests/a.py", "solo/src/.hidden/a.py"]
+        + ["group/two/bot.py", "group/two/sub/a.py", "group/bot.py", "group/.eslintrc.js"]
+        + ["group/docs/a.py", "group/one/docs/a.py", "group/one/.hidden/a.py"]
+        + ["other/.hidden/a.py", "other/server/bot.py", "examples.d/one/a.py"],
+        ["group/.hidden/a.py", "group/.hidden/sub/a.py"]
+        + [".claude/h.py", ".claude/sub/h.py", "src/pkg/a.py", "lib/a.py", "tests/t.py"]
+        + ["docs/conf.py", ".github/a.py", "config/a.py"]
+        + ["venv/v.py", "solo/venv/v.py", "solo/sub/venv/v.py"]
+        + ["group/venv/v.py", "group/one/venv/v.py"]
+        + [".git/a.py", "solo/.git/a.py", "group/.git/a.py", "group/one/.git/a.py"],
+    ),
+    "root-level project in parts": (
+        ["solo/bot.py", "kit/client/index.html", "kit/server/bot.py"],
+        ["kit/.hidden/a.py", "kit/docs/a.py", "kit/web/a.ts", "kit/server/.hidden/a.py"],
+        ["kit/venv/v.py", "kit/server/venv/v.py", "kit/.git/a.py"],
+    ),
+    "root-level folder with only config": (
+        ["kit/pyproject.toml"],
+        ["main.py", "kit/sub/a.py", "kit/.hidden/a.py", "group/one/bot.py"],
+        ["src/pkg/a.py", ".claude/h.py", "tests/t.py"],
+    ),
+    "only the root": (
+        ["src/other.py", "tests/conftest.py", ".claude/other.py"],
+        ["main.py", ".eslintrc.js"]
+        + ["src/pkg/a.py", "src/docs/conf.py", "src/.hidden/a.py", "lib/a.py"]
+        + [".claude/h.py", ".claude/sub/h.py", "group/one/bot.py", "group/.hidden/a.py"],
+        ["tests/t.py", "tests/unit/t.py", "docs/conf.py", ".github/a.py", "config/a.py"]
+        + ["venv/v.py", "src/venv/v.py", "group/one/venv/v.py"]
+        + [".git/refs/heads/a.py", "src/.git/a.py", "src/sub/.git/refs/heads/a.py"],
+    ),
+}
+
+
 @pytest.mark.parametrize(
     ("layout", "path", "is_wanted"),
     [
-        ("root beside examples", "main.py", True),
-        ("root beside examples", ".eslintrc.js", True),
-        ("root beside examples", "solo/sub/a.py", True),
-        ("root beside examples", "group/two/bot.py", True),
-        ("root beside examples", "group/.claude/h.py", False),
-        ("root beside examples", ".claude/h.py", False),
-        ("root beside examples", "src/pkg/bot.py", False),
-        ("root beside examples", "tests/t.py", False),
-        ("only the root", "main.py", True),
-        ("only the root", "src/pkg/bot.py", True),
-        ("only the root", "src/docs/conf.py", True),
-        ("only the root", "lib/a.py", True),
-        ("only the root", ".claude/h.py", True),
-        ("only the root", "group/one/bot.py", True),
-        ("only the root", "tests/t.py", False),
-        ("only the root", ".github/a.py", False),
-        ("only the root", "src/venv/v.py", False),
-        ("only the root", ".git/refs/heads/a.py", False),
-        ("only the root", "src/sub/.git/refs/heads/a.py", False),
-        ("examples folder", "examples/bot.py", True),
-        ("examples folder", "examples/voice/two/bot.py", True),
-        ("examples folder", "examples/docs/a.py", True),
-        ("examples folder", "examples/voice/one/venv/v.py", False),
-        ("examples folder", "main.py", False),
-        ("examples folder", "solo/bot.py", False),
+        (layout, path, is_wanted)
+        for layout, (_, wanted, left_out) in _COVERAGE.items()
+        for paths, is_wanted in ((wanted, True), (left_out, False))
+        for path in paths
     ],
 )
 def test_no_example_dir_missed_in_every_layout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, path: str, is_wanted: bool
 ) -> None:
-    others = {
-        "root beside examples": ["solo/bot.py", "group/one/bot.py"],
-        "only the root": ["src/other.py"],
-        "examples folder": ["examples/voice/one/bot.py"],
-    }
-    for name in [*others[layout], path]:
+    for name in [*_COVERAGE[layout][0], path]:
         _write_bot(tmp_path, name)
+    discovered = _find_example_dirs(tmp_path)
+    indexed = {f for d in discovered for f in _example_code_files(d, tmp_path, discovered)}
+    assert (tmp_path / path in indexed) is is_wanted
     invariants.assert_no_example_dir_missed(tmp_path)
 
     monkeypatch.setattr(
@@ -394,13 +431,46 @@ def test_no_example_dir_missed_in_every_layout(
         invariants.assert_no_example_dir_missed(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("paths", "discovered", "missed"),
+    [
+        (
+            ["examples/voice/one/bot.py", "examples/.tutorials/two/bot.py"],
+            ["examples/voice/one"],
+            ["examples/.tutorials/two/bot.py"],
+        ),
+        (["src/pkg/bot.py", "group/one/bot.py"], ["group/one"], ["src/pkg/bot.py"]),
+        (["src/pkg/bot.py"], [], ["src/pkg/bot.py"]),
+        (
+            ["solo/bot.py", "group/one/bot.py", "group/.eslintrc.js"],
+            ["solo", "group/one"],
+            ["group/.eslintrc.js"],
+        ),
+    ],
+)
+def test_no_example_dir_missed_does_not_take_the_layout_from_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    paths: list[str],
+    discovered: list[str],
+    missed: list[str],
+) -> None:
+    for path in paths:
+        _write_bot(tmp_path, path)
+    invariants.assert_no_example_dir_missed(tmp_path)
+
+    monkeypatch.setattr(invariants, "_find_example_dirs", lambda r: [r / d for d in discovered])
+    with pytest.raises(AssertionError, match=re.escape(f"has: {missed!r}")):
+        invariants.assert_no_example_dir_missed(tmp_path)
+
+
 class _WindowsClone(PureWindowsPath):
     """The root of a clone whose folders differ only in case."""
 
-    FILES = ("Kit/one/bot.py", "kit/one/bot.py", "kit/.hidden/h.py")
+    FILES = ("solo/bot.py", "Kit/one/bot.py", "kit/one/bot.py", "kit/.hidden/h.py")
 
     def iterdir(self) -> list[PureWindowsPath]:
-        return [self / "Kit", self / "kit"]
+        return [self / "Kit", self / "kit", self / "solo"]
 
     def rglob(self, pattern: str) -> list[PureWindowsPath]:
         return [self / name for name in self.FILES]
@@ -409,9 +479,9 @@ class _WindowsClone(PureWindowsPath):
 @pytest.mark.parametrize(
     ("examples", "missed"),
     [
-        (["Kit/one", "kit/one"], []),
-        (["Kit/one"], ["kit/.hidden/h.py", "kit/one/bot.py"]),
-        (["kit/one"], ["Kit/one/bot.py"]),
+        (["solo", "Kit/one", "kit/one"], []),
+        (["solo", "Kit/one"], ["kit/.hidden/h.py", "kit/one/bot.py"]),
+        (["solo", "kit/one"], ["Kit/one/bot.py"]),
     ],
 )
 def test_no_example_dir_missed_tells_kit_from_Kit_on_windows(
