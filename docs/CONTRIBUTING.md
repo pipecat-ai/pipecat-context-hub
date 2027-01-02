@@ -137,7 +137,7 @@ src/pipecat_context_hub/
 │   │   ├── github_ingest.py        # Git clone/fetch + example code records
 │   │   ├── pipecat_versions.py     # Which Pipecat version the code of a repo is for
 │   │   ├── source_ingest.py        # Source code chunking + module metadata
-│   │   ├── ingest_filters.py       # Per-file filters shared by github/source ingest (Storybook exclusion, content-hash dedup; for the examples also the lockfile exclusion: `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`) + `is_plain_file`/`is_plain_dir` (refuse a symlinked example path; Windows junctions are skipped by the same check but untested)
+│   │   ├── ingest_filters.py       # Per-file filters shared by github/source ingest (Storybook exclusion, content-hash dedup; for the examples also the lockfile exclusion: `package-lock.json`, `pnpm-lock.yaml` and others, see `is_lockfile`) + `is_plain_file`/`is_plain_dir` (refuse a symlinked example path; Windows junctions are skipped by the same check but untested)
 │   │   ├── ts_tree_sitter_parser.py # TypeScript/TSX tree-sitter extraction
 │   │   └── taxonomy.py             # Automated capability inference
 │   ├── index/

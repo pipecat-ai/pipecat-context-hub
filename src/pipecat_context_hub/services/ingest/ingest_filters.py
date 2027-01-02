@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 from collections.abc import Callable
 from pathlib import Path
@@ -183,12 +184,23 @@ def is_storybook_file(path: Path) -> bool:
 
 
 # Only those whose suffix counts as code: ``uv.lock`` or ``yarn.lock`` is never a candidate.
-_LOCKFILE_NAMES = frozenset({"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"})
+_LOCKFILE_NAMES = frozenset(
+    {
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "shrinkwrap.yaml",  # pnpm before version 3
+        "conda-lock.yml",
+        "packages.lock.json",  # NuGet
+    }
+)
+# PEP 751: ``pylock.toml``, or ``pylock.<name>.toml`` with no other dot.
+_PYLOCK_RE = re.compile(r"pylock(\.[^.]+)?\.toml")
 
 
 def is_lockfile(path: Path) -> bool:
     """True for a dependency lockfile: generated, and as long as hundreds of chunks."""
-    return path.name in _LOCKFILE_NAMES
+    return path.name in _LOCKFILE_NAMES or _PYLOCK_RE.fullmatch(path.name) is not None
 
 
 def hash_source(text: str) -> str:
