@@ -42,8 +42,9 @@ tests/fixtures/smoke/
 └── FIXTURE_PINS.json           # upstream SHA + capture date per repo
 ```
 
-Both snapshots were written by hand in the layout of upstream, so `FIXTURE_PINS.json` gives
-`SYNTHETIC` as their SHA. The next refresh replaces them with real ones.
+The `pipecat` and the `pipecat-examples` snapshot were both written by hand in the layout of
+upstream, so `FIXTURE_PINS.json` gives `SYNTHETIC` as the SHA of each repo. The next refresh
+replaces them with real ones.
 
 ## Regenerating the fixtures
 
