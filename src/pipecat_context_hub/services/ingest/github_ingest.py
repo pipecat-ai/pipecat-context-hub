@@ -390,7 +390,8 @@ def _find_example_dirs(repo_root: Path, unlisted: Unlisted | None = None) -> lis
       category/topic dirs such as the legacy ``examples/foundational/`` or
       the newer topic-based layout ``examples/voice/``, ``examples/rag/``
       etc.). When a category/topic dir contains code files directly (flat
-      file layout), it's returned as-is.
+      file layout), it's returned as-is. ``examples/`` itself is in the list
+      too if code files are directly in it.
     - **No examples/ dir** (e.g. ``pipecat-ai/pipecat-examples``): falls back
       to the root-level directories that hold code, at any depth. One that only
       groups examples is replaced by its subdirectories. The repo root is in the
