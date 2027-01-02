@@ -16,8 +16,9 @@ Behaviour
 For each repo in the vendored ``FIXTURE_PINS.json``:
 
 1. Shallow-clone the repo at ``main`` into a scratch directory.
-2. Copy over ``examples/`` (if present), ``pyproject.toml``, and ``README.md``
-   into the vendored fixture root.
+2. Copy over ``examples/`` (without one, the top-level folders that are not in
+   ``_ROOT_LAYOUT_SKIP`` or hidden), ``pyproject.toml``, and ``README.md`` into
+   the vendored fixture root.
 3. Strip ``.git/``, binaries (anything not matching the allowed suffix list),
    and any stray build artefacts. A folder that loses all its files keeps a
    ``.gitkeep``.
@@ -38,6 +39,8 @@ import sys
 import tempfile
 from datetime import date
 from pathlib import Path
+
+from pipecat_context_hub.services.ingest.ingest_filters import is_plain_dir
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _REF_RE = re.compile(r"^(?!-)[A-Za-z0-9._/+-]+$")
@@ -159,12 +162,17 @@ def _rebuild_fixture(repo_slug: str, fixture_name: str, clone_root: Path) -> Non
         shutil.rmtree(fixture_dir)
     fixture_dir.mkdir(parents=True, exist_ok=True)
 
+    # By the names in the listing, as ``_find_example_dirs`` does: on macOS and Windows, a
+    # lookup finds ``Examples`` too, and the copy would have another layout than the clone.
+    entries = {entry.name: entry for entry in clone_root.iterdir()}
+
     # Always copy root-level manifests when present.
     for top_level in ("pyproject.toml", "README.md"):
-        _copy_filtered(clone_root / top_level, fixture_dir / top_level)
+        if top_level in entries:
+            _copy_filtered(entries[top_level], fixture_dir / top_level)
 
-    examples_dir = clone_root / "examples"
-    if examples_dir.is_dir():
+    examples_dir = entries.get("examples")
+    if examples_dir is not None and is_plain_dir(examples_dir):
         # Topic/foundational layout (pipecat-ai/pipecat): all examples live
         # under ``examples/``.
         _copy_filtered(examples_dir, fixture_dir / "examples")
@@ -172,7 +180,7 @@ def _rebuild_fixture(repo_slug: str, fixture_name: str, clone_root: Path) -> Non
 
     # Root-level layout (pipecat-ai/pipecat-examples): each top-level
     # directory holds one example or more.
-    for entry in clone_root.iterdir():
+    for entry in entries.values():
         if not entry.is_dir():
             continue
         if entry.name.startswith(".") or entry.name in _ROOT_LAYOUT_SKIP:

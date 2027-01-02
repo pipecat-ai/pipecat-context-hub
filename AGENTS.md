@@ -399,8 +399,9 @@ discovered dirs.
   `uv run python tests/smoke/refresh_fixtures.py` (optionally with
   `--ref <sha|branch|tag>` to pin the snapshot) to regenerate the
   snapshots in `tests/fixtures/smoke/`. The refresher is layout-aware:
-  it copies `examples/` for topic-layout repos and every top-level
-  example dir for root-layout repos (pipecat-examples). See
+  it copies `examples/` for topic-layout repos and, for root-layout repos
+  (pipecat-examples), every top-level dir that is not hidden or in its
+  `_ROOT_LAYOUT_SKIP` (`src/`, `tests/`, `docs/`, …). See
   `tests/smoke/README.md` for the refresh cadence and pin-bump triage.
 
 ## Pre-Merge Quality Gate

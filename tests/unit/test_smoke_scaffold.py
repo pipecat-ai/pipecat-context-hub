@@ -306,6 +306,60 @@ def test_a_snapshot_has_the_examples_of_its_clone(
     assert kept == placeholders
 
 
+class _IgnoringCase(type(Path())):  # type: ignore[misc]
+    """The root of a clone on macOS or Windows: a lookup finds a name in another case too."""
+
+    def __truediv__(self, name: str) -> Path:
+        for entry in os.listdir(self):
+            if entry.lower() == name.lower():
+                return Path(str(self), entry)
+        return Path(str(self), name)
+
+
+# The files of a clone, and those of its snapshot.
+@pytest.mark.parametrize(
+    ("paths", "copied"),
+    [
+        (["examples/bot.py", "solo/bot.py"], ["examples/bot.py"]),
+        (["Examples/bot.py", "solo/bot.py"], ["Examples/bot.py", "solo/bot.py"]),
+        (["EXAMPLES/a/bot.py", "solo/bot.py"], ["EXAMPLES/a/bot.py", "solo/bot.py"]),
+        (["examples", "solo/bot.py"], ["solo/bot.py"]),
+        (["solo/bot.py"], ["solo/bot.py"]),
+        (
+            ["pyproject.toml", "README.md", "solo/a.py"],
+            ["README.md", "pyproject.toml", "solo/a.py"],
+        ),
+        (["PyProject.toml", "Readme.md", "solo/a.py"], ["solo/a.py"]),
+    ],
+)
+def test_a_snapshot_has_the_names_of_its_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str], copied: list[str]
+) -> None:
+    """``Examples/`` was copied as ``examples/``, and the folders beside it were not."""
+    for path in paths:
+        _write_bot(tmp_path / "clone", path)
+    monkeypatch.setattr(refresh_fixtures, "_FIXTURES_ROOT", tmp_path / "fixtures")
+    refresh_fixtures._rebuild_fixture("o/r", "snapshot", _IgnoringCase(tmp_path / "clone"))
+
+    snapshot = tmp_path / "fixtures" / "snapshot"
+    found = [p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*") if p.is_file()]
+    assert sorted(found) == copied
+
+
+@pytestmark_symlinks
+def test_a_linked_examples_folder_is_not_the_layout_of_a_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Discovery reads the top-level folders then. The snapshot was empty."""
+    _write_bot(tmp_path / "clone", "solo/bot.py")
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "clone/examples").symlink_to(tmp_path / "outside", target_is_directory=True)
+    monkeypatch.setattr(refresh_fixtures, "_FIXTURES_ROOT", tmp_path / "fixtures")
+    refresh_fixtures._rebuild_fixture("o/r", "snapshot", tmp_path / "clone")
+
+    assert [p.name for p in (tmp_path / "fixtures/snapshot").iterdir()] == ["solo"]
+
+
 @pytestmark_symlinks
 def test_a_folder_with_only_links_is_kept_without_them(tmp_path: Path) -> None:
     (tmp_path / "outside").mkdir()
