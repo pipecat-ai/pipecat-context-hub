@@ -17,6 +17,7 @@ network:
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
@@ -25,6 +26,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from pipecat_context_hub.services.ingest import taxonomy
+from pipecat_context_hub.services.ingest.github_ingest import _example_code_files
 from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 from tests.smoke import invariants
 
@@ -335,6 +337,97 @@ def test_no_example_dir_missed_reports_a_folder_that_discovery_drops(
 
     with pytest.raises(AssertionError, match="group/two/bot.py"):
         invariants.assert_no_example_dir_missed(tmp_path)
+
+
+# In each layout: a source file, and whether an example must have it.
+@pytest.mark.parametrize(
+    ("layout", "path", "is_wanted"),
+    [
+        ("root beside examples", "main.py", True),
+        ("root beside examples", ".eslintrc.js", True),
+        ("root beside examples", "solo/sub/a.py", True),
+        ("root beside examples", "group/two/bot.py", True),
+        ("root beside examples", "group/.claude/h.py", False),
+        ("root beside examples", ".claude/h.py", False),
+        ("root beside examples", "src/pkg/bot.py", False),
+        ("root beside examples", "tests/t.py", False),
+        ("only the root", "main.py", True),
+        ("only the root", "src/pkg/bot.py", True),
+        ("only the root", "src/docs/conf.py", True),
+        ("only the root", "lib/a.py", True),
+        ("only the root", ".claude/h.py", True),
+        ("only the root", "group/one/bot.py", True),
+        ("only the root", "tests/t.py", False),
+        ("only the root", ".github/a.py", False),
+        ("only the root", "src/venv/v.py", False),
+        ("only the root", ".git/refs/heads/a.py", False),
+        ("only the root", "src/sub/.git/refs/heads/a.py", False),
+        ("examples folder", "examples/bot.py", True),
+        ("examples folder", "examples/voice/two/bot.py", True),
+        ("examples folder", "examples/docs/a.py", True),
+        ("examples folder", "examples/voice/one/venv/v.py", False),
+        ("examples folder", "main.py", False),
+        ("examples folder", "solo/bot.py", False),
+    ],
+)
+def test_no_example_dir_missed_in_every_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, path: str, is_wanted: bool
+) -> None:
+    others = {
+        "root beside examples": ["solo/bot.py", "group/one/bot.py"],
+        "only the root": ["src/other.py"],
+        "examples folder": ["examples/voice/one/bot.py"],
+    }
+    for name in [*others[layout], path]:
+        _write_bot(tmp_path, name)
+    invariants.assert_no_example_dir_missed(tmp_path)
+
+    monkeypatch.setattr(
+        invariants,
+        "_example_code_files",
+        lambda *args: [f for f in _example_code_files(*args) if f != tmp_path / path],
+    )
+    if is_wanted:
+        with pytest.raises(AssertionError, match=re.escape(f"has: ['{path}']")):
+            invariants.assert_no_example_dir_missed(tmp_path)
+    else:
+        invariants.assert_no_example_dir_missed(tmp_path)
+
+
+class _WindowsClone(PureWindowsPath):
+    """The root of a clone whose folders differ only in case."""
+
+    FILES = ("Kit/one/bot.py", "kit/one/bot.py", "kit/.hidden/h.py")
+
+    def iterdir(self) -> list[PureWindowsPath]:
+        return [self / "Kit", self / "kit"]
+
+    def rglob(self, pattern: str) -> list[PureWindowsPath]:
+        return [self / name for name in self.FILES]
+
+
+@pytest.mark.parametrize(
+    ("examples", "missed"),
+    [
+        (["Kit/one", "kit/one"], []),
+        (["Kit/one"], ["kit/.hidden/h.py", "kit/one/bot.py"]),
+        (["kit/one"], ["Kit/one/bot.py"]),
+    ],
+)
+def test_no_example_dir_missed_tells_kit_from_Kit_on_windows(
+    monkeypatch: pytest.MonkeyPatch, examples: list[str], missed: list[str]
+) -> None:
+    root = _WindowsClone("C:/clone")
+    monkeypatch.setattr(invariants, "is_plain_dir", lambda path: True)
+    monkeypatch.setattr(invariants, "_is_code_file", lambda path: True)
+    monkeypatch.setattr(invariants, "_find_example_dirs", lambda _: [root / e for e in examples])
+    monkeypatch.setattr(invariants, "_example_code_files", lambda d, *_: [d / "bot.py"])
+
+    if missed:
+        with pytest.raises(AssertionError, match=re.escape(f"has: {missed!r}")):
+            invariants.assert_no_example_dir_missed(root)  # type: ignore[arg-type]
+    else:
+        invariants.assert_no_example_dir_missed(root)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
