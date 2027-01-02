@@ -265,8 +265,8 @@ PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that ve
   `PIPECAT_HUB_EXTRA_REPOS`, add nothing to it. A release gets the published docs, and `head` the
   docs for unreleased code.
 - **A version that a newer release has ended is frozen.** If it has no build yet, its sources are
-  taken as they were when the next version came out. If it has one, that one stays. For versions
-  that ended before 2026-12-23, add `--docs-commit SHA`, because the history of the docs does not
+  taken as they were when the first later version came out. If it has one, that one stays. For
+  versions that ended before 2026-12-23, add `--docs-commit SHA`, because the history of the docs does not
   show what was live then.
   A frozen version is never looked up in today's sources. If it has to be looked up, for a first
   build or with `--as-of` or `--docs-commit`, GitHub must still list the release that froze it, or
@@ -292,6 +292,7 @@ PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that ve
   builds nothing. Here the case of a repo's name does not matter.
 - **A build in the format of another hub version is made again** by the next `builds create`, also
   if its commits are the same. `builds show` says when this hub cannot read one.
+  `--json` marks it with `"unreadable": true`, also if only its lock or report is unreadable.
 - **An old version is not stale.** A frozen one never says that it is out of date. An active one
   does when nobody has compared it with its sources in 7 days (`PIPECAT_HUB_STALE_AFTER_DAYS`).
   A plain `builds create --version` does that. A run with `--lock`, `--as-of` or `--docs-commit`

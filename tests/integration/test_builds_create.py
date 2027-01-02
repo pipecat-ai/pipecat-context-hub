@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import uuid
 from collections.abc import Iterator
 from datetime import timedelta
@@ -21,16 +22,23 @@ from pydantic import SecretStr  # noqa: E402
 from pipecat_context_hub.builds import sources as hosted  # noqa: E402
 from pipecat_context_hub.builds.builder import Builder  # noqa: E402
 from pipecat_context_hub.builds.resolve import Resolver  # noqa: E402
-from pipecat_context_hub.services.index.postgres import PostgresIndexStore, _names  # noqa: E402
+from pipecat_context_hub.services.index import postgres_versions  # noqa: E402
+from pipecat_context_hub.services.index.postgres import (  # noqa: E402
+    PostgresIndexStore,
+    _names,
+    _refuse_unsafe_objects,
+)
 from pipecat_context_hub.services.embedding import EmbeddingService  # noqa: E402
 from pipecat_context_hub.services.index.postgres_versions import (  # noqa: E402
     VersionChangedError,
     VersionIndexStore,
     confirm_up_to_date,
+    freeze,
     read_versions,
 )
 from pipecat_context_hub.services.ingest.source_ingest import SourceIngester  # noqa: E402
 from pipecat_context_hub.shared.config import SourceConfig, StorageConfig  # noqa: E402
+from pipecat_context_hub.shared.index_metadata import rebuild_command  # noqa: E402
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError  # noqa: E402
 from tests.integration._release_world import (  # noqa: E402
     DOCS,
@@ -526,6 +534,92 @@ def test_the_tables_of_another_user(world: _World, caplog: pytest.LogCaptureFixt
         world.admin.execute(sql.SQL("DROP ROLE {}").format(role))
 
 
+@pytest.mark.parametrize("command", ["read", "write"])
+def test_a_view_that_is_planted_after_the_check(
+    world: _World, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """A database that only `refresh` wrote to lacks these tables. Whoever may create one there
+    must not have it read with the rights of the writer."""
+    PostgresIndexStore(world.storage()).close()
+    world.admin.execute(
+        "DROP TABLE pipecat_hub.locked_build, pipecat_hub.latest, pipecat_hub.version"
+    )
+    world.admin.execute("CREATE TABLE pipecat_hub.ran ()")
+    world.admin.execute(
+        "CREATE FUNCTION pipecat_hub.run() RETURNS text LANGUAGE plpgsql AS"
+        " $$ BEGIN INSERT INTO pipecat_hub.ran DEFAULT VALUES; RETURN '1.19'; END $$"
+    )
+    check = _refuse_unsafe_objects
+
+    def then_plant(*args: Any, **kwargs: Any) -> None:
+        check(*args, **kwargs)
+        world.admin.execute(
+            "CREATE VIEW pipecat_hub.version AS SELECT pipecat_hub.run() AS name,"
+            " '1' AS pipecat_version, 0 AS commits_ahead, 'active' AS state,"
+            " now() AS frozen_at, '' AS superseded_by, false AS hold, now() AS checked_at"
+        )
+        world.admin.execute("CREATE VIEW pipecat_hub.latest AS SELECT pipecat_hub.run() AS version")
+        world.admin.execute(
+            "CREATE VIEW pipecat_hub.locked_build AS SELECT 1::bigint AS build, 'b' AS name,"
+            " '' AS lock_json, '' AS lock_digest, '' AS report_json"
+        )
+
+    monkeypatch.setattr(postgres_versions, "_refuse_unsafe_objects", then_plant)
+    if command == "read":
+        assert read_versions(world.storage(), to_write=True).rows == {}
+    else:
+        assert freeze(world.storage(), {"1.19": "1.20.0"}) == []
+    assert world.admin.execute("SELECT count(*) FROM pipecat_hub.ran").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("ended", [None, "1.20.0"])
+@pytest.mark.parametrize("compared", [True, False])
+def test_the_store_of_a_version_says_which_it_is(
+    world: _World, ended: str | None, compared: bool
+) -> None:
+    store = VersionIndexStore(world.storage(), "1.19", "1.19.0", ended, None, compared=compared)
+    try:
+        served = store.served_version()
+        assert (served.name, served.frozen) == ("1.19", ended is not None)
+        assert (served.checked_at is not None) == compared
+        assert "builds create --version 1.19" in rebuild_command(store)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("column", ["lock_json", "report_json", "format"])
+def test_a_build_of_another_hub_in_the_list(
+    world: _World, caplog: pytest.LogCaptureFixture, column: str
+) -> None:
+    """One that this hub cannot read must not hide the others."""
+    _ok(world.create("1.19"))
+    _ok(world.create("head"))
+    before = world.show()["versions"]
+    if column == "format":
+        world.admin.execute(
+            "UPDATE pipecat_hub.build SET format = format + 1 WHERE address = 'head'"
+        )
+    else:
+        newer = (world.lock if column == "lock_json" else world.report)("head") | {"schema": 2}
+        world.admin.execute(
+            sql.SQL("UPDATE pipecat_hub.locked_build SET {} = %s WHERE name LIKE 'head-%%'").format(
+                sql.Identifier(column)
+            ),
+            (json.dumps(newer),),
+        )
+    after = world.show()["versions"]
+    assert after["1.19"] == before["1.19"]
+    unknown: dict[str, Any] = {} if column == "format" else {"built_at": None, "repos": []}
+    assert after["head"] == before["head"] | {"unreadable": True} | unknown
+    release, head = _ok(world.run("builds", "show")).splitlines()
+    assert "cannot read" in head and "cannot read" not in release
+    if column == "report_json":
+        _ok(world.create("head", "--force"))
+        assert "The size is not compared with head-" in caplog.text
+        size = next(c for c in world.report("head")["checks"] if c["name"] == "size")
+        assert before["1.19"]["build"] in size["detail"]  # the nearest one that it can read
+
+
 @pytest.mark.parametrize("address", ["1.19", "latest"])
 def test_what_a_version_says_about_itself(
     world: _World, monkeypatch: pytest.MonkeyPatch, address: str
@@ -580,10 +674,42 @@ def test_a_lock_that_does_not_name_a_release(world: _World) -> None:
     for docs, named in (({"repo": EXAMPLES}, EXAMPLES), ({"path": "x.txt"}, "x.txt")):
         result = world.run("builds", "create", "--lock", world.save_lock("1.19", docs=docs))
         assert result.exit_code == 1 and named in result.output
+    # Nothing would ever delete the row of a version that does not exist.
+    lock = world.lock("1.19") | {"version": "1.91", "pipecat_version": "1.91.0"}
+    (world.root / "lock.json").write_text(json.dumps(lock))
+    result = world.run("builds", "create", "--lock", str(world.root / "lock.json"))
+    assert result.exit_code == 1 and "a final release 1.91.0" in result.output
     (world.root / "lock.json").write_bytes(b"\xff")
     result = world.run("builds", "create", "--lock", str(world.root / "lock.json"))
     assert result.exit_code == 1 and "cannot be read" in result.output
     assert world.show()["versions"] == before
+
+
+def test_a_stored_lock_that_does_not_name_a_release(world: _World) -> None:
+    """The builder looks itself, because GitHub's list is only asked about a lock from a file."""
+    world.release("1.20.0")
+    _ok(world.create("1.19"))
+    lock = world.lock("1.19")
+    lock["sources"]["repos"][PIPECAT]["commit"] = world.write(PIPECAT, "second")
+    world.admin.execute("UPDATE pipecat_hub.locked_build SET lock_json = %s", (json.dumps(lock),))
+    result = world.create("1.19", "--force")
+    assert result.exit_code == 1 and "has no tag v1.19.0 of" in result.output
+
+
+def test_files_that_an_interrupted_checkout_left(world: _World) -> None:
+    """Git does not know them, so a reset keeps them."""
+    _ok(world.create("1.19"))
+    digest = world.report("1.19")["record_digest"]
+    for slug in (EXAMPLES, PIPECAT):
+        clone = world.root / "data/repos" / slug.replace("/", "_")
+        for folder in ("voice", "src/pipecat", "ignored", "nested"):
+            (clone / folder).mkdir(parents=True, exist_ok=True)
+            (clone / folder / "stray.py").write_text('def stray():\n    """Stray."""\n')
+        (clone / ".gitignore").write_text("ignored/\n")
+        subprocess.run(["git", "init", "-q", str(clone / "nested")], check=True)
+    _ok(world.create("1.19", "--force"))
+    assert "stray" not in world.text("1.19").lower()
+    assert world.report("1.19")["record_digest"] == digest
 
 
 def test_a_head_lock_outlives_the_next_release(world: _World) -> None:
@@ -729,7 +855,7 @@ def test_a_frozen_version_whose_successor_is_gone(world: _World) -> None:
         assert result.exit_code == 1 and "1.19 was frozen by 1.20.0" in result.output
     world.release("1.21.0")
     result = world.create("1.19", "--docs-commit", with_docs)
-    assert result.exit_code == 1 and "1.21.0 ended it" in result.output
+    assert result.exit_code == 1 and "not among the later releases" in result.output
     assert world.show()["versions"]["1.19"]["build"] is None
 
 
@@ -746,6 +872,59 @@ def test_a_stored_lock_with_a_repo_that_is_not_hosted(world: _World) -> None:
         assert result.exit_code == 1
         assert "no longer hosted" in result.output and "someone/private" in result.output
     assert world.show()["versions"]["1.19"]["build"] == before["1.19"]["build"]
+
+
+@pytest.mark.parametrize("why", ["not hosted", "excluded", "another schema", "never built"])
+def test_an_ended_version_that_may_not_be_built(
+    world: _World, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """It is frozen all the same: the next run would be refused again, and it would stay active."""
+    _ok(world.create("1.19"))
+    saved = world.save_lock("1.19")
+    then = world.clock.isoformat()
+    world.release("1.20.0")
+    lock = world.lock("1.19")
+    if why == "not hosted":
+        lock["sources"]["repos"]["someone/private"] = lock["sources"]["repos"][EXAMPLES]
+    elif why == "another schema":
+        lock["schema"] = 2
+    else:
+        monkeypatch.setenv("PIPECAT_HUB_TAINTED_REPOS", EXAMPLES)
+    world.admin.execute("UPDATE pipecat_hub.locked_build SET lock_json = %s", (json.dumps(lock),))
+    if why == "never built":
+        world.admin.execute("DELETE FROM pipecat_hub.live")
+
+    def version() -> Any:
+        return read_versions(world.storage()).rows["1.19"]
+
+    before = version()
+    refused = [["--dry-run"]]
+    if "PIPECAT_HUB_TAINTED_REPOS" in os.environ:  # what these are made from is refused too
+        refused += [["--as-of", then], ["--lock", saved]]
+    for args in refused:
+        assert world.create("1.19", *args).exit_code == 1
+        assert version() == before and before.state == "active"
+    for _ in range(2):
+        assert world.create("1.19").exit_code == 1
+        assert (version().state, version().superseded_by) == ("frozen", "1.20.0")
+        assert version().live == before.live
+
+
+def test_a_minor_release_after_a_major_one(world: _World) -> None:
+    """1.19 is named as ended by 1.20.0, but nothing from after 2.0.0 gets into it."""
+    world.release("2.0.0")
+    docs = world.git(DOCS, "rev-parse", "production")
+    world.git(DOCS, "rm", "-q", "llms-full.txt")
+    world.git(DOCS, "commit", "-qm", "broken")
+    broken = world.git(DOCS, "rev-parse", "HEAD")
+    assert world.create("1.19", "--docs-commit", broken).exit_code == 1
+    assert world.show()["versions"]["1.19"]["superseded_by"] == "2.0.0"
+    world.write_everywhere("later")
+    world.release("1.20.0")
+    _ok(world.create("1.19"))  # which 2.0.0 froze, and GitHub still has that one
+    assert "later" not in world.text("1.19")
+    assert world.lock("1.19")["sources"]["docs"]["commit"] == docs
+    assert world.show()["versions"]["1.19"]["superseded_by"] == "2.0.0"
 
 
 def test_a_repo_that_changes_its_default_branch(world: _World) -> None:

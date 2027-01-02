@@ -24,7 +24,6 @@ from pipecat_context_hub.shared.env_keys import DATABASE_URL_ENV
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY
 from pipecat_context_hub.shared.index_lock import RefreshInProgressError
 from pipecat_context_hub.shared.interfaces import FatalIndexError, IndexUnavailableError
-from pipecat_context_hub.shared.model_loading import download_models
 from pipecat_context_hub.shared.paths import redact_home_in_text
 from pipecat_context_hub.shared.terminal import echo, echo_json
 from pipecat_context_hub.shared.versioning import is_version_name, version_order
@@ -101,7 +100,7 @@ def show_command(
     if as_json and version is not None:
         raise click.UsageError("--json lists every version")
     with _database(config):
-        from pipecat_context_hub.builds.versions import version_list
+        from pipecat_context_hub.builds.versions import read_build, version_list
         from pipecat_context_hub.services.index.postgres_versions import read_versions
 
         versions = read_versions(config.storage)
@@ -122,6 +121,8 @@ def show_command(
                 built = f"{row.live.name}, published {row.live.published_at:%Y-%m-%d %H:%M} UTC"
                 if not row.live.readable:
                     built += ", in a format that this hub cannot read"
+                elif read_build(row.live) is None:
+                    built += ", with a lock or report that this hub cannot read"
             notes = [row.state if row.superseded_by is None else f"frozen by {row.superseded_by}"]
             notes += ["latest"] * (row.name == versions.latest) + ["on hold"] * row.hold
             echo(f"{row.name:<6} {built} ({', '.join(notes)})")
@@ -191,12 +192,17 @@ def _create(
     from pipecat_context_hub.builds.builder import Builder
     from pipecat_context_hub.builds.choose import choose_lock
     from pipecat_context_hub.builds.lock import Lock, LockError
-    from pipecat_context_hub.builds.resolve import Resolver
+    from pipecat_context_hub.builds.resolve import Resolver, ResolveError
     from pipecat_context_hub.builds.sources import load_hosted_sources
-    from pipecat_context_hub.services.embedding import EmbeddingIndexWriter, EmbeddingService
+    from pipecat_context_hub.services.embedding import (
+        EmbeddingIndexWriter,
+        EmbeddingService,
+        download_models,
+    )
     from pipecat_context_hub.services.index.postgres_versions import (
         VersionIndexStore,
         confirm_up_to_date,
+        freeze,
         read_versions,
     )
     from pipecat_context_hub.services.ingest.github_ingest import GitHubRepoIngester
@@ -221,16 +227,25 @@ def _create(
     # Nothing is written through this one before there is a store: it makes the clones.
     cloner = GitHubRepoIngester(config, EmbeddingIndexWriter(None, embedding))
     resolver = Resolver(sources, cloner)
-    chosen = choose_lock(
-        name,
-        known,
-        resolver,
-        sources,
-        config.sources,
-        given=given,
-        as_of=as_of,
-        docs_commit=docs_commit,
-    )
+    try:
+        chosen = choose_lock(
+            name,
+            known,
+            resolver,
+            sources,
+            config.sources,
+            given=given,
+            as_of=as_of,
+            docs_commit=docs_commit,
+        )
+    except (LockError, ResolveError):
+        # If a release has ended the version, that holds all the same. Not looked at for a lock
+        # from a file, which says nothing about it, or for an earlier time.
+        if known is not None and given is None and as_of is None and not dry_run:
+            with contextlib.suppress(ResolveError):  # the first error is the one to report
+                if (ended := resolver.superseded_by(name)) is not None:
+                    freeze(config.storage, {name: ended})
+        raise
     lock, superseded_by, compared = chosen.lock, chosen.superseded_by, chosen.compared
     if dry_run:
         echo_json(lock.to_json())
@@ -268,6 +283,8 @@ def fetch_models_command(ctx: click.Context) -> None:
 
     Needs no database. `refresh` and `builds create` download them too.
     """
+    from pipecat_context_hub.services.embedding import download_models
+
     config: HubConfig = ctx.obj["config"]
     try:
         complete = download_models(config)
@@ -281,15 +298,18 @@ def fetch_models_command(ctx: click.Context) -> None:
 
 
 def _baseline(versions: Versions, name: str) -> Baseline | None:
-    """The live build of this version, or for its first one that of the nearest version."""
-    from pipecat_context_hub.builds.checks import Baseline
+    """The live build of this version, or for its first one that of the nearest version. One
+    whose report this hub cannot read is passed over."""
+    from pipecat_context_hub.builds.checks import Baseline, Report, ReportError
 
     order = sorted({*versions.rows, name}, key=version_order)
-    nearest = sorted(
-        (row for row in versions.rows.values() if row.live is not None),
-        key=lambda row: abs(order.index(row.name) - order.index(name)),
-    )
-    if not nearest or nearest[0].live is None:
-        return None
-    live = nearest[0].live
-    return Baseline(live.name, int(json.loads(live.report_json)["total"]))
+    for row in sorted(
+        versions.rows.values(), key=lambda row: abs(order.index(row.name) - order.index(name))
+    ):
+        if row.live is None:
+            continue
+        try:
+            return Baseline(row.live.name, Report.from_json(row.live.report_json).total)
+        except ReportError as exc:
+            logger.warning("The size is not compared with %s. %s", row.live.name, exc)
+    return None

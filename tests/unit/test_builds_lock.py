@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from packaging.version import Version
 
+from pipecat_context_hub.builds.checks import Check, Report, ReportError
 from pipecat_context_hub.builds.lock import Lock, LockError, Source
 from pipecat_context_hub.builds.resolve import Release, final_releases, successor_of
 from pipecat_context_hub.builds.sources import load_hosted_sources, require_hosted
@@ -180,3 +181,56 @@ def test_the_hosted_sources() -> None:
     assert set(SourceConfig().repos) <= set(hosted.repos)
     assert len(hosted.repos) == 16
     assert {"docs", "api", "examples"} == {search.tool for search in hosted.searches}
+
+
+_REPORT = Report(
+    hub_version="0.12.0",
+    built_at="2027-01-01T00:00:00+00:00",
+    seconds=1.5,
+    embedding_model="m",
+    embedding_revision=None,
+    total=3,
+    counts_by_type={"doc": 3},
+    counts_by_repo={"o/a": 3},
+    left_out=["o/b"],
+    checks=[Check("size", True, "ok")],
+    record_digest=_A,
+)
+
+
+def test_a_report_survives_its_text() -> None:
+    assert Report.from_json(_REPORT.to_json()) == _REPORT
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema": 2},
+        {"schema": True},
+        {"schema": None},
+        {"extra": 1},
+        {"total": "3"},
+        {"total": True},
+        {"built_at": "today"},
+        {"built_at": 5},
+        {"checks": None},
+        {"checks": [{"name": "size"}]},
+    ],
+)
+def test_a_report_of_another_hub(change: dict[str, Any]) -> None:
+    with pytest.raises(ReportError):
+        Report.from_json(json.dumps(json.loads(_REPORT.to_json()) | change))
+
+
+@pytest.mark.parametrize("field", [*json.loads(_REPORT.to_json())])
+def test_a_report_without_a_field(field: str) -> None:
+    data = json.loads(_REPORT.to_json())
+    del data[field]
+    with pytest.raises(ReportError):
+        Report.from_json(json.dumps(data))
+
+
+@pytest.mark.parametrize("text", ["", "[]", "1", "null", "{}", "[" * 100_000])
+def test_what_is_no_report(text: str) -> None:
+    with pytest.raises(ReportError):
+        Report.from_json(text)

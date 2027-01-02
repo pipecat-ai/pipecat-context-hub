@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 import psycopg
 
@@ -28,6 +28,7 @@ from pipecat_context_hub.services.index.postgres import (
     _unavailable,
 )
 from pipecat_context_hub.shared.config import StorageConfig
+from pipecat_context_hub.shared.index_metadata import ServedVersion
 from pipecat_context_hub.shared.interfaces import FatalIndexError
 from pipecat_context_hub.shared.versioning import HEAD_SENTINEL, version_order
 
@@ -92,24 +93,28 @@ def _connected(storage: StorageConfig) -> Iterator[_Conn]:
 def _writing(storage: StorageConfig) -> Iterator[_Conn | None]:
     """A connection in a transaction that may change versions. None if there never was one."""
     with _connected(storage) as conn, conn.transaction():
-        # Before all else, because even a read can run the code of whoever owns a view.
-        _refuse_unsafe_objects(conn, _parse_url(storage)[1], command="builds create")
+        # Looked up first: a table that is missing when the owners are checked could be someone
+        # else's view a moment later, and even a read of that runs its owner's code.
         found = conn.execute("SELECT to_regclass('pipecat_hub.locked_build')").fetchone()
-        yield None if found is None or found[0] is None else conn
+        if found is None or found[0] is None:
+            yield None
+            return
+        _refuse_unsafe_objects(conn, _parse_url(storage)[1], command="builds create")
+        yield conn
 
 
 def read_versions(storage: StorageConfig, *, to_write: bool = False) -> Versions:
     """Every version in the database, oldest first. All from one statement, so they fit.
 
     A command that writes what follows from them says so with *to_write*. Then the owners of
-    the tables are checked first, as before every write; readers trust them.
+    the tables are checked before they are read, as in :func:`_writing`; readers trust them.
     """
     with _connected(storage) as conn:
-        if to_write:
-            _refuse_unsafe_objects(conn, _parse_url(storage)[1], command="builds create")
         found = conn.execute("SELECT to_regclass('pipecat_hub.locked_build')").fetchone()
         if found is None or found[0] is None:
             return Versions({}, None)  # nothing was ever built here
+        if to_write:
+            _refuse_unsafe_objects(conn, _parse_url(storage)[1], command="builds create")
         rows = conn.execute(
             "SELECT (SELECT version FROM pipecat_hub.latest), v.name, v.pipecat_version,"
             " v.commits_ahead, v.state, v.frozen_at, v.superseded_by, v.hold, v.checked_at,"
@@ -172,6 +177,22 @@ def confirm_up_to_date(
             )
 
 
+def freeze(storage: StorageConfig, ended: Mapping[str, str]) -> list[str]:
+    """Freeze the active versions among *ended*, each by the release that it names. Gives those."""
+    with _writing(storage) as conn:
+        if conn is None:
+            return []
+        return [
+            name
+            for name, release in ended.items()
+            if conn.execute(
+                "UPDATE pipecat_hub.version SET state = 'frozen', frozen_at = now(),"
+                " superseded_by = %s WHERE name = %s AND state = 'active'",
+                (release, name),
+            ).rowcount
+        ]
+
+
 class VersionIndexStore(PostgresIndexStore):
     """Writes one new build of a version, which starts empty.
 
@@ -230,6 +251,13 @@ class VersionIndexStore(PostgresIndexStore):
         raise VersionChangedError(
             f"{self._address} {what} after this run had looked at it, so nothing is built. Run "
             "the command again"
+        )
+
+    def served_version(self) -> ServedVersion:
+        """The version that is being built, as it is if the build goes live now."""
+        now = datetime.now(UTC)
+        return ServedVersion(
+            self._address, self.state == FROZEN, now if self._compared else None, now
         )
 
     def publish(self, also: Callable[[_Conn, int], None] | None = None) -> None:

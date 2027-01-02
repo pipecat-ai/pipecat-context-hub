@@ -31,7 +31,7 @@ from pipecat_context_hub.cli_install import register_install_command
 from pipecat_context_hub.cli_query import register_query_commands
 from pipecat_context_hub.cli_repos import register_repos_commands, repos_group
 from pipecat_context_hub.shared import env_loading
-from pipecat_context_hub.shared.model_loading import download_command, download_models
+from pipecat_context_hub.shared.model_loading import download_command
 from pipecat_context_hub.shared.config import HubConfig, ServerConfig
 from pipecat_context_hub.shared.env_keys import INDEX_VERSION_ENV
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
@@ -1545,6 +1545,7 @@ def refresh(
     from pipecat_context_hub.services.embedding import (
         EmbeddingIndexWriter,
         EmbeddingService,
+        download_models,
     )
     from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
     from pipecat_context_hub.services.ingest.github_ingest import (

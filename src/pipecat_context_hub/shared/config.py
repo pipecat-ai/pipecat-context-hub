@@ -66,7 +66,7 @@ def _default_database_url() -> SecretStr | None:
     return SecretStr(url) if url else None
 
 
-def _default_index_version() -> str:
+def configured_index_version() -> str:
     """``PIPECAT_HUB_INDEX_VERSION``, or the index of ``refresh`` when it is unset or blank."""
     return os.environ.get(INDEX_VERSION_ENV, "").strip() or LOCAL_INDEX
 
@@ -191,7 +191,7 @@ class StorageConfig(BaseModel):
         ),
     )
     index_version: str = Field(
-        default_factory=_default_index_version,
+        default_factory=configured_index_version,
         description=(
             "Which index of the Postgres database to read (PIPECAT_HUB_INDEX_VERSION): a "
             "version that `builds create` made, such as 1.19, `head`, or `latest`. By "

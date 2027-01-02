@@ -152,6 +152,7 @@ The public view of the tables above, made from one consistent read of them. It i
 
 - `state` is `active` or `frozen`. An optional `"hold": true` stops automatic builds after a rollback.
 - `build` is `null` for a version that is known but has no good build yet. Clients must treat it as unavailable.
+- An optional `"unreadable": true` says that the hub that made the list cannot read the live build, its lock or its report, because a hub of another release wrote them. `built_at` is then `null` and `repos` is empty if they are not known. The other versions are listed as usual.
 - Readers ignore unknown keys. A breaking change raises `schema`.
 - It holds no paths, hostnames, database addresses or error text.
 
@@ -213,11 +214,11 @@ For up to 12 hours after a release, a new version may carry the previous version
 - Store the deprecation map with each versioned build, and read the one that belongs to the build that a tool call uses. `PIPECAT_HUB_INDEX_VERSION` chooses the version that a hub answers from until plan 3.
 - Let `publish()` take further writes into its transaction, for `/latest` and the version's row. All versions share one advisory lock, held by the session that writes. The checks refuse an empty build.
 - Fetch a given commit directly when the clone doesn't have it. `checkout_commit` already checks out one that it has.
-- Resolve a lock from branches and tags. `builds create` for a version that already has a successor resolves it as of the successor's tag and stores it as frozen, so 1.18 is never refreshed. `--docs-commit` overrides the docs commit. With `--as-of TIME`, ignore later tags and take each branch's last first-parent commit before that time. With `--lock FILE`, use the file, which may name only the hosted sources, and as the release only the commit of its tag.
+- Resolve a lock from branches and tags. `builds create` for a version that already has a successor resolves it as of the successor's tag and stores it as frozen, so 1.18 is never refreshed. The successor is the lowest later version, but the sources stop at the first later release that came out: 2.0.0 can be older than 1.20.0. `--docs-commit` overrides the docs commit. With `--as-of TIME`, ignore later tags and take each branch's last first-parent commit before that time. With `--lock FILE`, use the file, which may name only the hosted sources, and a release only with the tag and commit that GitHub lists for it. That is checked before the version gets a row.
 - Read the docs with `git show <commit>:llms-full.txt`, apply the crawler's size limit, and pass the text to `DocsCrawler.ingest(prefetched_text=…)`. It reports text without any page as an error, which fails the build.
 - Write a builder that composes the existing ingesters over an empty index. Don't call `refresh`: most of its code handles changes to an existing index. Move two things into helpers that both use, so they can't drift: deciding which Pipecat release the checkout is, which now labels every source record, and the metadata stamped for it.
 - An answer from a version never advises `refresh`, which doesn't change one. A frozen version gets no age notice. An active one gets it when the last comparison with its sources, not the build, is too old. One that was never compared, because its lock came from a file or from `--as-of`, counts from its build.
-- One place, `builds/choose.py`, decides which lock a run builds and refuses one that names sources that are not hosted or are excluded here. A frozen version that has to be looked up is refused if GitHub no longer lists the release that froze it.
+- One place, `builds/choose.py`, decides which lock a run builds and refuses one that names sources that are not hosted or are excluded here. A frozen version that has to be looked up is refused if GitHub no longer lists the release that froze it. An ended version is frozen even if its stored lock is refused.
 - Dropped: a clone cache path of its own in `StorageConfig`. The clones of a build stay in `data_dir / "repos"`, as for `refresh`, and nothing needs them elsewhere.
 - Run the checks below on the unpublished build, store the report, then publish.
 - Record build time, database size of a build and clone cache size under Findings.

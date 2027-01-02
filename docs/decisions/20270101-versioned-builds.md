@@ -9,6 +9,8 @@
 
 ## Decision
 
+The rule of 20260218-docs-source.md stays: the docs come only from `llms-full.txt`. What changes is where a versioned build reads that file: not from the website, but at a pinned commit of `pipecat-ai/docs`.
+
 `llms-full.txt` stays the only source of documentation. `refresh` reads it from `https://docs.pipecat.ai/llms-full.txt`. `builds create` reads the same file from one commit of `pipecat-ai/docs`: of the `production` branch for a release, and of `next/pipecat` for `head`. A versioned build starts empty and holds what its lock names, one commit for the docs and for each repo. It goes live only if no source had an error and every check in `builds/checks.py` passed.
 
 ## Why

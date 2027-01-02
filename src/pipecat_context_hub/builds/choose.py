@@ -21,17 +21,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pipecat_context_hub.builds.lock import Lock, LockError
+from pipecat_context_hub.builds.resolve import ended_by
 from pipecat_context_hub.builds.sources import HostedSources, require_hosted
 from pipecat_context_hub.services.ingest.github_ingest import (
     commit_is_tainted,
     repo_ref_is_tainted,
 )
+from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO
 from pipecat_context_hub.shared.config import SourceConfig
 from pipecat_context_hub.shared.env_keys import TAINTED_REFS_ENV, TAINTED_REPOS_ENV
 from pipecat_context_hub.shared.repo_slug import slug_key
+from pipecat_context_hub.shared.versioning import HEAD_SENTINEL
 
 if TYPE_CHECKING:
-    from pipecat_context_hub.builds.resolve import Resolver
+    from pipecat_context_hub.builds.resolve import Release, Resolver
     from pipecat_context_hub.services.index.postgres_versions import VersionRow
 
 
@@ -72,7 +75,9 @@ def choose_lock(
 
     if given is not None:
         allowed(given)  # before the first clone is made
-        return Chosen(given, None if frozen else resolver.superseded_by(name), compared=False)
+        releases = resolver.releases()
+        _require_released(given, releases)
+        return Chosen(given, None if frozen else ended_by(name, releases), compared=False)
     if stored is not None:
         # Looked at before the branches are, which may not have a commit for an ended version.
         ended = None if frozen else resolver.superseded_by(name)
@@ -92,6 +97,20 @@ def choose_lock(
         None if frozen else ended,
         compared=ended is None and as_of is None and docs_commit is None,
     )
+
+
+def _require_released(lock: Lock, releases: list[Release]) -> None:
+    """Refuse a lock for a release that GitHub does not list, before the version gets a row that
+    nothing ever deletes."""
+    source = lock.repos[_FRAMEWORK_REPO]
+    named = (lock.pipecat_version, source.ref, source.commit)
+    if lock.version != HEAD_SENTINEL and named not in {
+        (str(r.version), r.tag, r.commit) for r in releases
+    }:
+        raise LockError(
+            f"{_FRAMEWORK_REPO} has no tag {source.ref} of the commit {source.commit} for a "
+            f"final release {lock.pipecat_version}"
+        )
 
 
 def _require_allowed(

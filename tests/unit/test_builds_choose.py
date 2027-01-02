@@ -28,6 +28,7 @@ from pipecat_context_hub.services.index.postgres_versions import (  # noqa: E402
     VersionRow,
 )
 from pipecat_context_hub.shared.config import SourceConfig  # noqa: E402
+from pipecat_context_hub.shared.versioning import version_order  # noqa: E402
 
 _NOW = datetime(2027, 3, 1, tzinfo=UTC)
 _SOURCES = load_hosted_sources()
@@ -37,6 +38,7 @@ _TAGS = {
     "1.19.0": datetime(2027, 1, 1, tzinfo=UTC),
     "1.20.0": datetime(2027, 2, 1, tzinfo=UTC),
     "1.20.1": datetime(2027, 2, 2, tzinfo=UTC),
+    "2.0.0": datetime(2027, 1, 15, tzinfo=UTC),  # before a minor release of 1
 }
 
 
@@ -75,7 +77,8 @@ class _Resolver(Resolver):
     ) -> Resolved:
         known = [r for r in releases if as_of is None or _TAGS[str(r.version)] < as_of]
         ended = ended_by(version, known)
-        self.until.append(as_of if ended is None else _TAGS[ended])
+        later = [_TAGS[str(r.version)] for r in known if r.minor > version_order(version)]
+        self.until.append(min(later, default=as_of))
         return Resolved(_lock("c"), ended)
 
     def clone(self, slug: str) -> Path:
@@ -90,7 +93,12 @@ _ORIGINS: dict[str, dict[str, Any]] = {
     "docs": {"docs_commit": "d" * 40},
 }
 _STATES = ["unknown", "active", "active live", "frozen", "frozen live", "frozen by nobody"]
-_SUCCESSORS = {"none": ["1.19.0"], "there": ["1.19.0", "1.20.0"], "another": ["1.19.0", "1.20.1"]}
+_SUCCESSORS = {
+    "none": ["1.19.0"],
+    "there": ["1.19.0", "1.20.0"],
+    "another": ["1.19.0", "1.20.1"],
+    "major first": ["1.19.0", "1.20.0", "2.0.0"],
+}
 
 
 def _row(state: str, lock: Lock) -> VersionRow | None:
@@ -136,20 +144,22 @@ def test_every_origin_and_state(origin: str, state: str, successor: str) -> None
     someone who edits the table can make."""
     tags = _SUCCESSORS[successor]
     frozen, live = state.startswith("frozen"), "live" in state
-    ended = {"none": None, "there": "1.20.0", "another": "1.20.1"}[successor]
+    ended = {"none": None, "another": "1.20.1"}.get(successor, "1.20.0")
     if origin == "file":
         expected = "f"
     elif origin == "plain" and live and (frozen or ended):
         expected = "5"
     else:
         expected = "c"
-    if expected == "c" and frozen and (successor != "there" or "nobody" in state):
+    if expected == "c" and frozen and ("1.20.0" not in tags or "nobody" in state):
         with pytest.raises(ResolveError, match="1.19 was frozen by"):
             _choose(origin, state, tags)
         return
     chosen, until = _choose(origin, state, tags)
     assert chosen.lock == _lock(expected)
-    seen = None if origin == "early" else ended
+    seen = ended
+    if origin == "early":  # the day before 1.20.0
+        seen = "2.0.0" if "2.0.0" in tags else None
     assert chosen.superseded_by == (None if frozen else seen)
     # Today's branches are followed only by a version that goes on.
     newest = until == [None]
@@ -158,6 +168,63 @@ def test_every_origin_and_state(origin: str, state: str, successor: str) -> None
         assert not frozen and ended is None
     if frozen and until:
         assert until[0] is not None and until[0] <= _TAGS["1.20.0"]
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("by", ["1.19.0", "1.20.0", "2.0.0", "1.20.1"])
+@pytest.mark.parametrize("tags", [*_SUCCESSORS.values(), ["1.19.0", "2.0.0"]])
+def test_the_release_that_froze_it(tags: list[str], by: str, live: bool) -> None:
+    """Any later release may have done it, as long as GitHub still lists it."""
+    row = _row("frozen live" if live else "frozen", _lock("5"))
+    assert row is not None
+    row, resolver = replace(row, superseded_by=by), _Resolver(tags)
+
+    def choose(**options: Any) -> Any:
+        return choose_lock("1.19", row, resolver, _SOURCES, SourceConfig(), **options)
+
+    if live:
+        assert choose().lock == _lock("5")
+    for options in ({"docs_commit": "d" * 40}, *([] if live else [{}])):
+        if by in tags and by != "1.19.0":
+            assert choose(**options).superseded_by is None  # the row keeps what it says
+            assert resolver.until[-1] == min(_TAGS[tag] for tag in tags if tag != "1.19.0")
+        else:
+            with pytest.raises(ResolveError, match="1.19 was frozen by"):
+                choose(**options)
+
+
+@pytest.mark.parametrize("state", _STATES)
+@pytest.mark.parametrize(
+    "version, pipecat, ref, digit, listed",
+    [
+        ("1.19", "1.19.0", "v1.19.0", "a", True),
+        ("1.19", "1.19.0", "v1.19.0", "b", False),
+        ("1.19", "1.19.0", "main", "a", False),
+        ("1.19", "1.19.7", "v1.19.7", "a", False),
+        ("1.91", "1.91.0", "v1.91.0", "a", False),
+        ("1.20", "1.20.0rc1", "v1.20.0rc1", "a", False),
+        ("head", "1.19.0", "main", "b", True),  # between two releases
+    ],
+)
+def test_a_lock_from_a_file_names_a_release(
+    state: str, version: str, pipecat: str, ref: str, digit: str, listed: bool
+) -> None:
+    lock = _lock("f")
+    framework = Source(ref, digit * 40)
+    lock = replace(
+        lock, version=version, pipecat_version=pipecat, repos=lock.repos | {_PIPECAT: framework}
+    )
+    resolver = _Resolver(_SUCCESSORS["there"])
+    row = _row(state, _lock("5"))
+
+    def choose() -> Any:
+        return choose_lock(version, row, resolver, _SOURCES, SourceConfig(), given=lock)
+
+    if listed:
+        assert choose().lock == lock
+    else:
+        with pytest.raises(LockError, match=f"no tag {ref} of the commit"):
+            choose()
 
 
 @pytest.mark.parametrize("state", ["active live", "frozen live"])

@@ -10,11 +10,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import json
 import logging
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,6 +23,7 @@ from git.exc import BadName, BadObject, GitCommandError
 from pipecat_context_hub.builds.checks import (
     Baseline,
     Check,
+    Report,
     check_records,
     check_release,
     check_searches,
@@ -67,8 +66,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-REPORT_SCHEMA = 1
-
 
 class BuildFailedError(RuntimeError):
     """The build is not fit to be published. The message names every reason."""
@@ -84,28 +81,6 @@ def _git_failures(slug: str) -> Iterator[None]:
         yield
     except (GitCommandError, BadName, BadObject, ValueError) as exc:
         raise BuildFailedError([clone_failure_message(slug, exc)]) from exc
-
-
-@dataclass(frozen=True)
-class Report:
-    """What is known about a build, stored beside it."""
-
-    hub_version: str
-    built_at: str
-    seconds: float
-    embedding_model: str
-    embedding_revision: str | None
-    total: int
-    counts_by_type: dict[str, int]
-    counts_by_repo: dict[str, int]
-    #: The hosted repos that did not exist yet when this version ended.
-    left_out: list[str]
-    checks: list[Check]
-    record_digest: str
-    schema: int = REPORT_SCHEMA
-
-    def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=2)
 
 
 class Builder:
@@ -241,6 +216,9 @@ class Builder:
             # no files, and an interrupted one not all of them.
             with _git_failures(slug):
                 self._github.checkout_commit(path, source.commit)
+                # An interrupted checkout of another commit leaves files that this one does not
+                # know. After the reset, whose index says which those are.
+                GitRepo(str(path)).git.clean("-ffdx")
             return path
 
         return await asyncio.to_thread(check_out)

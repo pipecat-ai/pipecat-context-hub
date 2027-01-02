@@ -1,8 +1,10 @@
-"""The checks that a build must pass before it is published."""
+"""The checks that a build must pass before it is published, and the report that keeps them."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import asdict, dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from pipecat_context_hub.builds.lock import Lock
@@ -17,12 +19,59 @@ if TYPE_CHECKING:
 #: A build may have this share of the records of the one that it is compared with.
 SMALLEST_SHARE = 0.8
 
+REPORT_SCHEMA = 1
+
 
 @dataclass(frozen=True)
 class Check:
     name: str
     passed: bool
     detail: str
+
+
+class ReportError(ValueError):
+    """A stored text that is not a report of this hub's schema."""
+
+
+@dataclass(frozen=True)
+class Report:
+    """What is known about a build, stored beside it. Another field is another schema."""
+
+    hub_version: str
+    built_at: str
+    seconds: float
+    embedding_model: str
+    embedding_revision: str | None
+    total: int
+    counts_by_type: dict[str, int]
+    counts_by_repo: dict[str, int]
+    #: The hosted repos that did not exist yet when this version ended.
+    left_out: list[str]
+    checks: list[Check]
+    record_digest: str
+    schema: int = REPORT_SCHEMA
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=2)
+
+    @classmethod
+    def from_json(cls, text: str) -> Report:
+        """Read a stored report. Another version of the hub may have written it."""
+        try:
+            data = json.loads(text)
+            if type(data["schema"]) is not int or data["schema"] != REPORT_SCHEMA:
+                raise ReportError(
+                    f"This hub reads reports of schema {REPORT_SCHEMA}, not {data['schema']!r}"
+                )
+            report = cls(**{**data, "checks": [Check(**check) for check in data["checks"]]})
+            datetime.fromisoformat(report.built_at)
+            if type(report.total) is not int:
+                raise TypeError("`total` is not a number")
+        except ReportError:
+            raise
+        except (KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise ReportError(f"The report of the build cannot be read: {exc!r}") from exc
+        return report
 
 
 @dataclass(frozen=True)

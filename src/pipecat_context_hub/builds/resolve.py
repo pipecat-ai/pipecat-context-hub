@@ -80,8 +80,9 @@ def final_releases(ls_remote: str) -> list[Release]:
 
 
 def successor_of(minor: tuple[float, float], releases: Iterable[Release]) -> Release | None:
-    """The release that ended *minor*: the first one of the next minor or major version.
-    None for that of head, which never ends."""
+    """The release that *minor* is said to have ended by: the lowest later version. None for
+    head, which never ends. It need not be the first one that came out: 2.0.0 can be older than
+    1.20.0. So where the sources of *minor* stop is decided by the time of all later ones."""
     return min((r for r in releases if r.minor > minor), default=None)
 
 
@@ -135,15 +136,16 @@ class Resolver:
 
         *docs_commit* is used for the docs instead of a branch. *frozen_by* is the release that
         is known to have ended the version. Without that one there is no telling where the
-        version stops, so it is refused, also if GitHub now lists another one.
+        version stops, so it is refused, also if GitHub lists other later ones.
         """
         before = self.releases()
         for _ in range(2):
-            if frozen_by is not None and (ended := ended_by(version, before)) != frozen_by:
+            if frozen_by is not None and frozen_by not in {
+                str(r.version) for r in before if r.minor > version_order(version)
+            }:
                 raise ResolveError(
-                    f"{version} was frozen by {frozen_by}, but by the releases that GitHub lists "
-                    f"{'nothing' if ended is None else ended} ended it. So its sources cannot be "
-                    "looked up. Name them with --lock"
+                    f"{version} was frozen by {frozen_by}, which is not among the later releases "
+                    "that GitHub lists. So its sources cannot be looked up. Name them with --lock"
                 )
             self._clones.clear()  # so that every commit is newer than that list
             resolved = self._resolve(version, before, as_of, docs_commit)
@@ -185,9 +187,10 @@ class Resolver:
             pipecat_version = str(newest.version)
             framework = Source(newest.tag, newest.commit)
             docs_branch = sources.docs_branch
-        # Everything else stops where the next version starts. Of Pipecat itself, a patch that
-        # came later still belongs to this one.
-        until = as_of if successor is None else self._released_at(successor)
+        # Everything else stops where the first later version starts. Of Pipecat itself, a patch
+        # that came later still belongs to this one.
+        later = [] if successor is None else [r for r in releases if r.minor >= successor.minor]
+        until = min(map(self._released_at, later), default=as_of)
 
         repos = {_FRAMEWORK_REPO: framework}
         for slug in sources.repos:
