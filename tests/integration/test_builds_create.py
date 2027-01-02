@@ -493,6 +493,8 @@ def test_a_version_that_changes_under_a_run(
 def test_a_build_that_goes_live_while_the_old_one_is_confirmed(world: _World) -> None:
     """The run waits for the row that the publishing one holds, and then must see its build."""
     _ok(world.create("1.19"))
+    # Two builds of one second would have the same name.
+    world.admin.execute("UPDATE pipecat_hub.locked_build SET name = 'older'")
     read = read_versions(world.storage()).rows["1.19"]
     _ok(world.create("1.19", "--force"))
     newer = world.show()["versions"]["1.19"]["build"]
