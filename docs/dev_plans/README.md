@@ -3,7 +3,7 @@
 ## Current Tasks
 | Date | Type | Name | Status | Assignee | Branch | Plan |
 |---|---|---|---|---|---|---|
-| 2026-12-28 | feature | Versioned builds and release rollover for the global hub (plan 2): locked builds, version list, 1.19 stops refreshing when 1.20 ships | Phase 1 in review | vr000m | `claude/project-thread-9qm2dx` | `20261228-feature-versioned-builds.md` |
+| 2026-12-28 | feature | Versioned builds and release rollover for the global hub (plan 2): locked builds, version list, 1.19 stops refreshing when 1.20 ships | Phase 1 in review (PR #187) | vr000m | `claude/project-thread-9qm2dx` | `20261228-feature-versioned-builds.md` |
 | 2026-10-15 | feature | Windows index locking: shared locks via `LockFileEx`, `--reset-index` vs running `serve`, Windows CI for the lock path | Planned (design notes) | vr000m | _(not started)_ | `20261015-feature-windows-index-locking.md` |
 | 2026-10-17 | feature | Repo catalog PR 1: catalog, generator and the `repos` command | Complete (signed off 2026-10-17; Phases 1, 2a-2d implemented; PR #144 merged) | vr000m | `feature/repo-catalog-pr1` | `20261017-feature-repo-catalog-pr1-catalog-and-repos.md` |
 

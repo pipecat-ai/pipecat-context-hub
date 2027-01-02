@@ -6,6 +6,7 @@ This document covers the Pipecat Context Hub MCP server and its refresh/runtime
 pipeline:
 
 - `pipecat-context-hub refresh`
+- `pipecat-context-hub builds create`, which builds one Pipecat version in Postgres
 - `pipecat-context-hub serve`, over stdio or HTTP (`--transport http`)
 - local Chroma/SQLite persistence under `storage.data_dir`
 - the optional index in Postgres (`PIPECAT_HUB_DATABASE_URL`)
@@ -47,7 +48,8 @@ Out of scope for this document unless they directly affect the server runtime:
 
 Path:
 
-- `docs.pipecat.ai/llms-full.txt`
+- `docs.pipecat.ai/llms-full.txt`, or for `builds create` the same file at a pinned
+  commit of `pipecat-ai/docs`
 - [`docs_crawler.py`](../../src/pipecat_context_hub/services/ingest/docs_crawler.py)
 - local chunking and index writes
 
@@ -296,6 +298,10 @@ Current controls:
 - each refresh fills a separate build and makes it live in one step, so an
   interrupted one changes nothing. `refresh --reset-index` can publish a partial
   index, and its summary says which sources failed
+- `builds create` takes its sources only from `data/hosted_sources.toml`. A lock, from a
+  file or from the database, may name no others, and its Pipecat commit must be the one
+  of the release tag. Any ingest error or failed check stops it from being published
+- the ownership check also covers the tables that versions share
 
 Not mitigated:
 
@@ -308,6 +314,8 @@ Not mitigated:
 - **database rights**: the hub cannot tell if an administrator granted too much.
   `TRIGGER` on its tables lets another user run code with the rights of the user that
   runs `refresh`
+- **commits of forks**: GitHub also gives the commits of a fork by their SHA. A lock from a
+  file can name one for a source other than Pipecat. `builds create` warns and builds it
 - **the log can name the database user and the server's IP address**
 
 [Keeping the index in Postgres](../configuration.md#keeping-the-index-in-postgres)

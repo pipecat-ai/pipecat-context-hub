@@ -19,7 +19,7 @@ This changelog retains repository and Context Hub package history.
   from. `builds show` lists the versions, and `PIPECAT_HUB_INDEX_VERSION` chooses the one that a hub
   answers from. Existing indexes work as before, and so does `refresh`, but it refuses to run while
   `PIPECAT_HUB_INDEX_VERSION` names a version: unset it to refresh the local index. On a machine that only serves
-  versions, `builds fetch-models` downloads the models. `get_hub_status` has two new fields,
+  versions, `builds fetch-models` downloads the models, and `install` does so instead of a `refresh`. `get_hub_status` has two new fields,
   `index_version` and `index_version_checked_at`. See "Versioned builds" in `docs/cli.md`.
 
 ### Fixed

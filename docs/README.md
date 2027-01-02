@@ -66,6 +66,8 @@ local files. Two options change that:
   [Serving over HTTP](https://github.com/pipecat-ai/pipecat-context-hub/blob/main/docs/cli.md#serving-over-http).
 - `PIPECAT_HUB_DATABASE_URL` keeps the index in Postgres with pgvector. See
   [Keeping the index in Postgres](https://github.com/pipecat-ai/pipecat-context-hub/blob/main/docs/configuration.md#keeping-the-index-in-postgres).
+  One database can hold several Pipecat versions:
+  [Versioned builds](https://github.com/pipecat-ai/pipecat-context-hub/blob/main/docs/cli.md#versioned-builds).
 
 ## Documentation
 

@@ -202,7 +202,7 @@ For up to 12 hours after a release, a new version may carry the previous version
 
 ### Phase 1: Build one version from a lock
 
-**Impl files:** `src/pipecat_context_hub/builds/{__init__,lock,sources,resolve,choose,builder,checks,versions}.py, src/pipecat_context_hub/data/hosted_sources.toml, src/pipecat_context_hub/cli_builds.py, src/pipecat_context_hub/cli.py, src/pipecat_context_hub/shared/{config,index_metadata}.py, src/pipecat_context_hub/services/ingest/github_ingest.py, src/pipecat_context_hub/services/index/{postgres,postgres_versions,reopening}.py`
+**Impl files:** `src/pipecat_context_hub/builds/{__init__,lock,sources,resolve,choose,builder,checks,versions}.py, src/pipecat_context_hub/data/hosted_sources.toml, src/pipecat_context_hub/cli_builds.py, src/pipecat_context_hub/cli.py, src/pipecat_context_hub/cli_install.py, src/pipecat_context_hub/shared/{config,index_metadata}.py, src/pipecat_context_hub/services/ingest/github_ingest.py, src/pipecat_context_hub/services/index/{postgres,postgres_versions,reopening}.py`
 **Test files:** `tests/unit/test_builds_lock.py, tests/unit/test_builds_choose.py, tests/integration/test_builds_create.py, tests/integration/_release_world.py`
 **Test command:** `uv run pytest tests/unit/test_builds_lock.py tests/unit/test_builds_choose.py tests/integration/test_builds_create.py -v`
 **Validation cmd:** `uv run pipecat-context-hub builds create --version 1.19`
@@ -220,6 +220,8 @@ For up to 12 hours after a release, a new version may carry the previous version
 - An answer from a version never advises `refresh`, which doesn't change one. A frozen version gets no age notice. An active one gets it when the last comparison with its sources, not the build, is too old. One that was never compared, because its lock came from a file or from `--as-of`, counts from its build.
 - One place, `builds/choose.py`, decides which lock a run builds and refuses one that names sources that are not hosted or are excluded here. A frozen version that has to be looked up is refused if GitHub no longer lists the release that froze it. An ended version is frozen even if its stored lock is refused.
 - Dropped: a clone cache path of its own in `StorageConfig`. The clones of a build stay in `data_dir / "repos"`, as for `refresh`, and nothing needs them elsewhere.
+- `refresh` and a build of a version hold different locks, so a short common one covers the creation of the schema and the shared tables. A build of any version drops the unfinished builds of all versions, because one that was frozen meanwhile is never built again.
+- Where a version is chosen, `install` downloads the models instead of running `refresh`, which refuses to run there.
 - Run the checks below on the unpublished build, store the report, then publish.
 - Record build time, database size of a build and clone cache size under Findings.
 
@@ -235,7 +237,7 @@ For up to 12 hours after a release, a new version may carry the previous version
 - `builds check` lists the release tags and freezes what has a successor. It builds nothing, takes no run lock, and finishes in seconds, so it can run every hour. `builds update` starts with the same function.
 - A build looks at its version's state before each source and stops if it was frozen. Just before publishing, it lists the tags once more.
 - `/head` isn't paused by a release. If 1.20 and `/head` are both due, 1.20 is built first.
-- `builds update` checks the releases first and freezes what it must, even while another run is busy. Then it takes one advisory lock for all versions, drops unfinished builds of version addresses, and decides. It builds a new version if there is one, then it refreshes the active version and `head` when they are due and their lock has changed. If a release stops a refresh of 1.19, the same run goes on to build 1.20. One failed build doesn't stop the others; the exit code reports it. `create`, `rollback`, `resume` and `thaw` take the same lock.
+- `builds update` checks the releases first and freezes what it must, even while another run is busy. Then it takes one advisory lock for all versions, drops unfinished builds of version addresses (since phase 1 every build of a version does), and decides. It builds a new version if there is one, then it refreshes the active version and `head` when they are due and their lock has changed. If a release stops a refresh of 1.19, the same run goes on to build 1.20. One failed build doesn't stop the others; the exit code reports it. `create`, `rollback`, `resume` and `thaw` take the same lock.
 - Recheck the tags after resolving a lock. If they changed, start the decision again, once.
 - When two releases appeared since the last run, build the skipped one as of the next one's tag time and freeze it, so that no version is missing.
 - On an empty database, build only the newest version and `head`. Others are added with `builds create`.
