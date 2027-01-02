@@ -279,7 +279,7 @@ def _create(
                 builder.run(baseline=_baseline(versions, name), accept_shrink=accept_shrink)
             )
         except BaseException:
-            # Not needed for a correct state: the next build of this version would do it.
+            # Not needed for a correct state: the next build of any version would do it.
             with contextlib.suppress(FatalIndexError):
                 store.drop()
             raise

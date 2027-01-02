@@ -1472,6 +1472,10 @@ class PostgresIndexStore(NoVersion):
 
         The others are what an interrupted refresh left, published or not. A failure does
         not stop the refresh, and the next one tries again.
+
+        A build of a version does this for all versions, because nothing may ever build the
+        interrupted one again once it is frozen. They share one write lock, so none of them is
+        being built now. The builds of ``refresh``, which has another lock, are left alone.
         """
 
         def failed(exc: psycopg.Error) -> None:
@@ -1486,9 +1490,9 @@ class PostgresIndexStore(NoVersion):
                 old = self._conn.execute(
                     "SELECT b.id FROM pipecat_hub.build b"
                     " LEFT JOIN pipecat_hub.live l USING (address)"
-                    " WHERE b.address = %s AND b.id IS DISTINCT FROM l.build"
+                    " WHERE (b.address = %s) = %s AND b.id IS DISTINCT FROM l.build"
                     " AND b.id IS DISTINCT FROM l.previous",
-                    (self._address,),
+                    (LOCAL_INDEX, self._address == LOCAL_INDEX),
                 ).fetchall()
             except psycopg.Error as exc:
                 failed(exc)

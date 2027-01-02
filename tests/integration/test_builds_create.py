@@ -570,6 +570,25 @@ def test_interrupted_right_after_publishing(world: _World, monkeypatch: pytest.M
     assert world.show()["versions"]["1.19"]["build"] is not None and world.tables() == 1
 
 
+def test_an_interrupted_build_of_a_version_that_froze_meanwhile(world: _World) -> None:
+    """Nothing builds that version again, so the next build of another one cleans up."""
+    _ok(world.create("1.19"))
+    read = read_versions(world.storage()).rows["1.19"]
+    # As a process that was killed leaves it.
+    VersionIndexStore(world.storage(), "1.19", "1.19.0", None, read, compared=True).close()
+    PostgresIndexStore(world.storage()).close()  # that of a `refresh` is not its to delete
+    assert world.tables() == 3
+    world.release("1.20.0")
+    assert "up to date" in _ok(world.create("1.19"))
+    assert world.tables() == 3
+    _ok(world.create("1.20"))
+    assert world.tables() == 3
+    left = world.admin.execute(
+        "SELECT address, published_at IS NULL FROM pipecat_hub.build ORDER BY address"
+    ).fetchall()
+    assert sorted(left) == [("1.19", False), ("1.20", False), ("local", True)]
+
+
 def test_a_version_is_published_only_with_its_lock(world: _World) -> None:
     store = VersionIndexStore(world.storage(), "1.19", "1.19.0", None, None, compared=True)
     try:
