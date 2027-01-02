@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from unittest.mock import MagicMock
 
@@ -350,7 +351,7 @@ def test_discovery_yields_code_files_does_not_count_a_symlink(tmp_path: Path) ->
     example = tmp_path / "repo" / "examples" / "voice" / "one"
     example.mkdir(parents=True)
     (example / "linked.py").symlink_to(outside)
-    with pytest.raises(AssertionError, match="has code files to index"):
+    with pytest.raises(AssertionError, match="has source code to index"):
         invariants.assert_discovery_yields_code_files(tmp_path / "repo")
 
     (example / "bot.py").write_text("# real\n")
@@ -584,8 +585,30 @@ def test_discovery_yields_code_files_counts_what_is_indexed(
     if is_indexed:
         invariants.assert_discovery_yields_code_files(tmp_path)
     else:
-        with pytest.raises(AssertionError, match="has code files to index"):
+        with pytest.raises(AssertionError, match="has source code to index"):
             invariants.assert_discovery_yields_code_files(tmp_path)
+
+
+@pytest.mark.parametrize("config", ["compose.yaml", "package.json", "pyproject.toml", "a.yml"])
+@pytest.mark.parametrize("folder", ["examples", "examples/voice", "examples/voice/one", "kit", "."])
+def test_config_alone_is_no_source_code(tmp_path: Path, folder: str, config: str) -> None:
+    """All source code of the examples is gone. No other invariant fails then."""
+    _write_bot(tmp_path, f"{folder}/{config}", "{}")
+    checks: list[Callable[[], None]] = [
+        lambda: invariants.assert_no_example_dir_missed(tmp_path),
+        lambda: invariants.assert_every_discovered_dir_has_taxonomy_entry(
+            tmp_path, TaxonomyBuilder()
+        ),
+        lambda: invariants.assert_no_junk_entries(tmp_path, TaxonomyBuilder()),
+        lambda: check_pipecat_drift._check_capability_tags(tmp_path),
+    ]
+    for check in checks:
+        check()
+    with pytest.raises(AssertionError, match="has source code to index"):
+        invariants.assert_discovery_yields_code_files(tmp_path)
+
+    _write_bot(tmp_path, f"{folder}/app.ts")
+    invariants.assert_discovery_yields_code_files(tmp_path)
 
 
 def _write_bot(root: Path, path: str, code: str = "import openai\n") -> None:

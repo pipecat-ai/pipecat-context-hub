@@ -49,17 +49,19 @@ def _iter_discovered_dirs(repo_root: Path) -> list[Path]:
 
 
 def assert_discovery_yields_code_files(repo_root: Path) -> None:
-    """At least one discovered example dir must have a file that ingest indexes.
+    """At least one discovered example dir must have source code that ingest indexes.
 
     Catches the original regression where the discovery layer silently stopped
     returning anything (e.g. because ``examples/foundational/`` was removed and
-    no fallback fired).
+    no fallback fired). Config alone does not count: the other invariants check what
+    there is, so they pass on a repo whose examples have lost all their source code.
     """
     discovered = _iter_discovered_dirs(repo_root)
     assert discovered, f"No example dirs discovered under {repo_root}"
-    assert any(_example_code_files(d, repo_root, discovered) for d in discovered), (
-        f"No discovered example dir under {repo_root} has code files to index, "
-        f"with extensions {sorted(_CODE_EXTENSIONS)}; discovered={discovered!r}"
+    files = [f for d in discovered for f in _example_code_files(d, repo_root, discovered)]
+    assert any(f.suffix in _SOURCE_EXTENSIONS for f in files), (
+        f"No discovered example dir under {repo_root} has source code to index, "
+        f"with extensions {sorted(_SOURCE_EXTENSIONS)}; discovered={discovered!r}"
     )
 
 

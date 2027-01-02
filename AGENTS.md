@@ -376,7 +376,8 @@ vendored snapshots of the upstream pipecat and pipecat-examples repos. They
 run on every `pytest` invocation and have no `smoke` marker — no opt-in
 needed. The Seam 1 contract (every dir returned by
 `_find_example_dirs` has a matching `taxonomy_lookup[rel]` entry) is
-what these tests enforce. `assert_no_example_dir_missed` checks the other
+what these tests enforce. `assert_discovery_yields_code_files` fails if no discovered
+example has source code: the others pass then. `assert_no_example_dir_missed` checks the other
 direction: no source file of an example, the repo root included, is outside the
 discovered dirs.
 `assert_capability_tags_non_empty` wants tags only of an example with source code.
