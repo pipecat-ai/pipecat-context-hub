@@ -97,6 +97,10 @@ class CapabilityTag(BaseModel):
     )
 
 
+KEY_FILES_CAP = 20
+"""Most ``key_files`` of an example. It can have hundreds of files, and each search hit has the list."""
+
+
 class TaxonomyEntry(BaseModel):
     """Metadata record for a single example in the taxonomy.
 
@@ -134,7 +138,8 @@ class TaxonomyEntry(BaseModel):
     key_files: list[str] = Field(
         default_factory=list,
         description=(
-            "Primary files in this example, at most 20, as paths from the repo root, like `path`. "
+            f"Primary files in this example, at most {KEY_FILES_CAP}, as paths from the repo root, "
+            "like `path`. "
             "Files in subfolders are named only if no Python file is directly in the example's "
             "folder; never those of an example that is the repo root. An index from before this "
             "version can hold bare file names, and more of them, until `refresh --force`. "
@@ -417,7 +422,8 @@ class ExampleHit(BaseModel):
     key_files: list[str] = Field(
         default_factory=list,
         description=(
-            "Primary files in this example, at most 20, as paths from the repo root, like `path`. "
+            f"Primary files in this example, at most {KEY_FILES_CAP}, as paths from the repo root, "
+            "like `path`. "
             "An index from before this version can hold bare file names, and more of them, until "
             "`refresh --force`."
         ),

@@ -24,7 +24,7 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     is_plain_file,
     read_file,
 )
-from pipecat_context_hub.shared.types import CapabilityTag, TaxonomyEntry
+from pipecat_context_hub.shared.types import KEY_FILES_CAP, CapabilityTag, TaxonomyEntry
 
 # ---------------------------------------------------------------------------
 # Capability inference patterns
@@ -128,9 +128,6 @@ _DIR_TAG_MAP: dict[str, str] = {
     "chatbot": "chatbot",
     "storytelling": "storytelling",
 }
-
-# An example can have hundreds of files, and each search hit in it carries this list.
-_MAX_KEY_FILES = 20
 
 # Regex to detect a numbered foundational directory like "07-interruptible".
 _FOUNDATIONAL_DIR_RE = re.compile(r"^\d{2,}-")
@@ -265,7 +262,7 @@ def _find_key_files(files: list[Path], example_dir: Path, repo_root: Path) -> li
     in its subfolders follow, the shallowest first; of the repo root, never. Hidden
     subfolders count only if the other ones hold no Python file.
 
-    At most ``_MAX_KEY_FILES`` are named. If that would leave out every Python file, the first
+    At most ``KEY_FILES_CAP`` are named. If that would leave out every Python file, the first
     one takes the last place, so a list that had one still does.
     """
     # As POSIX: Windows sorts paths without case, and an index must not depend on that.
@@ -278,7 +275,7 @@ def _find_key_files(files: list[Path], example_dir: Path, repo_root: Path) -> li
         visible = [p for p in found if not any(part.startswith(".") for part in p.parts)]
         if any(p.suffix == ".py" for p in visible):
             found = visible
-    named = found[:_MAX_KEY_FILES]
+    named = found[:KEY_FILES_CAP]
     code = [p for p in found if p.suffix == ".py"]
     if code and code[0] not in named:
         named[-1] = code[0]
