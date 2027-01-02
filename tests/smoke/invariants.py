@@ -27,6 +27,7 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     _NON_EXAMPLE_ROOT_DIRS,
     _SKIP_DIRS,
     _SOURCE_EXTENSIONS,
+    _example_code_files,
     _find_example_dirs,
     _is_code_file,
 )
@@ -153,13 +154,25 @@ def assert_no_junk_entries(
     )
 
 
-def assert_capability_tags_non_empty(builder: TaxonomyBuilder) -> None:
-    """Every taxonomy entry must carry at least one capability tag.
+def _has_source_code(repo_root: Path, entry_path: str) -> bool:
+    path = repo_root / entry_path
+    # An entry can be for one file, as in a flat ``examples/foundational/``.
+    files = _example_code_files(path, repo_root) if is_plain_dir(path) else [path]
+    return any(f.suffix in _SOURCE_EXTENSIONS for f in files)
+
+
+def assert_capability_tags_non_empty(repo_root: Path, builder: TaxonomyBuilder) -> None:
+    """Every example with source code must carry at least one capability tag.
 
     Entries without tags degrade search filter/rank quality; if the whole
-    builder output is tagless, capability-tag derivation is broken.
+    builder output is tagless, capability-tag derivation is broken. An example
+    that holds only config (``group/two/config.yaml``) has nothing to infer from.
     """
     entries = builder.entries
     assert entries, "Builder has no accumulated entries to check for capability tags"
-    tagless = [entry.path for entry in entries if not entry.capabilities]
+    tagless = [
+        entry.path
+        for entry in entries
+        if not entry.capabilities and _has_source_code(repo_root, entry.path)
+    ]
     assert not tagless, f"Taxonomy entries with empty capability_tags: {tagless!r}"

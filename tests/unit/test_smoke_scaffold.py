@@ -24,6 +24,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from pipecat_context_hub.services.ingest import taxonomy
 from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 from tests.smoke import invariants
 
@@ -364,6 +365,38 @@ def test_capability_tags_fail_if_the_builder_returns_nothing(
 def test_capability_tags_fail_for_a_repo_root_without_tags(tmp_path: Path) -> None:
     _write_bot(tmp_path, "src/pkg/bot.py", "x = 1\n")
     with pytest.raises(AssertionError, match="empty capability_tags"):
+        check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+# An example in every layout, beside one that has tags.
+@pytest.mark.parametrize(
+    "folder",
+    ["group/two", "kit", "examples/voice-x/two", "examples/foundational/two"],
+)
+@pytest.mark.parametrize(
+    ("name", "needs_tags"),
+    [("config.yaml", False), ("package.json", False), ("bot.py", True), ("app.ts", True)],
+)
+def test_only_an_example_with_source_code_needs_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, name: str, needs_tags: bool
+) -> None:
+    _write_bot(tmp_path, "examples/solo/bot.py" if "examples" in folder else "solo/bot.py")
+    if folder == "group/two":
+        _write_bot(tmp_path, "group/one/bot.py")
+    _write_bot(tmp_path, f"{folder}/{name}", "{}")
+    # Every topic is a tag, so an example under ``examples/`` is never without one.
+    monkeypatch.setattr(taxonomy, "_infer_tags_from_topic", lambda topic: [])
+
+    if needs_tags:
+        with pytest.raises(AssertionError, match=f"empty capability_tags: .'{folder}'."):
+            check_pipecat_drift._check_capability_tags(tmp_path)
+    else:
+        check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+def test_a_flat_foundational_file_needs_tags(tmp_path: Path) -> None:
+    _write_bot(tmp_path, "examples/foundational/01-x.py", "x = 1\n")
+    with pytest.raises(AssertionError, match="examples/foundational/01-x.py"):
         check_pipecat_drift._check_capability_tags(tmp_path)
 
 

@@ -186,7 +186,7 @@ def _check_capability_tags(repo_root: Path) -> None:
     # builder came back empty, keeps a builder that lost its entries a failure.
     if _find_example_dirs(repo_root) == [repo_root]:
         builder.build_entry_for_repo_root(repo_root, repo="drift-check")
-    assert_capability_tags_non_empty(builder)
+    assert_capability_tags_non_empty(repo_root, builder)
 
 
 def _run_checks(repo_root: Path, result: RepoResult) -> None:

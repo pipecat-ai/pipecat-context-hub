@@ -378,6 +378,7 @@ needed. The Seam 1 contract (every dir returned by
 `_find_example_dirs` has a matching `taxonomy_lookup[rel]` entry) is
 what these tests enforce. `assert_no_example_dir_missed` checks the other
 direction: no source file of an example folder is outside the discovered dirs.
+`assert_capability_tags_non_empty` wants tags only of an example with source code.
 
 - **PR gate (offline, always runs):** `uv run pytest tests/smoke/ -v`
 - **Scaffold unit coverage:** `uv run pytest tests/unit/test_smoke_scaffold.py -v`
