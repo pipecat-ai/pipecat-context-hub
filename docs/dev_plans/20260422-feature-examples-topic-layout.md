@@ -19,7 +19,8 @@
 > `_NON_EXAMPLE_ROOT_DIRS`. `build_from_examples_repo`, `build_from_foundational`,
 > `build_from_topic_dirs` and `_scan_topic_tree` were then removed as well:
 > `build_from_directory` makes one entry for each directory that `_find_example_dirs` returns,
-> the repo root included.
+> the repo root included. Each Python file directly in `examples/foundational/` also gets an
+> entry of its own.
 
 ## Objective
 
