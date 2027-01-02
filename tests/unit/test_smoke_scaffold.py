@@ -10,7 +10,7 @@ network:
 * ``_clone_repo`` / ``_shallow_clone`` — SHA refs use init+fetch+checkout;
   named refs use ``git clone --branch``. Mocks ``subprocess.run`` and asserts
   on the captured argv sequences.
-* Symlink handling — ``_copy_filtered`` and ``_scan_topic_tree`` must refuse
+* Symlink handling — ``_copy_filtered`` and ``TaxonomyBuilder`` must refuse
   to follow symlinks inside untrusted upstream clones.
 """
 
@@ -255,7 +255,7 @@ def test_copy_filtered_refuses_symlinks(tmp_path: Path) -> None:
 
 
 @pytestmark_symlinks
-def test_scan_topic_tree_skips_symlinked_example_dirs(tmp_path: Path) -> None:
+def test_the_taxonomy_skips_symlinked_example_dirs(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     examples = repo / "examples"
     (examples / "voice" / "real-example").mkdir(parents=True)
@@ -268,9 +268,7 @@ def test_scan_topic_tree_skips_symlinked_example_dirs(tmp_path: Path) -> None:
     (examples / "hijacked").symlink_to(outside.parent, target_is_directory=True)
 
     builder = TaxonomyBuilder()
-    entries = builder.build_from_topic_dirs(
-        examples, repo="pipecat-ai/pipecat", commit_sha="SYNTHETIC"
-    )
+    entries = builder.build_from_directory(repo, repo="pipecat-ai/pipecat", commit_sha="SYNTHETIC")
 
     paths = {entry.path for entry in entries}
     assert "examples/voice/real-example" in paths
@@ -280,20 +278,19 @@ def test_scan_topic_tree_skips_symlinked_example_dirs(tmp_path: Path) -> None:
 
 
 @pytestmark_symlinks
-def test_dir_contains_code_file_does_not_count_a_symlinked_code_file(tmp_path: Path) -> None:
+def test_discovery_yields_code_files_does_not_count_a_symlink(tmp_path: Path) -> None:
     # The ingesters refuse a symlinked file, so the invariant must not count one
     # as ingestible code or it would pass on a dir a refresh indexes nothing from.
     outside = tmp_path / "outside.py"
     outside.write_text("# outside\n")
-    only_link = tmp_path / "only_link"
-    only_link.mkdir()
-    (only_link / "bot.py").symlink_to(outside)
-    with_real = tmp_path / "with_real"
-    with_real.mkdir()
-    (with_real / "bot.py").write_text("# real\n")
+    example = tmp_path / "repo" / "examples" / "voice" / "one"
+    example.mkdir(parents=True)
+    (example / "linked.py").symlink_to(outside)
+    with pytest.raises(AssertionError, match="has code files to index"):
+        invariants.assert_discovery_yields_code_files(tmp_path / "repo")
 
-    assert not invariants._dir_contains_code_file(only_link)
-    assert invariants._dir_contains_code_file(with_real)
+    (example / "bot.py").write_text("# real\n")
+    invariants.assert_discovery_yields_code_files(tmp_path / "repo")
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +337,35 @@ def test_no_example_dir_missed_reports_a_folder_that_discovery_drops(
         invariants.assert_no_example_dir_missed(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("path", "is_indexed"),
+    [
+        ("tests/unit/test_bot.py", False),
+        ("docs/conf.py", False),
+        ("src/venv/v.py", False),
+        ("src/package-lock.json", False),
+        ("src/pkg/bot.py", True),
+        ("main.py", True),
+        ("kit/bot.py", True),
+        ("examples/voice/one/venv/v.py", False),
+        ("examples/voice/one/bot.py", True),
+    ],
+)
+def test_discovery_yields_code_files_counts_what_is_indexed(
+    tmp_path: Path, path: str, is_indexed: bool
+) -> None:
+    """The one code file of the repo is at *path*. Discovery returns a folder in any case."""
+    _write_bot(tmp_path, path)
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src/README.md").write_text("# Bots\n")
+
+    if is_indexed:
+        invariants.assert_discovery_yields_code_files(tmp_path)
+    else:
+        with pytest.raises(AssertionError, match="has code files to index"):
+            invariants.assert_discovery_yields_code_files(tmp_path)
+
+
 def _write_bot(root: Path, path: str, code: str = "import openai\n") -> None:
     (root / path).parent.mkdir(parents=True, exist_ok=True)
     (root / path).write_text(code)
@@ -347,7 +373,7 @@ def _write_bot(root: Path, path: str, code: str = "import openai\n") -> None:
 
 @pytest.mark.parametrize("path", ["chatbot/server/bot.py", "src/pkg/bot.py", "kit/bot.py"])
 def test_capability_tags_of_every_layout(tmp_path: Path, path: str) -> None:
-    """The first two repos are one example, their root, which has an entry in ingest."""
+    """The first two repos are one example, their root."""
     _write_bot(tmp_path, path)
     check_pipecat_drift._check_capability_tags(tmp_path)
 
@@ -368,6 +394,36 @@ def test_capability_tags_fail_for_a_repo_root_without_tags(tmp_path: Path) -> No
         check_pipecat_drift._check_capability_tags(tmp_path)
 
 
+@pytest.mark.parametrize("name", ["launcher.py", "pyproject.toml"])
+def test_capability_tags_of_the_root_beside_examples(tmp_path: Path, name: str) -> None:
+    """Ingest indexes its files too, so a program there needs tags, and config does not."""
+    _write_bot(tmp_path, "solo/bot.py")
+    _write_bot(tmp_path, name, "x = 1\n")
+    if name == "launcher.py":
+        with pytest.raises(AssertionError, match=r"empty capability_tags: .'\.'."):
+            check_pipecat_drift._check_capability_tags(tmp_path)
+    else:
+        check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+@pytest.mark.parametrize("lost", [".", "solo"])
+def test_an_entry_that_the_builder_lost_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    _write_bot(tmp_path, "solo/bot.py")
+    _write_bot(tmp_path, "main.py")
+    invariants.assert_every_discovered_dir_has_taxonomy_entry(tmp_path, TaxonomyBuilder())
+
+    build = TaxonomyBuilder.build_from_directory
+    monkeypatch.setattr(
+        TaxonomyBuilder,
+        "build_from_directory",
+        lambda *args, **kwargs: [e for e in build(*args, **kwargs) if e.path != lost],
+    )
+    with pytest.raises(AssertionError, match=f"missing=.'{lost}'."):
+        invariants.assert_every_discovered_dir_has_taxonomy_entry(tmp_path, TaxonomyBuilder())
+
+
 # An example in every layout, beside one that has tags.
 @pytest.mark.parametrize(
     "folder",
@@ -384,7 +440,7 @@ def test_only_an_example_with_source_code_needs_tags(
     if folder == "group/two":
         _write_bot(tmp_path, "group/one/bot.py")
     _write_bot(tmp_path, f"{folder}/{name}", "{}")
-    # Every topic is a tag, so an example under ``examples/`` is never without one.
+    # Stubbed out: every topic is a tag, so no example under ``examples/`` would be without one.
     monkeypatch.setattr(taxonomy, "_infer_tags_from_topic", lambda topic: [])
 
     if needs_tags:

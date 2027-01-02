@@ -379,7 +379,10 @@ _ROOT_FALLBACK_SKIP_ROOT_DIRS: frozenset[str] = frozenset(
 
 
 def _find_example_dirs(repo_root: Path, unlisted: Unlisted | None = None) -> list[Path]:
-    """Discover example directories within a cloned repo.
+    """Every directory of a cloned repo whose files are indexed, each as one example.
+
+    The ingester and the taxonomy builder both take their directories from here, so what
+    is indexed has a taxonomy entry. ``_example_files`` says which files each one has.
 
     Handles two repo layouts:
     - **examples/ dir present** (e.g. ``pipecat-ai/pipecat``): returns each
@@ -390,7 +393,8 @@ def _find_example_dirs(repo_root: Path, unlisted: Unlisted | None = None) -> lis
       file layout), it's returned as-is.
     - **No examples/ dir** (e.g. ``pipecat-ai/pipecat-examples``): falls back
       to the root-level directories that hold code, at any depth. One that only
-      groups examples is replaced by its subdirectories.
+      groups examples is replaced by its subdirectories. The repo root is in the
+      list too if code files are directly in it, or if it is the only example.
     """
     examples_dir = repo_root / "examples"
     if is_plain_dir(examples_dir):
@@ -414,10 +418,10 @@ def _discover_under_examples(examples_dir: Path, unlisted: Unlisted | None = Non
 
     Guarantee: every returned path is ``examples_dir`` itself or a real directory
     (``is_plain_dir``: never a symlink or junction) one or two levels below it, so
-    callers such as ``taxonomy._scan_topic_tree`` need not re-check for links.
+    the ingester and the taxonomy builder need not re-check for links.
     Precondition: ``is_plain_dir`` inspects only the last path component, so the
-    caller must already have validated ``examples_dir`` and its ancestors (both
-    callers check ``is_plain_dir(examples_dir)`` first). Pinned by
+    caller must already have validated ``examples_dir`` and its ancestors
+    (``_find_example_dirs`` checks ``is_plain_dir(examples_dir)`` first). Pinned by
     ``TestSymlinkedExampleDirs`` in ``tests/unit/test_github_ingest.py``.
     """
     result: list[Path] = []
@@ -455,7 +459,8 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
     one, its other directories count too when they hold source code further down.
     Nested config and data alone do not count: a folder such as
     ``spec/2.5.0/*.json`` is no example. ``_split_group`` decides whether such a
-    directory is one example or a group of them.
+    directory is one example or a group of them. Code files directly in the repo root
+    (an entry point such as ``sidekick.py``) are one more example, the root.
 
     When no directory has a code file directly in it (e.g. single-project repos
     where all code lives under ``src/``), falls back to returning the repo
@@ -465,7 +470,8 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
     # By name: on Windows, ``Path("Kit") == Path("kit")``, and a folder can hold both.
     direct: set[str] = set()
     candidates: list[Path] = []
-    for child in list_dir(repo_root, unlisted):
+    entries = list_dir(repo_root, unlisted)
+    for child in entries:
         if not is_plain_dir(child):
             continue
         if child.name.startswith(".") or child.name in _NON_EXAMPLE_ROOT_DIRS:
@@ -483,9 +489,11 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
         if child.name in direct:
             result.append(child)
             continue
-        code_files = _example_code_files(child, repo_root, unlisted)
+        code_files = _example_code_files(child, repo_root, [child], unlisted)
         if any(f.suffix in _SOURCE_EXTENSIONS for f in code_files):
             result.extend(_split_group(child, code_files, unlisted))
+    if any(_is_code_file(f) for f in entries):
+        result.append(repo_root)
     return result
 
 
@@ -540,29 +548,27 @@ def _is_code_file(path: Path) -> bool:
     )
 
 
-def _holds_examples(ex_dir: Path, repo_root: Path, unlisted: Unlisted | None = None) -> bool:
-    """True if folders in the example *ex_dir* are examples of their own.
-
-    Only the repo root and ``examples/`` can hold others. What is directly in such a
-    folder is then an example beside them, and its README describes them too.
-    """
-    if ex_dir not in (repo_root, repo_root / "examples"):
-        return False
-    return any(d != ex_dir for d in _find_example_dirs(repo_root, unlisted))
-
-
-def _example_files(ex_dir: Path, repo_root: Path, unlisted: Unlisted | None = None) -> list[Path]:
+def _example_files(
+    ex_dir: Path,
+    repo_root: Path,
+    example_dirs: list[Path],
+    unlisted: Unlisted | None = None,
+) -> list[Path]:
     """Everything in *ex_dir* that belongs to it as an example, and to no other example.
 
     The one rule for what is in an example. Its chunks, its tags and its ``key_files`` all
     come from this list, so that a file that no search can find decides none of them.
+
+    *example_dirs* is what ``_find_example_dirs`` returned. Only the repo root and
+    ``examples/`` can hold others of them, and then have only the files directly in them.
     """
+    rel_path = ex_dir.relative_to(repo_root).as_posix()
     # Every folder in ``examples/`` is an example or a topic.
-    if ex_dir == repo_root / "examples" or _holds_examples(ex_dir, repo_root, unlisted):
+    if rel_path == "examples" or (rel_path == "." and len(example_dirs) > 1):
         return list_dir(ex_dir, unlisted)
     # When the repo root IS the example, its top-level non-source dirs (tests/, docs/,
     # .github/, …) would pollute example search.
-    skip_at_top = _ROOT_FALLBACK_SKIP_ROOT_DIRS if ex_dir == repo_root else frozenset()
+    skip_at_top = _ROOT_FALLBACK_SKIP_ROOT_DIRS if rel_path == "." else frozenset()
 
     def skip(entered: Path) -> bool:
         return entered.name in _SKIP_DIRS or (
@@ -573,10 +579,14 @@ def _example_files(ex_dir: Path, repo_root: Path, unlisted: Unlisted | None = No
 
 
 def _example_code_files(
-    ex_dir: Path, repo_root: Path, unlisted: Unlisted | None = None
+    ex_dir: Path,
+    repo_root: Path,
+    example_dirs: list[Path],
+    unlisted: Unlisted | None = None,
 ) -> list[Path]:
-    """The files that are indexed as the example *ex_dir*."""
-    return [p for p in _example_files(ex_dir, repo_root, unlisted) if _is_code_file(p)]
+    """The files that are indexed as the example *ex_dir*. See ``_example_files``."""
+    files = _example_files(ex_dir, repo_root, example_dirs, unlisted)
+    return [p for p in files if _is_code_file(p)]
 
 
 # ---------------------------------------------------------------------------
@@ -588,18 +598,21 @@ def _build_taxonomy_lookup(
     repo_path: Path,
     repo_slug: str,
     commit_sha: str,
+    example_dirs: list[Path],
     unlisted: Unlisted | None = None,
 ) -> dict[str, TaxonomyEntry]:
-    """Run TaxonomyBuilder on a cloned repo and return a path→entry lookup.
+    """Run TaxonomyBuilder on the *example_dirs* of a cloned repo and return a path→entry lookup.
 
     Keys are relative directory paths — e.g. ``examples/voice/twilio-chatbot``
     on the current topic-based pipecat layout, or
-    ``examples/foundational/07-interruptible`` on legacy framework pins.
+    ``examples/foundational/07-interruptible`` on legacy framework pins. The repo root is ``.``.
     """
     from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 
     builder = TaxonomyBuilder(unlisted)
-    entries = builder.build_from_directory(repo_path, repo=repo_slug, commit_sha=commit_sha)
+    entries = builder.build_from_directory(
+        repo_path, repo=repo_slug, commit_sha=commit_sha, example_dirs=example_dirs
+    )
     lookup: dict[str, TaxonomyEntry] = {}
     for entry in entries:
         lookup[entry.path] = entry
@@ -933,26 +946,14 @@ class GitHubRepoIngester:
         # an error of this repo, never a repo with less in it.
         unlisted: Unlisted = {}
 
-        # Build taxonomy for this repo to enrich chunk metadata.
-        taxonomy_lookup = _build_taxonomy_lookup(repo_path, repo_slug, commit_sha, unlisted)
-
         example_dirs = _find_example_dirs(repo_path, unlisted)
         if not example_dirs:
             logger.warning("No example directories found in %s", repo_slug)
 
-        # Without a real examples/ directory (absent, or a symlink/junction, which is
-        # refused), files of the repo root are indexed: as the one example, or beside the
-        # examples in its folders. The builder leaves that entry to its caller.
-        is_layout_b = not is_plain_dir(repo_path / "examples")
-        if is_layout_b:
-            from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
-
-            root_builder = TaxonomyBuilder(unlisted)
-            taxonomy_lookup["."] = root_builder.build_entry_for_repo_root(
-                repo_path,
-                repo=repo_slug,
-                commit_sha=commit_sha,
-            )
+        # Build taxonomy for this repo to enrich chunk metadata.
+        taxonomy_lookup = _build_taxonomy_lookup(
+            repo_path, repo_slug, commit_sha, example_dirs, unlisted
+        )
 
         now = datetime.now(tz=UTC)
         chunking = self._config.chunking
@@ -979,7 +980,7 @@ class GitHubRepoIngester:
                     repo_slug,
                 )
 
-            code_files = _example_code_files(ex_dir, repo_path, unlisted)
+            code_files = _example_code_files(ex_dir, repo_path, example_dirs, unlisted)
 
             # Process shallower paths first: when byte-identical content is
             # later found at a deeper path (e.g. a registry component also
@@ -1066,60 +1067,6 @@ class GitHubRepoIngester:
                 duplicate_files_skipped,
                 repo_slug,
             )
-
-        # For Layout B repos where subdirectory examples were found, also capture
-        # root-level code files (e.g. entry-point scripts like sidekick.py) that would
-        # otherwise be missed.
-        has_subdir_examples = any(d != repo_path for d in example_dirs)
-        if is_layout_b and has_subdir_examples:
-            # File-level keys like "sidekick.py" almost never appear in the taxonomy.
-            root_taxonomy = taxonomy_lookup.get(".")
-
-            for code_file in _example_code_files(repo_path, repo_path, unlisted):
-                if code_file.is_symlink():
-                    continue
-                try:
-                    # Verify resolved path stays within the repo root
-                    code_file.resolve().relative_to(repo_path.resolve())
-                    content = code_file.read_text(encoding="utf-8", errors="replace")
-                except Exception as exc:
-                    unlisted[code_file] = exc
-                    continue
-
-                rel_path = code_file.relative_to(repo_path).as_posix()
-                taxonomy_entry = taxonomy_lookup.get(rel_path) or root_taxonomy
-                source_url = f"https://github.com/{repo_slug}/blob/{commit_sha}/{rel_path}"
-                language = _EXTENSION_TO_LANGUAGE.get(code_file.suffix)
-                chunks = _cut_code(content, chunking)
-                line_ranges = _compute_chunk_line_ranges(content, chunks)
-
-                for idx, chunk_text in enumerate(chunks):
-                    chunk_id = _make_chunk_id(repo_slug, rel_path, commit_sha, idx)
-                    line_start, line_end = line_ranges[idx]
-                    meta = _build_chunk_metadata(
-                        repo_slug=repo_slug,
-                        commit_sha=commit_sha,
-                        chunk_index=idx,
-                        language=language,
-                        line_start=line_start,
-                        line_end=line_end,
-                        rel_path=rel_path,
-                        taxonomy_entry=taxonomy_entry,
-                        pipecat_version=versions.of(repo_path, repo_path),
-                    )
-                    records.append(
-                        ChunkedRecord(
-                            chunk_id=chunk_id,
-                            content=chunk_text,
-                            content_type="code",
-                            source_url=source_url,
-                            repo=repo_slug,
-                            path=rel_path,
-                            commit_sha=commit_sha,
-                            indexed_at=now,
-                            metadata=meta,
-                        )
-                    )
 
         # Fallback: index README as a doc chunk for repos with zero code chunks.
         # This ensures repos like iOS/Android SDKs (no code files matching

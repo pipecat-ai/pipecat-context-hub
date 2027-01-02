@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 import pytest
@@ -285,12 +285,14 @@ class TestDedupTags:
 class TestTaxonomyBuilderFoundational:
     def test_builds_entries_from_foundational(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir, repo="pipecat-ai/pipecat")
+        entries = builder.build_from_directory(
+            foundational_dir.parents[1], repo="pipecat-ai/pipecat"
+        )
         assert len(entries) == 3
 
     def test_entry_ids(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         ids = {e.example_id for e in entries}
         assert "foundational-01-say-one-thing" in ids
         assert "foundational-07-interruptible" in ids
@@ -298,7 +300,7 @@ class TestTaxonomyBuilderFoundational:
 
     def test_foundational_class_set(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         for entry in entries:
             assert entry.foundational_class is not None
             # foundational_class should be the directory name for numbered dirs
@@ -306,13 +308,13 @@ class TestTaxonomyBuilderFoundational:
 
     def test_path_format(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         for entry in entries:
             assert entry.path.startswith("examples/foundational/")
 
     def test_capabilities_inferred(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         entry_map = {e.example_id: e for e in entries}
 
         # 07-interruptible should have interruptible, daily, deepgram, openai
@@ -329,14 +331,14 @@ class TestTaxonomyBuilderFoundational:
 
     def test_summary_extracted(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         entry_map = {e.example_id: e for e in entries}
 
         assert "minimal" in entry_map["foundational-01-say-one-thing"].summary.lower()
 
     def test_readme_content_stored(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         entry_map = {e.example_id: e for e in entries}
 
         assert entry_map["foundational-01-say-one-thing"].readme_content is not None
@@ -345,7 +347,7 @@ class TestTaxonomyBuilderFoundational:
 
     def test_key_files_detected(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         entry_map = {e.example_id: e for e in entries}
 
         assert (
@@ -359,35 +361,29 @@ class TestTaxonomyBuilderFoundational:
 
     def test_commit_sha_propagated(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir, commit_sha="abc123")
+        entries = builder.build_from_directory(foundational_dir.parents[1], commit_sha="abc123")
         for entry in entries:
             assert entry.commit_sha == "abc123"
 
     def test_indexed_at_set(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         for entry in entries:
             assert entry.indexed_at is not None
 
     def test_empty_dir(self, tmp_path: Path):
-        builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(tmp_path)
-        assert entries == []
-
-    def test_nonexistent_dir(self, tmp_path: Path):
-        builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(tmp_path / "nonexistent")
-        assert entries == []
+        (tmp_path / "examples" / "foundational").mkdir(parents=True)
+        assert TaxonomyBuilder().build_from_directory(tmp_path) == []
 
     def test_entries_are_taxonomy_entry(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         for entry in entries:
             assert isinstance(entry, TaxonomyEntry)
 
     def test_repo_field(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir, repo="my/repo")
+        entries = builder.build_from_directory(foundational_dir.parents[1], repo="my/repo")
         for entry in entries:
             assert entry.repo == "my/repo"
 
@@ -418,35 +414,38 @@ class TestTaxonomyBuilderFlatFoundational:
         )
         return base
 
+    @staticmethod
+    def _file_entries(foundational_dir: Path) -> list[TaxonomyEntry]:
+        """The entries beside the one of the folder itself."""
+        folder, *files = TaxonomyBuilder().build_from_directory(foundational_dir.parents[1])
+        assert (folder.path, folder.foundational_class) == ("examples/foundational", None)
+        return files
+
     def test_builds_entries_from_flat_files(self, flat_foundational_dir: Path):
-        builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(flat_foundational_dir)
-        assert len(entries) == 3
+        assert len(self._file_entries(flat_foundational_dir)) == 3
 
     def test_entry_ids(self, flat_foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(flat_foundational_dir)
+        entries = builder.build_from_directory(flat_foundational_dir.parents[1])
         ids = {e.example_id for e in entries}
         assert "foundational-01-say-one-thing" in ids
         assert "foundational-07-interruptible" in ids
         assert "foundational-13-whisper" in ids
 
     def test_foundational_class_set(self, flat_foundational_dir: Path):
-        builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(flat_foundational_dir)
+        entries = self._file_entries(flat_foundational_dir)
         for entry in entries:
             assert entry.foundational_class is not None
 
     def test_path_includes_extension(self, flat_foundational_dir: Path):
-        builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(flat_foundational_dir)
+        entries = self._file_entries(flat_foundational_dir)
         for entry in entries:
             assert entry.path.startswith("examples/foundational/")
             assert entry.path.endswith(".py")
 
     def test_capabilities_inferred_from_code(self, flat_foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(flat_foundational_dir)
+        entries = builder.build_from_directory(flat_foundational_dir.parents[1])
         entry_map = {e.example_id: e for e in entries}
 
         e07 = entry_map["foundational-07-interruptible"]
@@ -459,15 +458,14 @@ class TestTaxonomyBuilderFlatFoundational:
         assert "whisper" in tag_names
 
     def test_no_readme_for_flat_files(self, flat_foundational_dir: Path):
-        builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(flat_foundational_dir)
+        entries = self._file_entries(flat_foundational_dir)
         for entry in entries:
             assert entry.readme_content is None
             assert entry.summary == ""
 
     def test_key_files_is_the_file(self, flat_foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(flat_foundational_dir)
+        entries = builder.build_from_directory(flat_foundational_dir.parents[1])
         entry_map = {e.example_id: e for e in entries}
         assert entry_map["foundational-01-say-one-thing"].key_files == [
             "examples/foundational/01-say-one-thing.py"
@@ -481,34 +479,35 @@ class TestTaxonomyBuilderFlatFoundational:
 
         builder = TaxonomyBuilder()
         entries = builder.build_from_directory(tmp_path, repo="pipecat-ai/pipecat")
-        assert len(entries) == 1
-        assert entries[0].foundational_class == "01-hello"
-        assert entries[0].path == "examples/foundational/01-hello.py"
+        assert [(e.path, e.foundational_class) for e in entries] == [
+            ("examples/foundational", None),
+            ("examples/foundational/01-hello.py", "01-hello"),
+        ]
 
 
 class TestTaxonomyBuilderExamplesRepo:
     def test_builds_entries(self, examples_repo_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(examples_repo_dir)
+        entries = builder.build_from_directory(examples_repo_dir)
         # Should include chatbot and storytelling, not .git or __pycache__
         assert len(entries) == 2
 
     def test_skips_hidden_and_pycache(self, examples_repo_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(examples_repo_dir)
+        entries = builder.build_from_directory(examples_repo_dir)
         ids = {e.example_id for e in entries}
         assert "example-.git" not in ids
         assert "example-__pycache__" not in ids
 
     def test_no_foundational_class(self, examples_repo_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(examples_repo_dir)
+        entries = builder.build_from_directory(examples_repo_dir)
         for entry in entries:
             assert entry.foundational_class is None
 
     def test_capabilities_from_code(self, examples_repo_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(examples_repo_dir)
+        entries = builder.build_from_directory(examples_repo_dir)
         entry_map = {e.example_id: e for e in entries}
 
         chatbot = entry_map["example-chatbot"]
@@ -518,7 +517,7 @@ class TestTaxonomyBuilderExamplesRepo:
 
     def test_capabilities_from_directory(self, examples_repo_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(examples_repo_dir)
+        entries = builder.build_from_directory(examples_repo_dir)
         entry_map = {e.example_id: e for e in entries}
 
         chatbot = entry_map["example-chatbot"]
@@ -527,7 +526,7 @@ class TestTaxonomyBuilderExamplesRepo:
 
     def test_summary_from_readme(self, examples_repo_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(examples_repo_dir)
+        entries = builder.build_from_directory(examples_repo_dir)
         entry_map = {e.example_id: e for e in entries}
 
         assert "conversational" in entry_map["example-chatbot"].summary.lower()
@@ -535,26 +534,25 @@ class TestTaxonomyBuilderExamplesRepo:
 
     def test_key_files(self, examples_repo_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(examples_repo_dir)
+        entries = builder.build_from_directory(examples_repo_dir)
         entry_map = {e.example_id: e for e in entries}
 
         assert "chatbot/main.py" in entry_map["example-chatbot"].key_files
         assert "chatbot/requirements.txt" in entry_map["example-chatbot"].key_files
 
     def test_empty_dir(self, tmp_path: Path):
-        builder = TaxonomyBuilder()
-        entries = builder.build_from_examples_repo(tmp_path)
-        assert entries == []
+        (entry,) = TaxonomyBuilder().build_from_directory(tmp_path)
+        assert (entry.path, entry.key_files) == (".", [])
 
 
-class TestBuildEntryForRepoRoot:
-    """Tests for build_entry_for_repo_root (single-project repos)."""
+class TestRepoRootEntry:
+    """Tests for the entry of the repo root (single-project repos)."""
 
     def test_path_is_dot(self, tmp_path: Path):
         """Root entry uses path '.' for ingester lookup compatibility."""
         (tmp_path / "main.py").write_text("from pipecat.pipeline import Pipeline\n")
         builder = TaxonomyBuilder()
-        entry = builder.build_entry_for_repo_root(tmp_path, repo="org/repo")
+        (entry,) = builder.build_from_directory(tmp_path, repo="org/repo")
         assert entry.path == "."
 
     def test_capabilities_inferred_from_code(self, tmp_path: Path):
@@ -566,7 +564,7 @@ class TestBuildEntryForRepoRoot:
             "from pipecat.services.deepgram import DeepgramSTTService\n"
         )
         builder = TaxonomyBuilder()
-        entry = builder.build_entry_for_repo_root(tmp_path, repo="org/repo")
+        (entry,) = builder.build_from_directory(tmp_path, repo="org/repo")
         tag_names = {t.name for t in entry.capabilities}
         assert "daily" in tag_names
         assert "deepgram" in tag_names
@@ -576,7 +574,7 @@ class TestBuildEntryForRepoRoot:
         (tmp_path / "main.py").write_text("pass\n")
         (tmp_path / "README.md").write_text("# My Bot\n\nA voice agent for local use.\n")
         builder = TaxonomyBuilder()
-        entry = builder.build_entry_for_repo_root(tmp_path, repo="org/repo")
+        (entry,) = builder.build_from_directory(tmp_path, repo="org/repo")
         assert entry.readme_content is not None
         assert "voice agent" in entry.summary.lower()
 
@@ -584,14 +582,14 @@ class TestBuildEntryForRepoRoot:
         """Root entry is added to builder.entries."""
         (tmp_path / "main.py").write_text("pass\n")
         builder = TaxonomyBuilder()
-        builder.build_entry_for_repo_root(tmp_path, repo="org/repo")
+        builder.build_from_directory(tmp_path, repo="org/repo")
         assert len(builder.entries) == 1
         assert builder.entries[0].path == "."
 
     def test_commit_sha_propagated(self, tmp_path: Path):
         (tmp_path / "main.py").write_text("pass\n")
         builder = TaxonomyBuilder()
-        entry = builder.build_entry_for_repo_root(tmp_path, repo="org/repo", commit_sha="abc123")
+        (entry,) = builder.build_from_directory(tmp_path, repo="org/repo", commit_sha="abc123")
         assert entry.commit_sha == "abc123"
 
 
@@ -722,7 +720,7 @@ class TestTaxonomyBuilderMixedLayout:
 class TestTaxonomyBuilderQueryMethods:
     def test_query_by_class(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir)
+        builder.build_from_directory(foundational_dir.parents[1])
 
         results = builder.query_by_class("07-interruptible")
         assert len(results) == 1
@@ -730,14 +728,14 @@ class TestTaxonomyBuilderQueryMethods:
 
     def test_query_by_class_no_match(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir)
+        builder.build_from_directory(foundational_dir.parents[1])
 
         results = builder.query_by_class("99-nonexistent")
         assert results == []
 
     def test_query_by_tag(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir)
+        builder.build_from_directory(foundational_dir.parents[1])
 
         results = builder.query_by_tag("whisper")
         assert len(results) >= 1
@@ -745,14 +743,14 @@ class TestTaxonomyBuilderQueryMethods:
 
     def test_query_by_tag_no_match(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir)
+        builder.build_from_directory(foundational_dir.parents[1])
 
         results = builder.query_by_tag("nonexistent-tag")
         assert results == []
 
     def test_query_by_example_id(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir)
+        builder.build_from_directory(foundational_dir.parents[1])
 
         result = builder.query_by_example_id("foundational-07-interruptible")
         assert result is not None
@@ -760,19 +758,19 @@ class TestTaxonomyBuilderQueryMethods:
 
     def test_query_by_example_id_not_found(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir)
+        builder.build_from_directory(foundational_dir.parents[1])
 
         result = builder.query_by_example_id("nonexistent")
         assert result is None
 
     def test_entries_property(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         assert builder.entries == entries
 
     def test_entries_property_returns_copy(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir)
+        builder.build_from_directory(foundational_dir.parents[1])
         entries = builder.entries
         entries.clear()
         # Original should be unaffected
@@ -780,22 +778,22 @@ class TestTaxonomyBuilderQueryMethods:
 
     def test_clear(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir)
+        builder.build_from_directory(foundational_dir.parents[1])
         assert len(builder.entries) > 0
         builder.clear()
         assert builder.entries == []
 
     def test_accumulates_across_builds(self, foundational_dir: Path, examples_repo_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir)
-        builder.build_from_examples_repo(examples_repo_dir)
+        builder.build_from_directory(foundational_dir.parents[1])
+        builder.build_from_directory(examples_repo_dir)
         # 3 foundational + 2 examples
         assert len(builder.entries) == 5
 
     def test_query_by_tag_across_repos(self, foundational_dir: Path, examples_repo_dir: Path):
         builder = TaxonomyBuilder()
-        builder.build_from_foundational(foundational_dir, repo="pipecat-ai/pipecat")
-        builder.build_from_examples_repo(examples_repo_dir, repo="pipecat-ai/pipecat-examples")
+        builder.build_from_directory(foundational_dir.parents[1], repo="pipecat-ai/pipecat")
+        builder.build_from_directory(examples_repo_dir, repo="pipecat-ai/pipecat-examples")
 
         # "openai" should appear in both repos
         results = builder.query_by_tag("openai")
@@ -1051,9 +1049,7 @@ class TestTaxonomyBuilderTopicLayout:
         builder = TaxonomyBuilder()
         # Must not raise
         entries = builder.build_from_directory(bare_repo_root, repo="org/bare-repo")
-        # Fallback is either empty or treats repo root as a single example
-        # (existing behaviour via ``build_from_examples_repo``/root entry).
-        # Whichever path is taken, no entry should claim an ``examples/`` path.
+        # Whichever example is found, no entry should claim an ``examples/`` path.
         for entry in entries:
             assert not entry.path.startswith("examples/"), (
                 f"Fallback emitted an entry with stale examples/ prefix: {entry.path!r}"
@@ -1188,20 +1184,43 @@ def test_examples_repo_has_no_junk_entries(tmp_path: Path, packaged: bool):
     if packaged:
         (tmp_path / "pyproject.toml").write_text("[project]\nname = 'pkg'\n")
 
-    for build in (
-        TaxonomyBuilder().build_from_examples_repo,
-        TaxonomyBuilder().build_from_directory,
-    ):
-        assert [e.path for e in build(tmp_path)] == ["real-example"]
+    # ``pyproject.toml`` is a code file in the root, which is then indexed too.
+    expected = ["real-example", "."] if packaged else ["real-example"]
+    assert [e.path for e in TaxonomyBuilder().build_from_directory(tmp_path)] == expected
 
 
-def test_examples_repo_root_fallback_has_no_entries(tmp_path: Path):
+def test_examples_repo_root_fallback_has_one_entry(tmp_path: Path):
     """The ingester indexes the root as one example, so an entry for a folder is junk."""
     for path in ("src/pkg/main.py", "clients/web/app.ts", "tests/unit/test_a.py"):
         (tmp_path / path).parent.mkdir(parents=True)
         (tmp_path / path).write_text("x = 1\n")
 
-    assert TaxonomyBuilder().build_from_directory(tmp_path) == []
+    assert [e.path for e in TaxonomyBuilder().build_from_directory(tmp_path)] == ["."]
+
+
+def test_a_flat_examples_dir_has_the_only_entry(tmp_path: Path):
+    """The ingester reads no folder beside ``examples/``, so an entry for one is junk."""
+    for path in ("examples/bot.py", "solo/bot.py", "demo/cloud/bot.py", "demo/local/bot.py"):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("x = 1\n")
+
+    assert [e.path for e in TaxonomyBuilder().build_from_directory(tmp_path)] == ["examples"]
+
+
+@pytest.mark.parametrize(
+    ("path", "folder", "expected"),
+    [
+        ("kit", "kit", True),
+        ("kit/one", "kit", True),
+        ("Kit/one", "kit", False),
+        ("kit-two", "kit", False),
+        ("kit", "kit/one", False),
+        ("kit", "", True),
+    ],
+)
+def test_is_in_compares_names_on_windows_too(path: str, folder: str, expected: bool):
+    root = PureWindowsPath("C:/clone")
+    assert taxonomy._is_in(root / path, root / folder) is expected  # type: ignore[arg-type]
 
 
 class TestExampleInAGroup:
@@ -1274,7 +1293,7 @@ class TestKeyFiles:
 
     @staticmethod
     def _key_files(root: Path, example: str) -> list[str]:
-        files = _example_files(root / example, root)
+        files = _example_files(root / example, root, [root / example])
         return _find_key_files(files, root / example, root)
 
     def test_direct_python_files_are_enough(self, tmp_path: Path):
@@ -1320,7 +1339,7 @@ class TestKeyFiles:
 
     def test_the_repo_root_lists_only_its_own_files(self, tmp_path: Path):
         self._lay_out(tmp_path, "README.md", "src/pkg/main.py")
-        entry = TaxonomyBuilder().build_entry_for_repo_root(tmp_path)
+        (entry,) = TaxonomyBuilder().build_from_directory(tmp_path)
         assert entry.key_files == ["README.md"]
 
 
@@ -1329,7 +1348,7 @@ class TestTaxonomyEntryRoundTrip:
 
     def test_round_trip(self, foundational_dir: Path):
         builder = TaxonomyBuilder()
-        entries = builder.build_from_foundational(foundational_dir)
+        entries = builder.build_from_directory(foundational_dir.parents[1])
         for entry in entries:
             json_str = entry.model_dump_json()
             rebuilt = TaxonomyEntry.model_validate_json(json_str)
@@ -1378,17 +1397,17 @@ class TestSymlinkedPythonFiles:
         )
         self._dangling(example / "nested")
 
-        entries = TaxonomyBuilder().build_from_topic_dirs(tmp_path / "examples", repo="o/r")
+        entries = TaxonomyBuilder().build_from_directory(tmp_path, repo="o/r")
 
         assert any("deepgram" in self._code_tags(e) for e in entries)
 
     def test_dangling_symlink_in_a_foundational_example_does_not_abort(self, tmp_path: Path):
-        example = tmp_path / "01-hello"
-        example.mkdir()
+        example = tmp_path / "examples" / "foundational" / "01-hello"
+        example.mkdir(parents=True)
         (example / "bot.py").write_text(self._CODE)
         self._dangling(example)
 
-        (entry,) = TaxonomyBuilder().build_from_foundational(tmp_path, repo="o/r")
+        (entry,) = TaxonomyBuilder().build_from_directory(tmp_path, repo="o/r")
 
         assert "elevenlabs" in self._code_tags(entry)
 
@@ -1443,19 +1462,12 @@ class TestSymlinkedPythonFiles:
         elif layout == "topic":
             example = repo / "examples" / "voice" / "agent"
         else:
-            example = repo / "01-hello"
+            example = repo / "examples" / "foundational" / "01-hello"
         example.mkdir(parents=True)
         (example / "bot.py").write_text("x = 1\n")
         (example / "README.md").symlink_to(outside)
 
-        if layout == "root":
-            entries = builder.build_from_directory(repo, repo="o/r")
-        elif layout == "topic":
-            entries = builder.build_from_topic_dirs(repo / "examples", repo="o/r")
-        else:
-            entries = builder.build_from_foundational(repo, repo="o/r")
-
-        (entry,) = entries
+        (entry,) = builder.build_from_directory(repo, repo="o/r")
         assert entry.readme_content is None
         assert entry.summary == ""
         assert not any(name.endswith("README.md") for name in entry.key_files)
@@ -1463,14 +1475,17 @@ class TestSymlinkedPythonFiles:
     def test_a_symlinked_flat_foundational_file_is_skipped(self, tmp_path: Path):
         outside = tmp_path / "outside.py"
         outside.write_text(self._CODE)
-        foundational = tmp_path / "foundational"
-        foundational.mkdir()
+        foundational = tmp_path / "repo" / "examples" / "foundational"
+        foundational.mkdir(parents=True)
         (foundational / "01-real.py").write_text("x = 1\n")
         (foundational / "02-linked.py").symlink_to(outside)
 
-        entries = TaxonomyBuilder().build_from_foundational(foundational, repo="o/r")
+        entries = TaxonomyBuilder().build_from_directory(tmp_path / "repo", repo="o/r")
 
-        assert [e.example_id for e in entries] == ["foundational-01-real"]
+        assert [e.path for e in entries] == [
+            "examples/foundational",
+            "examples/foundational/01-real.py",
+        ]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlink creation needs privileges on Windows")
@@ -1478,7 +1493,7 @@ class TestSymlinkedExampleDirectories:
     """A committed directory symlink is never an example: its README and code stay unread.
 
     Frozen from a security review: ``my-example -> /somewhere/outside`` was followed
-    by ``build_from_foundational`` and ``build_from_examples_repo``, so the outside
+    by two layouts of the taxonomy builder, so the outside
     directory's ``README.md`` reached ``readme_content`` (returned by
     ``get_example``) and its ``.py`` files fed the capability tags.
     """
@@ -1504,18 +1519,18 @@ class TestSymlinkedExampleDirectories:
         (repo / "real" / "bot.py").write_text("x = 1\n")
         (repo / "linked").symlink_to(self._outside(tmp_path))
 
-        entries = TaxonomyBuilder().build_from_examples_repo(repo, repo="o/r")
+        entries = TaxonomyBuilder().build_from_directory(repo, repo="o/r")
 
         assert [e.example_id for e in entries] == ["example-real"]
         self._assert_unread(entries, "example-linked")
 
     def test_foundational_layout(self, tmp_path: Path):
-        foundational = tmp_path / "foundational"
+        foundational = tmp_path / "repo" / "examples" / "foundational"
         (foundational / "01-real").mkdir(parents=True)
         (foundational / "01-real" / "bot.py").write_text("x = 1\n")
         (foundational / "02-linked").symlink_to(self._outside(tmp_path))
 
-        entries = TaxonomyBuilder().build_from_foundational(foundational, repo="o/r")
+        entries = TaxonomyBuilder().build_from_directory(tmp_path / "repo", repo="o/r")
 
         assert [e.example_id for e in entries] == ["foundational-01-real"]
         self._assert_unread(entries, "foundational-02-linked")

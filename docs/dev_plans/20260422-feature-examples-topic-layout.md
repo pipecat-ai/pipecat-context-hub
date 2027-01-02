@@ -16,7 +16,10 @@
 > **Note (2027-01-01, PR #188):** the `require_example_markers` parameter of
 > `build_from_examples_repo`, described below, was removed. `_discover_root_level_examples`
 > now names the root-level examples for the builder too, and leaves out hidden folders and
-> `_NON_EXAMPLE_ROOT_DIRS`.
+> `_NON_EXAMPLE_ROOT_DIRS`. `build_from_examples_repo`, `build_from_foundational`,
+> `build_from_topic_dirs` and `_scan_topic_tree` were then removed as well:
+> `build_from_directory` makes one entry for each directory that `_find_example_dirs` returns,
+> the repo root included.
 
 ## Objective
 

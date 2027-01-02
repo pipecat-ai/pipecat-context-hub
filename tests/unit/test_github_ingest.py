@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
-from pipecat_context_hub.services.ingest import github_ingest
+from pipecat_context_hub.services.ingest import github_ingest, taxonomy
 from pipecat_context_hub.services.ingest.github_ingest import (
     CloneResult,
     GitHubRepoIngester,
@@ -702,7 +702,7 @@ class TestExampleCodeFiles:
         (tmp_path / "config.yaml").write_text("key: val")
         (tmp_path / "readme.md").write_text("# Hi")  # not a code extension
 
-        result = _example_code_files(tmp_path, tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         extensions = {p.suffix for p in result}
         assert ".py" in extensions
         assert ".yaml" in extensions
@@ -713,14 +713,14 @@ class TestExampleCodeFiles:
         cache.mkdir()
         (cache / "mod.cpython-312.pyc").write_text("...")
 
-        result = _example_code_files(tmp_path, tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         assert len(result) == 0
 
     def test_skips_large_files(self, tmp_path: Path):
         big = tmp_path / "big.py"
         big.write_text("x" * 600_000)
 
-        result = _example_code_files(tmp_path, tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         assert len(result) == 0
 
     def test_skips_storybook_files(self, tmp_path: Path):
@@ -735,7 +735,7 @@ class TestExampleCodeFiles:
         )
         (tmp_path / "index.stories.ts").write_text("export const meta = {};")
 
-        result = _example_code_files(tmp_path, tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         names = {p.name for p in result}
         assert "button.tsx" in names
         assert "button.stories.tsx" not in names
@@ -765,7 +765,7 @@ class TestExampleCodeFiles:
         (tmp_path / ".github" / "workflows").mkdir(parents=True)
         (tmp_path / ".github" / "workflows" / "ci.yml").write_text("on: push")
 
-        result = _example_code_files(tmp_path, tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         paths = {p.relative_to(tmp_path).as_posix() for p in result}
         assert "src/pkg/server.py" in paths
         assert "tests/test_server.py" not in paths
@@ -779,7 +779,7 @@ class TestExampleCodeFiles:
         (tmp_path / "lib").mkdir()
         (tmp_path / "lib" / "util.py").write_text("pass")
 
-        result = _example_code_files(tmp_path, tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         names = {p.name for p in result}
         assert "mod.py" in names
         assert "util.py" in names
@@ -791,7 +791,7 @@ class TestExampleCodeFiles:
         (tmp_path / "config").mkdir()
         (tmp_path / "config" / "deploy.yaml").write_text("env: prod")
 
-        result = _example_code_files(tmp_path, tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         paths = {p.relative_to(tmp_path).as_posix() for p in result}
         assert "src/pkg/config/settings.py" in paths
         assert "config/deploy.yaml" not in paths
@@ -1680,7 +1680,7 @@ class TestDiscoverRootLevelExamples:
         assert result == [tmp_path]
 
     def test_no_fallback_when_code_dirs_found(self, tmp_path: Path):
-        """Root is NOT included when qualifying subdirs are found."""
+        """Root is NOT included when qualifying subdirs are found and it has no code files."""
         bot = tmp_path / "bot"
         bot.mkdir()
         (bot / "main.py").write_text("pass")
@@ -1755,9 +1755,12 @@ class TestRootLevelLayouts:
         "no code": (["README.md", "images/a.png"], []),
     }
 
+    @pytest.mark.parametrize("code_in_the_root", [True, False])
     @pytest.mark.parametrize("beside_an_example", [True, False])
     @pytest.mark.parametrize("layout", LAYOUTS)
-    def test_discovery_and_taxonomy(self, tmp_path: Path, layout: str, beside_an_example: bool):
+    def test_discovery_and_taxonomy(
+        self, tmp_path: Path, layout: str, beside_an_example: bool, code_in_the_root: bool
+    ):
         paths, examples = self.LAYOUTS[layout]
         junk = ["src/p/m.py", "tests/t.py", "docs/conf.py", "scripts/s.py", ".github/w.yml"]
         _lay_out(tmp_path, [f"x/{path}" for path in paths] + junk)
@@ -1769,12 +1772,15 @@ class TestRootLevelLayouts:
         else:
             # Only a folder with direct code ends the fallback to the repo root.
             expected = ["x"] if layout.startswith("direct") else ["."]
+        if code_in_the_root:
+            _lay_out(tmp_path, ["main.py"])
+            expected = [*(path for path in expected if path != "."), "."]
 
         found = [d.relative_to(tmp_path).as_posix() for d in _find_example_dirs(tmp_path)]
         entries = TaxonomyBuilder().build_from_directory(tmp_path)
 
         assert found == expected
-        assert [e.path for e in entries] == [path for path in expected if path != "."]
+        assert [e.path for e in entries] == expected
         assert len({e.example_id for e in entries}) == len(entries)
         assert_no_example_dir_missed(tmp_path)
 
@@ -1894,6 +1900,10 @@ class TestTaxonomyReadsWhatIsIndexed:
             [["examples/foundational/01-a.py"], ["examples/foundational/02-b.py"]],
             ["examples/foundational/large.py"],
         ),
+        "a flat examples folder beside other folders": (
+            [["examples/bot.py"]],
+            ["solo/bot.py", "demo/cloud/bot.py", "main.py"],
+        ),
     }
 
     @staticmethod
@@ -1939,7 +1949,42 @@ class TestTaxonomyReadsWhatIsIndexed:
         "root beside a group": ("README.md", "main.py", ["solo/a.py", "kit/one/bot.py"], False),
         "folder": ("kit/README.md", "kit/bot.py", [], True),
         "project in parts": ("kit/README.md", "kit/server/bot.py", ["solo/bot.py"], True),
-        "group": ("kit/README.md", "kit/one/bot.py", ["solo/bot.py"], False),
+        "group of one": ("kit/README.md", "kit/one/bot.py", ["solo/bot.py"], True),
+        "group of two": ("kit/README.md", "kit/one/bot.py", ["solo/a.py", "kit/two/b.ts"], False),
+        "group with a config-only child": (
+            "kit/README.md",
+            "kit/one/bot.py",
+            ["solo/bot.py", "kit/k8s/deploy.yaml"],
+            True,
+        ),
+        "config-only child of a group of two": (
+            "kit/README.md",
+            "kit/k8s/deploy.yaml",
+            ["solo/bot.py", "kit/one/bot.py", "kit/two/bot.py"],
+            False,
+        ),
+        "root beside config": ("README.md", "main.py", ["k8s/deploy.yaml", "gradle/a.toml"], True),
+        "root with config beside one example": (
+            "README.md",
+            "pyproject.toml",
+            ["kit/bot.py", "k8s/deploy.yaml"],
+            True,
+        ),
+        "root with config beside two examples": (
+            "README.md",
+            "pyproject.toml",
+            ["kit/bot.py", "solo/bot.py"],
+            False,
+        ),
+        # Frozen from pipecat-client-android-transports and pipecat-client-cxx-daily.
+        "root with config beside config": ("README.md", "a.json", ["gradle/libs.toml"], True),
+        "config only": ("examples/c++/README.md", "examples/c++/CMakePresets.json", [], True),
+        "examples beside folders without code": (
+            "examples/README.md",
+            "examples/bot.py",
+            ["examples/assets/img/a.png", "examples/k8s/deploy.yaml"],
+            True,
+        ),
         "child of a group": ("kit/one/README.md", "kit/one/bot.py", ["solo/bot.py"], True),
         "only files in examples": ("examples/README.md", "examples/bot.py", [], True),
         "files in examples beside examples": (
@@ -1949,6 +1994,12 @@ class TestTaxonomyReadsWhatIsIndexed:
             False,
         ),
         "topic example": ("examples/voice/a/README.md", "examples/voice/a/bot.py", [], True),
+        "flat foundational folder": (
+            "examples/foundational/README.md",
+            "examples/foundational/compose.yaml",
+            ["examples/foundational/01-a.py"],
+            True,
+        ),
         "foundational folder": (
             "examples/foundational/01-a/README.md",
             "examples/foundational/01-a/bot.py",
@@ -1958,7 +2009,7 @@ class TestTaxonomyReadsWhatIsIndexed:
     }
 
     @pytest.mark.parametrize("layout", READMES)
-    async def test_a_readme_gives_tags_only_if_it_describes_one_example(
+    async def test_a_readme_gives_no_tags_if_it_describes_several_examples(
         self, tmp_path: Path, layout: str
     ):
         """Frozen from pipecat-examples: its README made the pyproject.toml in the root "cloud"."""
@@ -1971,6 +2022,38 @@ class TestTaxonomyReadsWhatIsIndexed:
         assert ("livekit" in metadata.get("capability_tags", [])) is gives_tags
         assert metadata["execution_mode"] == ("cloud" if gives_tags else "local")
         assert metadata["readme_content"].startswith("# Bots")
+
+    async def test_a_config_file_beside_foundational_files_has_metadata(self, tmp_path: Path):
+        """The folder is an example that only its Python files had entries for."""
+        repo = tmp_path / "repo"
+        folder = "examples/foundational"
+        _lay_out(repo, [f"{folder}/01-a.py", f"{folder}/compose.yaml"])
+
+        records = await self._metadata(repo)
+        assert records[f"{folder}/compose.yaml"]["execution_mode"] == "local"
+        assert records[f"{folder}/compose.yaml"]["key_files"] == [f"{folder}/01-a.py"]
+        assert records[f"{folder}/01-a.py"]["foundational_class"] == "01-a"
+        assert "foundational_class" not in records[f"{folder}/compose.yaml"]
+
+    @pytest.mark.parametrize("folder", ["", "kit/", "examples/", "examples/voice/"])
+    async def test_of_equal_files_in_one_example_one_is_indexed(self, tmp_path: Path, folder: str):
+        """In the root, beside other examples, both were."""
+        repo = tmp_path / "repo"
+        _lay_out(repo, [f"{folder}a.py", f"{folder}b.py", "solo/c.py"])
+        (repo / "solo/c.py").write_text("x = 1")
+
+        records = await self._metadata(repo)
+        assert f"{folder}a.py" in records and f"{folder}b.py" not in records
+
+    async def test_examples_are_discovered_once(self, tmp_path: Path):
+        repo = tmp_path / "repo"
+        _lay_out(repo, ["main.py", "solo/bot.py", "kit/one/bot.py", "kit/two/bot.py"])
+        with (
+            patch.object(github_ingest, "_find_example_dirs", wraps=_find_example_dirs) as ingest,
+            patch.object(taxonomy, "_find_example_dirs", wraps=_find_example_dirs) as builder,
+        ):
+            await self._metadata(repo)
+        assert (ingest.call_count, builder.call_count) == (1, 0)
 
     @pytest.mark.parametrize("first", ["a.yaml", "a.json", "a.ts"])
     async def test_an_equal_file_with_another_suffix_is_no_copy(self, tmp_path: Path, first: str):
@@ -2105,11 +2188,7 @@ class TestRootLevelFileCapture:
             "pipecat-ai_pipecat",
             {
                 "setup.py": "pass\n",
-                # A subdirectory example is required so the Layout-B
-                # root-file-capture branch (is_layout_b and
-                # has_subdir_examples) actually triggers — without it,
-                # setup.py is instead picked up by the unrelated
-                # is_root_fallback path, which already uses chunk_version.
+                # Beside an example, so that the root is no fallback.
                 "processors/video.py": "def process(): pass\n",
             },
         )
@@ -2333,6 +2412,6 @@ class TestSymlinkedExampleDirs:
         (ex / "linked.py").symlink_to(locked / "t.py")
         locked.chmod(0o000)
         try:
-            assert [p.name for p in _example_code_files(ex, tmp_path)] == ["bot.py"]
+            assert [p.name for p in _example_code_files(ex, tmp_path, [ex])] == ["bot.py"]
         finally:
             locked.chmod(0o700)

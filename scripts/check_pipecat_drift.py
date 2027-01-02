@@ -74,9 +74,6 @@ from tests.smoke.invariants import (  # noqa: E402
     assert_no_junk_entries,
 )
 
-from pipecat_context_hub.services.ingest.github_ingest import (  # noqa: E402
-    _find_example_dirs,
-)
 from pipecat_context_hub.services.ingest.taxonomy import (  # noqa: E402
     TaxonomyBuilder,
 )
@@ -179,13 +176,9 @@ def _clone_repo(slug: str, ref: str, dest: Path) -> None:
 
 
 def _check_capability_tags(repo_root: Path) -> None:
-    """Populate a fresh builder as ingest does, then assert tags are non-empty."""
+    """Populate a fresh builder, then assert tags are non-empty."""
     builder = TaxonomyBuilder()
     builder.build_from_directory(repo_root, repo="drift-check", commit_sha=None)
-    # The builder leaves the repo root to its caller. Asking discovery, not whether the
-    # builder came back empty, keeps a builder that lost its entries a failure.
-    if _find_example_dirs(repo_root) == [repo_root]:
-        builder.build_entry_for_repo_root(repo_root, repo="drift-check")
     assert_capability_tags_non_empty(repo_root, builder)
 
 

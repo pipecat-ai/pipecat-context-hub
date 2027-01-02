@@ -47,12 +47,8 @@ def _iter_discovered_dirs(repo_root: Path) -> list[Path]:
     return list(_find_example_dirs(repo_root))
 
 
-def _dir_contains_code_file(directory: Path) -> bool:
-    return any(_is_code_file(entry) for entry in directory.rglob("*"))
-
-
 def assert_discovery_yields_code_files(repo_root: Path) -> None:
-    """At least one discovered example dir must contain an ingestible code file.
+    """At least one discovered example dir must have a file that ingest indexes.
 
     Catches the original regression where the discovery layer silently stopped
     returning anything (e.g. because ``examples/foundational/`` was removed and
@@ -60,15 +56,14 @@ def assert_discovery_yields_code_files(repo_root: Path) -> None:
     """
     discovered = _iter_discovered_dirs(repo_root)
     assert discovered, f"No example dirs discovered under {repo_root}"
-    dirs_with_code = [d for d in discovered if _dir_contains_code_file(d)]
-    assert dirs_with_code, (
-        f"No discovered example dir under {repo_root} contains code files "
+    assert any(_example_code_files(d, repo_root, discovered) for d in discovered), (
+        f"No discovered example dir under {repo_root} has code files to index, "
         f"with extensions {sorted(_CODE_EXTENSIONS)}; discovered={discovered!r}"
     )
 
 
 def assert_no_example_dir_missed(repo_root: Path) -> None:
-    """Every source file in an example folder must be under a discovered dir.
+    """Every source file in an example folder must be a file of a discovered example.
 
     The other invariants check only what discovery returns, so they passed while
     26 of the 41 folders of pipecat-examples were missing. What ingest reads as source
@@ -81,6 +76,7 @@ def assert_no_example_dir_missed(repo_root: Path) -> None:
     examples = repo_root / "examples"
     base = examples if is_plain_dir(examples) else repo_root
     discovered = _iter_discovered_dirs(repo_root)
+    indexed = {f for d in discovered for f in _example_code_files(d, repo_root, discovered)}
     split = {d.parent for d in discovered if d.parent.parent == repo_root}
     missed: set[str] = set()
     for path in base.rglob("*"):
@@ -94,12 +90,9 @@ def assert_no_example_dir_missed(repo_root: Path) -> None:
             continue
         if path.suffix not in _SOURCE_EXTENSIONS or _SKIP_DIRS.intersection(parts):
             continue
-        # ``examples/`` itself is discovered only for the files directly in it.
-        if _is_code_file(path) and not any(
-            path.is_relative_to(d) for d in discovered if d != examples
-        ):
+        if _is_code_file(path) and path not in indexed:
             missed.add(path.relative_to(repo_root).as_posix())
-    assert not missed, f"Source files that no discovered example dir covers: {sorted(missed)!r}"
+    assert not missed, f"Source files that no discovered example has: {sorted(missed)!r}"
 
 
 def assert_every_discovered_dir_has_taxonomy_entry(
@@ -118,10 +111,6 @@ def assert_every_discovered_dir_has_taxonomy_entry(
     missing: list[str] = []
     for ex_dir in discovered:
         rel = ex_dir.relative_to(repo_root).as_posix()
-        # Root fallback keys under "." — synthesised by the ingester, not the
-        # builder. Skip that case here.
-        if rel == ".":
-            continue
         if rel not in lookup:
             missing.append(rel)
     assert not missing, (
@@ -154,10 +143,10 @@ def assert_no_junk_entries(
     )
 
 
-def _has_source_code(repo_root: Path, entry_path: str) -> bool:
+def _has_source_code(repo_root: Path, discovered: list[Path], entry_path: str) -> bool:
     path = repo_root / entry_path
     # An entry can be for one file, as in a flat ``examples/foundational/``.
-    files = _example_code_files(path, repo_root) if is_plain_dir(path) else [path]
+    files = _example_code_files(path, repo_root, discovered) if is_plain_dir(path) else [path]
     return any(f.suffix in _SOURCE_EXTENSIONS for f in files)
 
 
@@ -170,9 +159,10 @@ def assert_capability_tags_non_empty(repo_root: Path, builder: TaxonomyBuilder) 
     """
     entries = builder.entries
     assert entries, "Builder has no accumulated entries to check for capability tags"
+    discovered = _iter_discovered_dirs(repo_root)
     tagless = [
         entry.path
         for entry in entries
-        if not entry.capabilities and _has_source_code(repo_root, entry.path)
+        if not entry.capabilities and _has_source_code(repo_root, discovered, entry.path)
     ]
     assert not tagless, f"Taxonomy entries with empty capability_tags: {tagless!r}"

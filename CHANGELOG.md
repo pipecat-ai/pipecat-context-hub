@@ -25,10 +25,14 @@ This changelog retains repository and Context Hub package history.
   directly in it. An index keeps the old names until a `refresh --force`.
 - **A Python file gives tags and an `execution_mode` only to the example it is indexed with.** One
   in `venv` or `node_modules`, or over 500 KB, gives none. Files directly in the root of a repo or
-  in `examples/` no longer take those of the examples beside them, nor tags from the README there,
-  which describes those examples. They still have it as their README.
+  in `examples/` no longer take those of the examples beside them.
+- **A README gives no tags if it describes several examples**: if two or more examples with source
+  code are in its folder. They still have it as their README. A folder with only config, such as
+  `k8s/` beside `main.py`, does not count.
 - **Equal files with different suffixes in one example are both indexed.** The second one was left
   out as a copy, so a Python file could be missing and still give the example its tags.
+- **Of equal files with the same suffix directly in the root of a repo, one is indexed**, as in
+  every other example. Beside other examples, all of them were.
 
 ### Fixed
 - **Most of `pipecat-examples` was never indexed.** In a repo without an `examples/` folder, only
@@ -43,6 +47,8 @@ This changelog retains repository and Context Hub package history.
 - **With a data directory below a folder named `build`, `dist`, `venv` or the like, the examples in
   folders were not indexed.** Those names were looked for in the whole path of a file, not only
   inside the repo, and the refresh reported no error.
+- **Config and nested files beside the scripts of a flat `examples/foundational/` have an
+  `execution_mode`, tags and `key_files`.** Only the scripts had them.
 
 ## [0.11.0] - 2026-12-31
 
