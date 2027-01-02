@@ -342,7 +342,8 @@ _NON_EXAMPLE_ROOT_DIRS: frozenset[str] = frozenset(
     }
 )
 
-# Names of folders that are parts of one project, so their parent is the example.
+# Names of folders that are parts of one project, so their parent is the example. At the root
+# of a repo, where the parent is the repo, such a folder is one example.
 _PROJECT_PART_DIRS: frozenset[str] = _NON_EXAMPLE_ROOT_DIRS | {
     "client",
     "server",
@@ -492,9 +493,11 @@ def _split_group(folder: Path, code_files: list[Path]) -> list[Path]:
 
     Each subfolder with code is an example (``twilio-chatbot/inbound``), unless one
     has the name of a part of a project (``simple-chatbot/server``): then *folder* is
-    one example. Hidden subfolders count as neither. If only they hold source code,
-    *folder* is one example. A subfolder with only config counts, or its files would
-    be in no example.
+    one example. So it is if it has such a name itself (``server/app``), or a
+    ``requirements.txt`` of its own: that says the same as a ``pyproject.toml``, which
+    is a code file and keeps a folder whole. Hidden subfolders count as neither. If only
+    they hold source code, *folder* is one example. A subfolder with only config counts,
+    or its files would be in no example.
 
     This is for repos without ``examples/`` only. Under ``examples/``, every subfolder
     of a topic is an example, whatever its name (``_discover_under_examples``).
@@ -506,7 +509,12 @@ def _split_group(folder: Path, code_files: list[Path]) -> list[Path]:
     ]
     names = {name for name, _ in visible}
     has_source = any(suffix in _SOURCE_EXTENSIONS for _, suffix in visible)
-    if not has_source or not _PROJECT_PART_DIRS.isdisjoint(names):
+    is_one_project = (
+        folder.name in _PROJECT_PART_DIRS
+        or not _PROJECT_PART_DIRS.isdisjoint(names)
+        or is_plain_file(folder / "requirements.txt")
+    )
+    if is_one_project or not has_source:
         return [folder]
     return [folder / name for name in sorted(names)]
 

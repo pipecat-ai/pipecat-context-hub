@@ -1711,6 +1711,11 @@ class TestRootLevelLayouts:
             for part in ("client", "server", "frontend", "backend")
             + ("src", "lib", "tests", "docs", "scripts")
         },
+        "project with a requirements.txt": (["requirements.txt", "app/a.py", "tts/b.py"], ["x"]),
+        "group whose children have a requirements.txt": (
+            ["one/requirements.txt", "one/bot.py", "two/requirements.txt", "two/bot.py"],
+            ["x/one", "x/two"],
+        ),
         "part with only config": (["client/package.json", "bot/bot.py"], ["x"]),
         "part without code": (["docs/a.md", "one/bot.py"], ["x/one"]),
         "part one level further down": (["one/server/bot.py"], ["x/one"]),
@@ -1746,6 +1751,19 @@ class TestRootLevelLayouts:
         assert found == expected
         assert [e.path for e in entries] == [path for path in expected if path != "."]
         assert len({e.example_id for e in entries}) == len(entries)
+        assert_no_example_dir_missed(tmp_path)
+
+    @pytest.mark.parametrize("part", ["client", "server", "frontend", "backend"])
+    def test_a_part_of_a_project_at_the_root_is_one_example(self, tmp_path: Path, part: str):
+        """Its packages are no examples: ``app`` alone would not have the tags of ``services``."""
+        _lay_out(tmp_path, ["bot/bot.py", f"{part}/app/main.py", f"{part}/services/tts.py"])
+
+        assert _find_example_dirs(tmp_path) == sorted([tmp_path / "bot", tmp_path / part])
+        entries = TaxonomyBuilder().build_from_directory(tmp_path)
+        assert {e.path: e.key_files for e in entries} == {
+            "bot": ["bot/bot.py"],
+            part: [f"{part}/app/main.py", f"{part}/services/tts.py"],
+        }
         assert_no_example_dir_missed(tmp_path)
 
     @pytest.mark.parametrize("name", ["package-lock.json", "a.stories.ts", "large.js"])
