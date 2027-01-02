@@ -28,7 +28,7 @@ Part of the [Pipecat Context Hub README](README.md).
   (`PIPECAT_HUB_TAINTED_REPOS`) are unaffected — they are always cleaned up,
   with or without `--prune`.
 - **`refresh` refuses to start: low disk, or another `refresh` or `builds create` running** —
-  `refresh` first checks free space on the data-dir volume (default 5 GB;
+  `refresh` (like `builds create`) first checks free space on the data-dir volume (default 5 GB;
   `PIPECAT_HUB_MIN_FREE_GB=0` disables, other non-negative numbers set the
   threshold in GB, and an unparsable, negative, or non-finite value, or one
   too large to convert to bytes (e.g. `1e300`), silently falls back to the

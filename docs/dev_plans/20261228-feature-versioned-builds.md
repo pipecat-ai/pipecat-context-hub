@@ -1,6 +1,6 @@
 # Task: Versioned builds and release rollover
 
-**Status**: Phase 1 in review in PR #187; phases 2 and 3 not started
+**Status**: Phase 1 (approved by Dr Varun on 2027-01-01) in review in PR #187; phases 2 and 3 not started
 **Component**: ingest, index, new `builds` package
 **Plan format**: 2
 **Assigned to**: vr000m

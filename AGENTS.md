@@ -192,7 +192,8 @@ the command.
 
 Four rules, each enforced in one place:
 
-- What a Postgres build may publish: `cli.py`'s `_settle_sources`, just before `publish()`. Every
+- What a `refresh` with Postgres may publish: `cli.py`'s `_settle_sources`, just before `publish()`
+  (a versioned build is published only by `publish_version`, after its own checks). Every
   source is complete at the revision its marker names, or as it is in the live build, or absent
   with its marker and all other metadata about it (`_FRAMEWORK_PROVENANCE_METADATA_KEYS` and
   `repo_version_key` are the framework's), and none is excluded. An interrupted refresh is dropped,

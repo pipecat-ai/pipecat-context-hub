@@ -499,6 +499,8 @@ class TestDescribeFrameworkCheckout:
     def test_only_the_wanted_tags_count(self, tmp_path: Path, monkeypatch) -> None:
         """A tag that is added later does not change what a commit was said to be, and a tag that
         only this clone still has is none."""
+        monkeypatch.setenv("GIT_COMMITTER_NAME", "test")  # CI has no identity for a tag
+        monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.com")
         with GitRepo.init(tmp_path) as repo:
             for number, tag in enumerate(("v1.5.0", "v1.6.0", "")):
                 made = f"2027-01-0{number + 1}T00:00:00 +0000"

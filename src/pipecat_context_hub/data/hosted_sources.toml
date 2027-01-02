@@ -12,7 +12,8 @@ head_branch = "next/pipecat"
 reliable_since = 2026-12-23
 
 # `may_be_empty`: a build is fine without records of this repo. For repos of others, so that one
-# which its owner empties doesn't stop every build.
+# which its owner empties doesn't stop every build. One that is gone or private still does: a
+# network error looks the same. Then it has to leave this list.
 [repos]
 "pipecat-ai/pipecat" = {}
 "pipecat-ai/pipecat-examples" = {}
