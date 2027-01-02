@@ -336,3 +336,31 @@ def test_no_example_dir_missed_reports_a_folder_that_discovery_drops(
 
     with pytest.raises(AssertionError, match="group/two/bot.py"):
         invariants.assert_no_example_dir_missed(tmp_path)
+
+
+def _write_bot(root: Path, path: str, code: str = "import openai\n") -> None:
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(code)
+
+
+@pytest.mark.parametrize("path", ["chatbot/server/bot.py", "src/pkg/bot.py", "kit/bot.py"])
+def test_capability_tags_of_every_layout(tmp_path: Path, path: str) -> None:
+    """The first two repos are one example, their root, which has an entry in ingest."""
+    _write_bot(tmp_path, path)
+    check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+@pytest.mark.parametrize("path", ["kit/bot.py", "examples/voice/bot.py"])
+def test_capability_tags_fail_if_the_builder_returns_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    _write_bot(tmp_path, path)
+    monkeypatch.setattr(TaxonomyBuilder, "build_from_directory", lambda *args, **kwargs: [])
+    with pytest.raises(AssertionError, match="no accumulated entries"):
+        check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+def test_capability_tags_fail_for_a_repo_root_without_tags(tmp_path: Path) -> None:
+    _write_bot(tmp_path, "src/pkg/bot.py", "x = 1\n")
+    with pytest.raises(AssertionError, match="empty capability_tags"):
+        check_pipecat_drift._check_capability_tags(tmp_path)
