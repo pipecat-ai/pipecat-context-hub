@@ -41,11 +41,11 @@ This changelog retains repository and Context Hub package history.
   the folders with a code file directly in them counted as examples. 26 of the 41 folders of
   `pipecat-ai/pipecat-examples` keep their code in subfolders, so `simple-chatbot`,
   `twilio-chatbot`, `phone-chatbot` and others were missing from `search_examples`. They are indexed
-  now. A folder that only groups examples is split, so each of them has its own tags,
-  `execution_mode` and README: `twilio-chatbot/inbound` is one example, and `simple-chatbot`, with
-  its `client` and `server`, is one too. **Run `pipecat-context-hub refresh --force` once after
-  upgrading**: without it, a repo with no new commits is skipped and its missing folders stay
-  missing.
+  now. A folder that only groups examples is split, so each of them has its own tags and
+  `execution_mode`, and the README of the folder if it has none of its own: `twilio-chatbot/inbound`
+  is one example, and `simple-chatbot`, with its `client` and `server`, is one too. **Run
+  `pipecat-context-hub refresh --force` once after upgrading**: without it, a repo with no new
+  commits is skipped and its missing folders stay missing.
 - **With a data directory below a folder named `build`, `dist`, `venv` or the like, the examples in
   folders were not indexed.** Those names were looked for in the whole path of a file, not only
   inside the repo, and the refresh reported no error.
