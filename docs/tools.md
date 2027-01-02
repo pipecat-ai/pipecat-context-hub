@@ -15,8 +15,8 @@ Part of the [Pipecat Context Hub documentation](README.md). For terminal usage, 
 
 `get_example` returns one file, the one of the hit; `metadata.key_files` names others of the
 example, as paths from the repo root, like `path` (at most 20 if they include files in its
-subfolders). In `files[0].content` a NUL character of the
-file is a space, and `files[0].scope` says what it holds:
+subfolders). In `files[0].content` a NUL character of the file is a space, and `files[0].scope` says
+what it holds:
 
 - `full_file`: the whole file.
 - `excerpt`: lines `line_start` to `line_end` of `total_lines`. An answer has at most 50,000
