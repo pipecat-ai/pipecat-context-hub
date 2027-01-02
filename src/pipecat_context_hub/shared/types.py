@@ -138,7 +138,7 @@ class TaxonomyEntry(BaseModel):
             "Files in subfolders are named only if no Python file is directly in the example's "
             "folder; never those of an example that is the repo root. An index from before this "
             "version can hold bare file names, and more of them, until `refresh --force`. "
-            "get_example returns at most the first 100, in 8,000 "
+            "Of such a longer list too, get_example returns at most the first 100, in 8,000 "
             "characters counted as escaped in JSON."
         ),
     )

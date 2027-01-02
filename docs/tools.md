@@ -33,7 +33,8 @@ it; the search can have matched in that overlap. `capability_tags` has the same 
 `search_examples`; `metadata.capabilities` is always empty here. Of `capability_tags`,
 `metadata.key_files` and `detected_symbols` only the first 100 are returned, in at most 8,000
 characters each (`detected_symbols` is empty for now, because the index does not hold any),
-or less if a very long path leaves too little room for the file. A `citation.section`,
+or less if a very long path leaves too little room for the file. Only an index from before the limit
+of 20 has more than 100 `key_files`. A `citation.section`,
 `metadata.foundational_class` or `files[0].language` of more than 500 characters is cut and ends
 with `…`. These character limits, and the 50,000 of an answer, count text as it is escaped in JSON: a
 line end or a quote takes two, a character that is not ASCII six, or twelve like most emoji. Such text
