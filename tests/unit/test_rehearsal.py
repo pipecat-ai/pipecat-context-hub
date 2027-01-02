@@ -28,6 +28,7 @@ import pytest
 
 REHEARSAL = Path(__file__).resolve().parents[2] / "rehearsal"
 CONFIG = (REHEARSAL / "haproxy.cfg").read_text(encoding="utf-8")
+posix = pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX only")
 
 
 @pytest.fixture(scope="module")
@@ -84,39 +85,60 @@ def test_a_hub_stays_away_until_haproxy_has_noticed(rehearse: ModuleType) -> Non
     assert rehearse.RESTART_SECS > interval * (failures + 1)
 
 
-def _is_up(body: str) -> bool:
-    """What HAProxy makes of this answer to its health check."""
-    patterns = re.findall(r"^    http-check expect rstring '(.*)'$", CONFIG, flags=re.M)
-    assert len(patterns) == CONFIG.count("http-check expect") == 2
-    return all(re.search(pattern, body) for pattern in patterns)
+def _is_up(status: int, body: str) -> bool:
+    """What HAProxy makes of this answer to its health check: every rule must hold."""
+    rules = re.findall(r"^    http-check expect (! )?(status|rstring) (.*)$", CONFIG, flags=re.M)
+    assert len(rules) == CONFIG.count("http-check expect") == 4
+    return all(
+        bool(no)
+        != (str(status) == value if kind == "status" else bool(re.search(value[1:-1], body)))
+        for no, kind, value in rules
+    )
+
+
+GOOD = '{"jsonrpc":"2.0","id":1,"result":{}}'
 
 
 @pytest.mark.parametrize(
-    ("body", "up"),
+    ("status", "body", "up"),
     [
-        ('{"jsonrpc":"2.0","id":1,"result":{}}', True),
-        ('{"result": {}, "id": 1, "jsonrpc": "2.0"}', True),
-        ('{ "result" : {}, "jsonrpc" : "2.0", "id" : 1 }', True),
-        ('{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no"}}', False),
-        ('{"jsonrpc":"2.0","id":12,"result":{}}', False),
-        ('{"jsonrpc":"2.0","id":"1","result":{}}', False),
-        ('{"jsonrpc":"2.0","id":null,"result":{}}', False),
-        ('{"jsonrpc":"2.0","id":1,"method":"ping"}', False),  # a server that echoes
-        ("<html>It works: result 1</html>", False),
-        ("{}", False),
-        ("", False),
+        (200, GOOD, True),
+        (200, '{"result": {}, "id": 1, "jsonrpc": "2.0"}', True),
+        (200, '{ "result" : {}, "jsonrpc" : "2.0", "id" : 1 }', True),
+        (202, GOOD, False),
+        (404, GOOD, False),
+        (500, GOOD, False),
+        (200, '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no"}}', False),
+        (200, '{"jsonrpc":"2.0","id":1,"error":{"code":1,"data":{"result":{}}}}', False),
+        (200, '{"error" : {"data": {"result": {}}}, "id": 1}', False),
+        (200, '{"jsonrpc":"2.0","id":12,"result":{}}', False),
+        (200, '{"jsonrpc":"2.0","id":"1","result":{}}', False),
+        (200, '{"jsonrpc":"2.0","id":null,"result":{}}', False),
+        (200, '{"jsonrpc":"2.0","id":1,"method":"ping"}', False),  # a server that echoes
+        (200, "<html>It works: result 1</html>", False),
+        (200, "{}", False),
+        (200, "", False),
     ],
 )
-def test_only_an_answer_to_the_ping_is_healthy(body: str, up: bool) -> None:
-    assert _is_up(body) == up
+def test_only_a_successful_answer_to_the_ping_is_healthy(status: int, body: str, up: bool) -> None:
+    assert _is_up(status, body) == up
 
 
-async def test_the_real_hub_is_healthy() -> None:
-    """Both sides of the health check: our request, and what a hub makes of it."""
+@pytest.mark.parametrize(
+    ("ours", "sent", "up"),
+    [("ping", "ping", True), ("ping", "nope", False), ("2025-11-25", "1999-01-01", False)],
+)
+async def test_the_real_hub_is_healthy(ours: str, sent: str, up: bool) -> None:
+    """Both sides of the health check: our request, and what a hub makes of it.
+
+    The hub answers an unknown method or protocol version with an error.
+    """
     from pipecat_context_hub.server.http_transport import bind
     from pipecat_context_hub.server.main import create_server
 
     (check,) = re.findall(r"^    http-check send (.*)$", CONFIG, flags=re.M)
+    assert ours in check
+    check = check.replace(ours, sent)
     headers = dict(re.findall(r'hdr (\S+) ("[^"]*"|\S+)', check))
     (body,) = re.findall(r'body "(.*)"$', check)
     server = create_server(
@@ -143,7 +165,7 @@ async def test_the_real_hub_is_healthy() -> None:
             headers={name: value.strip('"') for name, value in headers.items()},
             content=body.replace('\\"', '"'),
         )
-    assert _is_up(answer.text), answer.text
+    assert _is_up(answer.status_code, answer.text) == up, answer.text
 
 
 def test_a_slow_ping_is_no_failure() -> None:
@@ -151,6 +173,14 @@ def test_a_slow_ping_is_no_failure() -> None:
     (interval,) = re.findall(r"default-server check inter (\d+)s", CONFIG)
     (patience,) = re.findall(r"^    timeout check (\d+)s$", CONFIG, flags=re.M)
     assert int(patience) >= 3 * int(interval)
+
+
+def test_the_proxy_closes_an_idle_connection_first() -> None:
+    from pipecat_context_hub.server.http_transport import _KEEP_ALIVE_SECS
+
+    found = dict(re.findall(r"^    timeout (client|server|http-keep-alive) (\d+)s$", CONFIG, re.M))
+    assert len(found) == 3
+    assert max(map(int, found.values())) < _KEEP_ALIVE_SECS
 
 
 def test_the_404_answer_names_every_address() -> None:
@@ -194,10 +224,38 @@ def test_no_request_goes_to_a_proxy(rehearse: ModuleType, monkeypatch: pytest.Mo
     assert (REHEARSAL / "rehearse.py").read_text(encoding="utf-8").count("httpx.Client(") == 1
 
 
+def test_a_look_at_haproxy_ends_soon(rehearse: ModuleType) -> None:
+    """A wait looks there again and again, with the client whose timeout is for searches."""
+    given: list[dict[str, float]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        given.append(request.extensions["timeout"])
+        return httpx.Response(200, text="# pxname,svname,status\nhub_head,a,UP\n")
+
+    with httpx.Client(timeout=90, transport=httpx.MockTransport(answer)) as client:
+        assert rehearse.servers(client)["hub_head/a"]["status"] == "UP"
+    assert max(given[0].values()) <= 5
+
+
+@posix
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+def test_preparing_again_keeps_the_password(here: Path, shell: str) -> None:
+    if shutil.which(shell) is None or shutil.which("openssl") is None:
+        pytest.skip(f"{shell} or openssl is not installed")
+    readme = (REHEARSAL / "README.md").read_text(encoding="utf-8")
+    (lines,) = re.findall(r"^(W=.*?)^\$PG/initdb ", readme, flags=re.M | re.S)
+    path = here / ".pipecat-context-hub-rehearsal" / "password"
+    found = []
+    for _ in range(2):
+        subprocess.run([shell, "-c", lines], env=os.environ | {"HOME": str(here)}, check=True)
+        found.append(path.read_text())
+    assert found[0] == found[1] != ""
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
 # -- up ------------------------------------------------------------------------
 
-posix = pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX signals")
-SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
+SIGNALS = ("SIGINT", "SIGQUIT", "SIGTERM", "SIGHUP")
 
 
 @posix
@@ -228,7 +286,7 @@ def test_the_run_directory_is_ours_alone(
     uid = os.getuid()
     monkeypatch.setattr(os, "getuid", lambda: uid if mine else uid + 1)
     monkeypatch.setattr(shutil, "which", lambda _name: "haproxy")
-    monkeypatch.setattr(rehearse, "up_lock", next_step)
+    monkeypatch.setattr(rehearse, "try_lock", lambda _name: next_step())
     here.chmod(mode)
     with pytest.raises(InterruptedError if safe else SystemExit, match=None if safe else "chmod"):
         getattr(rehearse, command)(here)
@@ -385,6 +443,8 @@ def test_a_signal_ends_a_wait_and_nothing_else(
 ) -> None:
     pause = rehearse.stop_on_signals()
     pause(0)
+    for name in (first, second):  # else it ends this test run
+        assert signal.getsignal(getattr(signal, name)) != signal.SIG_DFL
     signal.raise_signal(getattr(signal, first))  # neither may raise here
     signal.raise_signal(getattr(signal, second))
     with pytest.raises(rehearse.Stopped):
@@ -408,6 +468,31 @@ def test_a_signal_ends_a_wait_whose_condition_is_true(
         signal.raise_signal(signal.SIGINT)
     with pytest.raises(rehearse.Stopped):
         rehearse.wait_until(condition, "nothing", pause)
+
+
+@pytest.mark.parametrize(
+    ("errors", "shown"),
+    [
+        ([httpx.ConnectError("refused")], "nothing. The last error: refused"),
+        ([httpx.ConnectError("refused"), httpx.ReadTimeout("")], "The last error: ReadTimeout"),
+        ([httpx.HTTPStatusError("500\nmore", request=None, response=None)], "error: 500$"),  # type: ignore[arg-type]
+        ([httpx.ConnectError("refused"), None], "nothing.$"),  # it answers now
+        ([None], "nothing.$"),
+    ],
+)
+def test_a_wait_that_gives_up_shows_the_last_error(
+    rehearse: ModuleType, errors: list[Exception | None], shown: str
+) -> None:
+    left = list(errors)
+
+    def condition() -> bool:
+        error = left.pop(0) if len(left) > 1 else left[0]
+        if error:
+            raise error
+        return False
+
+    with pytest.raises(RuntimeError, match=shown):
+        rehearse.wait_until(condition, "nothing", lambda _secs: None, 0.01)
 
 
 @posix
@@ -525,7 +610,7 @@ def test_one_up_at_a_time(
 ) -> None:
     """The first holds the directory from before the port probe until all processes ended."""
     steps: dict[str, bool] = {}
-    request = here / "hub_latest_a.stop"
+    request = here / rehearse.REQUEST
 
     def second(step: str) -> None:
         request.touch()
@@ -548,17 +633,17 @@ def test_one_up_at_a_time(
     with pytest.raises(SystemExit, match="HAProxy exited"):
         rehearse.up(here)
     assert list(steps) == ["probe", "start", "cleanup"]
-    with rehearse.up_lock() as held:
+    with rehearse.try_lock("up.lock") as held:
         assert held
 
 
 @posix
 def test_a_process_that_we_start_does_not_get_the_lock(rehearse: ModuleType) -> None:
-    with rehearse.up_lock() as held:
+    with rehearse.try_lock("up.lock") as held:
         assert held
         child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
     try:
-        with rehearse.up_lock() as held:
+        with rehearse.try_lock("up.lock") as held:
             assert held
     finally:
         child.communicate(b"\n", timeout=30)
@@ -572,16 +657,12 @@ def test_up_drops_the_requests_of_an_earlier_check(
     here: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    requests = [
-        here / f"{name.replace('/', '_')}.{word}"
-        for name, _, _ in rehearse.HUBS
-        for word in ("stop", "kill")
-    ]
-    for request in requests:
-        request.touch()
-    with pytest.raises(SystemExit, match="HAProxy exited"):
-        rehearse.up(here)
-    assert not any(request.exists() for request in requests)
+    files = (rehearse.REQUEST, rehearse.ANSWER)
+    for path in files:
+        path.write_text("kill hub_latest/a 1")
+    with rehearse.try_lock("check.lock"), pytest.raises(SystemExit, match="HAProxy exited"):
+        rehearse.up(here)  # while the next `check` starts already
+    assert not any(path.exists() for path in files)
     assert "exited (" not in capsys.readouterr().out
 
 
@@ -649,17 +730,15 @@ def test_cleanup_reaches_every_process(
         if fault == "log":
             (run_dir / "hub_head_a.log").mkdir(exist_ok=True)
         elif process.name == "haproxy" and fault == "request":
-            (run_dir / "hub_head_a.stop").mkdir()
+            (run_dir / rehearse.REQUEST).mkdir()
         elif process.name == "haproxy":
             shutil.rmtree(run_dir)
 
     monkeypatch.setattr(FakeProcess, "terminate", interrupted)
     machine.at_start = at_start
-    shown = (
-        "HAProxy exited"
-        if fault == "directory"
-        else f"hub_head_a.{fault.replace('request', 'stop')}"
-    )
+    shown = {"log": "hub_head_a.log", "request": "stop.request", "directory": "HAProxy exited"}[
+        fault
+    ]
     with pytest.raises((OSError, SystemExit), match=shown):
         rehearse.up(run_dir)
     assert len(machine.started) == (2 if fault == "log" else 6)
@@ -709,7 +788,7 @@ def test_each_hub_starts_again_after_the_delay(
             processes["haproxy"].returncode = 1
 
     with pytest.raises(SystemExit, match="HAProxy exited"):
-        rehearse.supervise(processes, pause)
+        rehearse.supervise(processes, None, pause)
     assert back == {a: 0.5 + rehearse.RESTART_SECS, b: 2.0 + rehearse.RESTART_SECS}
 
 
@@ -720,36 +799,268 @@ def _running(rehearse: ModuleType) -> dict[str, Any]:
     return processes | {"haproxy": FakeProcess("haproxy", [], {})}
 
 
+A, B = "hub_latest/a", "hub_latest/b"
+
+
+class Hub:
+    """A process that takes a while to load and to end."""
+
+    def __init__(self, world: World, name: str, loads: float) -> None:
+        self.world, self.name = world, name
+        self.ready_at = world.clock + loads
+        #: When it ends, and with which exit code.
+        self.end: tuple[float, int] | None = None
+        self.returncode: int | None = None
+        self.signals: list[int] = []
+
+    def poll(self) -> int | None:
+        if self.end and self.world.clock >= self.end[0]:
+            self.returncode = self.end[1]
+        return self.returncode
+
+    def serves(self) -> bool:
+        return self.poll() is None and self.world.clock >= self.ready_at
+
+    def send_signal(self, sig: int) -> None:
+        assert self.poll() is None
+        self.signals.append(sig)
+        if self.world.crashes == "with the signal":
+            self.end = (self.world.clock, 1)
+        elif sig == signal.SIGKILL:
+            self.end = (self.world.clock, -9)
+        elif not self.world.ignores_sigterm:
+            self.end = (self.world.clock + 1, 0)
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
+
+
+class World:
+    """The hubs, HAProxy and a clock. What runs on it is the real `up` and the real `check`."""
+
+    def __init__(self, rehearse: ModuleType) -> None:
+        self.rehearse = rehearse
+        self.clock = 100.0
+        #: The searches of `check` run in threads.
+        self.lock = threading.RLock()
+        self.loads = 2.0
+        self.crashes = ""
+        self.ignores_sigterm = self.never_idle = self.blind = False
+        self.drained = False
+        self.states: list[tuple[str, float]] = []
+        self.started: list[Hub] = []
+        self.names = {str(port): name for name, _, port in rehearse.HUBS}
+        self.processes: dict[str, Any] = {}
+        # What `check` sees.
+        self.calls = {name: 0 for name, _, _ in rehearse.HUBS}
+        self.finished = 0
+        self.errors: list[Exception] = []
+        self.b_is_mute = self.idle_after_return = False
+        #: While a is out, this hub ("": an unknown one) gets one search of so many.
+        self.fallback: tuple[str, int] | None = None
+        #: `up` takes no step.
+        self.up_hangs = False
+        #: At this pause of `check`, counted from its request, this happens to it, and
+        #: whether it was still asking then.
+        self.at_pause = (-1, "")
+        self.asked_then = False
+        self.pauses = 0
+        #: Holds the lock of `check`.
+        self.check = contextlib.ExitStack()
+        # `up` runs in a thread, but only while `advance` waits for it.
+        self.go, self.idle = threading.Semaphore(0), threading.Semaphore(0)
+        self.up_failed: list[BaseException] = []
+        self.up = threading.Thread(target=self.supervise, daemon=True)
+
+    def popen(self, argv: list[str], **_options: Any) -> Hub:
+        self.started.append(hub := Hub(self, self.names[argv[-1]], self.loads))
+        return hub
+
+    def start(self) -> None:
+        for hub in self.rehearse.HUBS:
+            self.rehearse.start_hub(self.processes, *hub)
+        for process in self.processes.values():
+            process.ready_at = 0
+        self.processes["haproxy"] = FakeProcess("haproxy", [], {})
+        self.processes["haproxy"].polls_left = 10**6
+        self.up.start()
+
+    def supervise(self) -> None:
+        def pause(_secs: float) -> None:
+            self.idle.release()
+            self.go.acquire()
+
+        try:
+            self.go.acquire()
+            self.rehearse.supervise(self.processes, None, pause)
+        except BaseException as exc:
+            self.up_failed.append(exc)
+            self.idle.release()
+
+    def stop(self) -> None:
+        self.check.close()
+        self.processes["haproxy"].returncode = 0
+        self.go.release()
+        self.up.join(20)
+
+    def status(self, name: str) -> str:
+        """HAProxy needs 2 s to see that a hub is gone."""
+        hub = self.processes[name]
+        drained = name == A and self.drained
+        noticed = hub.poll() is None or self.clock >= hub.end[0] + 2
+        if hub.serves() or not noticed or self.blind:
+            return "DRAIN" if drained else "UP"
+        return "DOWN"
+
+    def servers(self, _client: object) -> dict[str, dict[str, str]]:
+        with self.lock:
+            busy = self.never_idle or self.crashes == "while it drains"
+            return {
+                name: {
+                    "status": self.status(name),
+                    "scur": "1" if busy else "0",
+                    "stot": str(count),
+                }
+                for name, count in self.calls.items()
+            }
+
+    def set_state(self, hub: str, state: str) -> None:
+        assert hub == A
+        with self.lock:
+            if state == "ready":
+                # Never a hub that is ending, gone or loading.
+                assert self.processes[A].serves() and not self.processes[A].signals
+            elif self.crashes == "while it drains":
+                self.processes[A].end = (self.clock + 1, 1)
+            self.drained = state == "drain"
+            self.states.append((state, self.clock))
+
+    def call(self, *_call: object) -> None:
+        """A search through HAProxy."""
+        time.sleep(0.0002)
+        with self.lock:
+            self.finished += 1
+            if self.errors:
+                raise self.errors.pop()
+            out = self.status(A) != "UP" or not self.processes[A].serves()
+            back = len(self.started) > len(self.rehearse.HUBS)
+            if not out and not (back and self.idle_after_return):
+                self.calls[A] += 1
+            if out and self.fallback and self.finished % self.fallback[1] == 0:
+                if self.fallback[0]:
+                    self.calls[self.fallback[0]] += 1
+                return
+            self.calls[B] += 1
+            if out and self.b_is_mute:
+                raise httpx.ReadTimeout("no answer")
+
+    def advance(self, secs: float) -> None:
+        """Let time pass, and `up` take a step each 0.5 s."""
+        for _ in range(round(secs * 10)):
+            self.clock = round(self.clock + 0.1, 1)
+            if self.clock % 0.5 == 0 and not self.up_hangs:
+                if not self.up_failed:
+                    self.go.release()
+                    assert self.idle.acquire(timeout=20)
+                if self.up_failed:
+                    raise self.up_failed[0]
+
+    def pause(self, secs: float) -> None:
+        """What `check` does between two looks."""
+        if not secs:
+            return
+        self.pauses += self.rehearse.REQUEST.exists() or self.pauses > 0
+        if self.pauses == self.at_pause[0]:
+            self.asked_then = self.rehearse.REQUEST.exists()
+            if self.at_pause[1] == "signal":
+                raise self.rehearse.Stopped("Stopped by a signal.")
+            self.advance(float(self.at_pause[1]))  # it is suspended
+        self.advance(secs)
+        enough = self.finished + 4
+        # A slow machine makes this slower, and never changes the result.
+        give_up = time.monotonic() + 20
+        while self.finished < enough and time.monotonic() < give_up:
+            time.sleep(0.0002)
+
+
+@pytest.fixture
+def setup(rehearse: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
+    """A running setup, and the lock of a `check`."""
+    world = World(rehearse)
+    monkeypatch.setenv(rehearse.DATABASE_URL_ENV, "postgresql://nowhere/none")
+    monkeypatch.setattr(subprocess, "Popen", world.popen)
+    for name in ("set_state", "servers", "call"):
+        monkeypatch.setattr(rehearse, name, getattr(world, name))
+    monkeypatch.setattr(rehearse, "time", SimpleNamespace(monotonic=lambda: world.clock))
+    assert world.check.enter_context(rehearse.try_lock("check.lock"))
+    world.start()
+    yield world
+    world.stop()
+
+
+NOT_STOPPED = "1 it was not stopped as requested, but exited with "
+
+
 @posix
-@pytest.mark.parametrize("runs", [True, False])
-@pytest.mark.parametrize("hub", ["hub_latest/a", "hub_head/a", "hub_nope/a", "haproxy"])
-@pytest.mark.parametrize(("word", "code"), [("stop", -15), ("kill", -9), ("restart", None)])
-def test_up_signals_the_hub_of_a_request_once(
-    rehearse: ModuleType, machine: Machine, hub: str, word: str, code: int | None, runs: bool
+@pytest.mark.parametrize(
+    ("how", "trouble", "value", "signals", "answer"),
+    [
+        ("stop", "", None, [15], "1 out of service"),
+        ("kill", "", None, [9], "1 out of service"),
+        ("stop", "crashes", "before", [], NOT_STOPPED + "0"),
+        ("kill", "crashes", "before", [], NOT_STOPPED + "-9"),
+        ("stop", "crashes", "while it drains", [], NOT_STOPPED + "1"),
+        ("stop", "crashes", "with the signal", [15], NOT_STOPPED + "1"),
+        ("kill", "crashes", "with the signal", [9], NOT_STOPPED + "1"),
+        ("stop", "ignores_sigterm", True, [15, 9], NOT_STOPPED + "-9"),
+        ("stop", "never_idle", True, [], "1 its searches did not end, so it was not stopped"),
+        ("kill", "never_idle", True, [9], "1 out of service"),
+        ("stop", "blind", True, [15], "1 HAProxy did not see that it was gone"),
+        ("kill", "blind", True, [9], "1 HAProxy did not see that it was gone"),
+    ],
+)
+@pytest.mark.parametrize("check", ["finishes", "is killed", "hangs"])
+def test_up_answers_for_what_it_did(
+    setup: World,
+    how: str,
+    trouble: str,
+    value: object,
+    signals: list[int],
+    answer: str,
+    check: str,
 ) -> None:
-    """Nothing happens for an unknown hub or word, or if the hub has exited already."""
-    processes = _running(rehearse)
-    known = hub in processes and hub != "haproxy" and code is not None
-    if hub in processes and not runs and hub != "haproxy":
-        processes[hub].returncode = 7
-    expected = {name: process.returncode for name, process in processes.items()}
-    if known and runs:
-        expected[hub] = code
-    request = rehearse.hub_file(hub, word)
-    request.touch()
-    ticks = 0
-
-    def pause(_secs: float) -> None:
-        nonlocal ticks
-        ticks += 1
-        assert {name: process.returncode for name, process in processes.items()} == expected
-        assert request.exists() != known
-        if ticks == 3:
-            raise rehearse.Stopped
-
-    with pytest.raises(rehearse.Stopped):
-        rehearse.supervise(processes, pause)
-    assert len(machine.started) == len(rehearse.HUBS)
+    """It claims only its own stop. In any case the hub comes back, once it is healthy."""
+    rehearse = setup.rehearse
+    hub = setup.processes[A]
+    setattr(setup, trouble or "crashes", value)
+    if value == "before":
+        hub.end = (setup.clock, 0 if how == "stop" else -9)  # as if we had done it
+    rehearse.write(rehearse.REQUEST, f"{how} {A} 1")
+    for _ in range(600):
+        if rehearse.ANSWER.exists():
+            break
+        setup.advance(0.1)
+    assert rehearse.ANSWER.read_text() == answer
+    assert hub.signals == signals
+    if answer.endswith(rehearse.OUT):
+        assert setup.status(A) == "DOWN" and setup.drained
+        setup.advance(rehearse.HOLD_SECS - 1)
+        assert setup.status(A) == "DRAIN"  # the replacement is healthy, and waits
+        assert rehearse.ANSWER.read_text() == answer
+        if check == "hangs":
+            setup.advance(2)
+            assert "missed the outage" in rehearse.ANSWER.read_text()
+    if check == "finishes":
+        rehearse.REQUEST.unlink()
+    if check == "is killed":
+        setup.check.close()
+    setup.advance(20)
+    assert setup.status(A) == "UP" and not setup.drained
+    setup.advance(200)
+    # Once for each request, and no other hub.
+    assert hub.signals == signals
+    assert not any(other.signals for other in setup.started if other is not hub)
+    assert rehearse.REQUEST.exists() == (check == "hangs")
 
 
 # -- check ---------------------------------------------------------------------
@@ -811,7 +1122,7 @@ def test_a_hub_must_answer_from_the_listed_commit(
     if fits:
         rehearse.check_version(None, "url", version, {version: listed})
     else:
-        with pytest.raises(SystemExit, match="url answers from"):
+        with pytest.raises(RuntimeError, match="url answers from"):
             rehearse.check_version(None, "url", version, {version: listed})
 
 
@@ -879,193 +1190,99 @@ def test_an_address_must_reach_its_own_backend(
             proxy.check_routes()
 
 
-@pytest.mark.parametrize("fails", ["nothing", "body", "drain", "both"])
-@pytest.mark.parametrize("error", [RuntimeError, SystemExit, KeyboardInterrupt])
-def test_a_drained_hub_always_comes_back(
-    rehearse: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    fails: str,
-    error: type[BaseException],
-) -> None:
-    states = []
-
-    def set_state(_hub: str, state: str) -> None:
-        states.append(state)
-        if state == "drain" and fails == "drain":
-            raise error("first")  # HAProxy can have accepted it already
-        if state == "ready" and fails == "both":
-            raise OSError("second")
-
-    monkeypatch.setattr(rehearse, "set_state", set_state)
-
-    def use() -> None:
-        with rehearse.drained("hub"):
-            if fails in ("body", "both"):
-                raise error("first")
-
-    if fails == "nothing":
-        use()
-    else:
-        with pytest.raises(error, match="first"):
-            use()
-    assert states == ["drain", "ready"]
-
-
-class Setup:
-    """A running setup: hub a of /latest can go away, `up` does what `check` requests, and
-    time passes only in `pause`."""
-
-    def __init__(self, rehearse: ModuleType) -> None:
-        self.rehearse = rehearse
-        self.clock = 0.0
-        #: Guards the rest. The searches run in threads.
-        self.lock = threading.Lock()
-        self.drained = self.down = False
-        self.back_at = 0.0
-        self.times_down = 3
-        #: What `up` took.
-        self.requests: list[str] = []
-        self.calls = {name: 0 for name, _, _ in rehearse.HUBS}
-        self.finished = 0
-        self.errors: list[Exception] = []
-        self.outage = 4.0
-        self.up_is_busy = self.b_is_mute = self.never_idle = False
-        self.drain_does_nothing = self.idle_after_return = False
-        #: While a is away, this hub ("": an unknown one) gets one search of so many.
-        self.fallback: tuple[str, int] | None = None
-        #: The look at HAProxy's figures, since the drain, with which a signal comes.
-        self.stop_at = 0
-        self.looks = 0
-        self.stopped = False
-
-    @property
-    def status(self) -> str:
-        if self.down:
-            return "DOWN"
-        return "DRAIN" if self.drained else "UP"
-
-    def set_state(self, _hub: str, state: str) -> None:
-        with self.lock:
-            self.drained = state == "drain"
-
-    def servers(self, _client: object) -> dict[str, dict[str, str]]:
-        with self.lock:
-            self.looks += self.drained
-            self.stopped |= 0 < self.stop_at <= self.looks
-            status = self.status
-            return {
-                name: {
-                    "status": status,
-                    "scur": "1" if self.never_idle else "0",
-                    "stot": str(count),
-                    "chkdown": str(self.times_down),
-                }
-                for name, count in self.calls.items()
-            }
-
-    def call(self, *_call: object) -> None:
-        time.sleep(0.001)
-        with self.lock:
-            self.finished += 1
-            if self.errors:
-                raise self.errors.pop()
-            away = self.status != "UP"
-            idle = self.requests and self.idle_after_return
-            if (not away and not idle) or (self.drained and self.drain_does_nothing):
-                self.calls["hub_latest/a"] += 1
-            if away and self.fallback and self.finished % self.fallback[1] == 0:
-                if self.fallback[0]:
-                    self.calls[self.fallback[0]] += 1
-                return
-            self.calls["hub_latest/b"] += 1
-            if away and self.b_is_mute:
-                raise httpx.ReadTimeout("no answer")
-
-    def pause(self, secs: float) -> None:
-        if self.stopped:
-            raise self.rehearse.Stopped("Stopped by a signal.")
-        if not secs:
-            return
-        self.clock += secs
-        with self.lock:
-            if self.down and self.clock >= self.back_at:
-                self.down = False
-            for word in () if self.up_is_busy else ("stop", "kill"):
-                if self.rehearse.taken(self.rehearse.hub_file("hub_latest/a", word)):
-                    self.requests.append(word)
-                    self.times_down += 1
-                    self.down = self.outage > 0
-                    self.back_at = self.clock + self.outage
-            enough = self.finished + 4
-        # A slow machine makes this slower, and never changes the result.
-        give_up = time.monotonic() + 20
-        while self.finished < enough and time.monotonic() < give_up:
-            time.sleep(0.0005)
-
-
-@pytest.fixture
-def setup(rehearse: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Setup:
-    setup = Setup(rehearse)
-    for name in ("set_state", "servers", "call"):
-        monkeypatch.setattr(rehearse, name, getattr(setup, name))
-    monkeypatch.setattr(rehearse, "time", SimpleNamespace(monotonic=lambda: setup.clock))
-    monkeypatch.setattr(rehearse.wait_until, "__defaults__", (30.0,))
-    return setup
-
-
-def _lose_a_hub(setup: Setup, *, planned: bool) -> None:
-    """Whatever happens, hub a is in service afterwards, and no request is left."""
+def _lose_a_hub(setup: World, *, planned: bool) -> None:
+    """Whatever happens to `check`, hub a is in service afterwards, and no request is left."""
     try:
         setup.rehearse.check_losing_a_hub(None, setup.pause, planned=planned)
     finally:
-        assert not setup.drained
-        assert [*Path().glob("*.stop"), *Path().glob("*.kill")] == []
+        left = [path.name for path in Path().glob("stop.*")]
+        setup.up_hangs = False
+        setup.advance(200)
+        assert left == []
+        assert setup.status(A) == "UP" or setup.loads > 200
 
 
+@posix
 @pytest.mark.parametrize("planned", [True, False])
-@pytest.mark.parametrize("outage", [4.0, 0.0])
-def test_losing_a_hub_passes(setup: Setup, planned: bool, outage: float) -> None:
-    """Also if the outage is over before `check` looks again, because it was suspended."""
-    setup.outage = outage
+@pytest.mark.parametrize("loads", [0.0, 2.0, 30.0])
+def test_losing_a_hub_passes(setup: World, planned: bool, loads: float) -> None:
+    setup.loads = loads
+    hub = setup.processes[A]
     _lose_a_hub(setup, planned=planned)
-    assert setup.requests == ["stop" if planned else "kill"]
+    assert hub.signals == [signal.SIGTERM if planned else signal.SIGKILL]
+    assert [state for state, _ in setup.states] == ["drain"] * (1 + planned) + ["ready"]
 
 
+@posix
 @pytest.mark.parametrize("planned", [True, False])
 @pytest.mark.parametrize(
     ("fault", "value", "message"),
     [
-        ("up_is_busy", True, "hub_latest/a to go down"),
+        ("up_hangs", True, "waiting for `up` to (stop|kill) hub_latest/a"),
         ("b_is_mute", True, "hub_latest/b to answer"),
         ("fallback", ("hub_head/a", 2), "searches went to .*hub_head/a"),
+        ("fallback", (A, 2), "searches went to .*hub_latest/a"),
         ("fallback", ("", 1), "hub_latest/b to answer"),
-        ("drain_does_nothing", True, "searches went to .*hub_latest/a"),
-        ("outage", 1000.0, "the hub to start again"),
+        ("loads", 1000.0, "the hub to come back"),
         ("idle_after_return", True, "searches on both hubs"),
-        ("never_idle", True, "its searches to end"),
+        ("crashes", "with the signal", "hub_latest/a: it was not stopped as requested"),
+        ("blind", True, "HAProxy did not see"),
     ],
 )
 def test_check_fails_if_the_setup_does(
-    setup: Setup, planned: bool, fault: str, value: object, message: str
+    setup: World, planned: bool, fault: str, value: object, message: str
 ) -> None:
     setattr(setup, fault, value)
-    with pytest.raises((RuntimeError, SystemExit), match=message):
+    setup.rehearse.ANSWER.write_text(f"1 {setup.rehearse.OUT}")  # to an earlier request
+    with pytest.raises(RuntimeError, match=message):
         _lose_a_hub(setup, planned=planned)
 
 
-@pytest.mark.parametrize("look", [1, 2, 3])
-def test_no_hub_is_stopped_after_a_stop_request(setup: Setup, look: int) -> None:
-    """The signal comes while the searches end, just before the request, or just after."""
-    setup.stop_at = look
-    with pytest.raises(setup.rehearse.Stopped):
+@posix
+def test_check_fails_if_the_searches_do_not_end(setup: World) -> None:
+    setup.never_idle = True
+    with pytest.raises(RuntimeError, match="its searches did not end"):
         _lose_a_hub(setup, planned=True)
-    assert setup.looks == look
-    assert setup.requests == []
 
 
+@posix
+@pytest.mark.parametrize("planned", [True, False])
+@pytest.mark.parametrize("pause", [1, 2, 4, 7, 11, 16, 22, 28])
+def test_check_can_stop_at_any_moment(setup: World, planned: bool, pause: int) -> None:
+    """Before `up` has the request it is withdrawn. Afterwards `up` finishes the stop."""
+    setup.at_pause = (pause, "signal")
+    hub = setup.processes[A]
+    with pytest.raises(setup.rehearse.Stopped):
+        _lose_a_hub(setup, planned=planned)
+    accepted = setup.states != [] or hub.signals != []
+    assert accepted or pause == 1
+    assert hub.signals == ([signal.SIGTERM if planned else signal.SIGKILL] if accepted else [])
+    assert setup.drained is False
+
+
+@posix
+@pytest.mark.parametrize("planned", [True, False])
+@pytest.mark.parametrize("pause", [1, 7, 13, 19, 25])
+@pytest.mark.parametrize("secs", [8, 300])
+def test_check_notices_that_it_missed_the_outage(
+    setup: World, planned: bool, pause: int, secs: int
+) -> None:
+    """It was suspended: a short time is no problem, because `up` keeps the hub out."""
+    setup.at_pause = (pause, str(secs))
+    failure = ""
+    try:
+        _lose_a_hub(setup, planned=planned)
+    except RuntimeError as exc:
+        failure = str(exc)
+    # Once it has counted the searches on the other hub, it asks no more.
+    assert setup.asked_then or pause > 12
+    assert ("missed the outage" in failure) == (secs == 300 and setup.asked_then), failure
+
+
+@posix
 @pytest.mark.parametrize("fails", [1, 2, 4])
 def test_the_searches_end_if_one_cannot_start(
-    setup: Setup, monkeypatch: pytest.MonkeyPatch, fails: int
+    setup: World, monkeypatch: pytest.MonkeyPatch, fails: int
 ) -> None:
     started: list[threading.Thread] = []
     start = threading.Thread.start
@@ -1084,6 +1301,61 @@ def test_the_searches_end_if_one_cannot_start(
 
 
 @posix
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (RuntimeError("gave up\nmore"), "FAILED  gave up$"),
+        (httpx.ReadTimeout(""), "FAILED  ReadTimeout"),
+        (PermissionError(13, "Permission denied", "stop.request"), "FAILED  .*stop.request"),
+        (KeyError("content"), "FAILED  'content'"),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+@pytest.mark.parametrize("step", ["check_routes", "check_losing_a_hub"])
+def test_every_failure_of_check_says_so(
+    rehearse: ModuleType,
+    default_signals: None,
+    here: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    error: Exception,
+    shown: str,
+) -> None:
+    """Not a stop by a signal."""
+
+    def fail(*_args: object, **_options: object) -> None:
+        raise error
+
+    def stopped(*_args: object, **_options: object) -> None:
+        raise rehearse.Stopped("Stopped by a signal.")
+
+    monkeypatch.setattr(rehearse, "published_releases", dict)
+    monkeypatch.setattr(rehearse, "check_routes", lambda *_args: None)
+    monkeypatch.setattr(rehearse, step, fail)
+    with rehearse.try_lock("up.lock"):
+        with pytest.raises(SystemExit, match=shown):
+            rehearse.check(here)
+        monkeypatch.setattr(rehearse, step, stopped)
+        with pytest.raises(rehearse.Stopped, match="^Stopped by a signal"):
+            rehearse.check(here)
+
+
+@posix
+def test_one_check_at_a_time(
+    rehearse: ModuleType, here: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second does not withdraw the request of the first."""
+    monkeypatch.setattr(rehearse, "published_releases", dict)
+    rehearse.write(rehearse.REQUEST, "stop hub_latest/a 1")
+    with rehearse.try_lock("up.lock"), rehearse.try_lock("check.lock"):
+        with pytest.raises(SystemExit, match="Another `check` runs"):
+            rehearse.check(here)
+        assert rehearse.requested() == "stop hub_latest/a 1"
+    assert rehearse.requested() == ""  # its `check` has ended
+    assert not rehearse.REQUEST.exists()
+
+
+@posix
 @pytest.mark.parametrize("runs", ["here", "elsewhere", "nowhere"])
 def test_check_needs_the_up_of_its_run_directory(
     rehearse: ModuleType, here: Path, monkeypatch: pytest.MonkeyPatch, runs: str
@@ -1094,7 +1366,7 @@ def test_check_needs_the_up_of_its_run_directory(
     monkeypatch.setattr(rehearse, "published_releases", next_step)
     (here / "other").mkdir()
     os.chdir(here if runs == "here" else here / "other")
-    with rehearse.up_lock() if runs != "nowhere" else contextlib.nullcontext():
+    with rehearse.try_lock("up.lock") if runs != "nowhere" else contextlib.nullcontext():
         with pytest.raises(
             InterruptedError if runs == "here" else SystemExit,
             match=None if runs == "here" else "No `up` runs",
@@ -1102,6 +1374,7 @@ def test_check_needs_the_up_of_its_run_directory(
             rehearse.check(here)
 
 
+@posix
 @pytest.mark.parametrize(
     "error",
     [
@@ -1113,7 +1386,7 @@ def test_check_needs_the_up_of_its_run_directory(
     ],
     ids=lambda error: type(error).__name__,
 )
-def test_every_failed_search_counts(setup: Setup, error: Exception) -> None:
+def test_every_failed_search_counts(setup: World, error: Exception) -> None:
     setup.errors = [error]
     with pytest.raises(RuntimeError, match="failed searches: .+: 1}"):
         _lose_a_hub(setup, planned=True)

@@ -40,7 +40,7 @@ database of its own for this:
 
 ```bash
 W=~/.pipecat-context-hub-rehearsal && mkdir -p $W
-(umask 077 && openssl rand -hex 24 > $W/password)
+[ -s $W/password ] || (umask 077 && openssl rand -hex 24 > $W/password)
 $PG/initdb -D $W/pg -U hub --auth=scram-sha-256 --pwfile=$W/password
 $PG/pg_ctl -D $W/pg -l $W/pg.log -o "-p 5418 -c listen_addresses=127.0.0.1 -c unix_socket_directories=" start
 PGPASSWORD=$(cat $W/password) $PG/createdb -h 127.0.0.1 -p 5418 -U hub hub
@@ -48,6 +48,10 @@ PGPASSWORD=$(cat $W/password) $PG/createdb -h 127.0.0.1 -p 5418 -U hub hub
 
 The password matters: `hub` is the superuser of this Postgres, and a superuser can run
 commands as you. Only you can read the password file.
+
+You can run this block again: it keeps the password and the data, and prints an error for
+what exists already. To start over, run
+`$PG/pg_ctl -D $W/pg stop`, then delete `$W/pg`, then run the block.
 
 Then build the versions, one after the other. Each takes 10 to 20 minutes. The docs commit
 is the one that 1.18 was released with.
@@ -81,8 +85,9 @@ claude mcp add --transport http hub-rehearsal http://127.0.0.1:8080/latest/mcp
 
 `up` uses `PIPECAT_HUB_DATABASE_URL` and ignores your other `PIPECAT_HUB_*` settings, the
 data dir too. It restarts a hub 5 seconds after it exits, and doesn't start if one of its
-ports is in use. Closing its terminal stops everything, as Ctrl-C does. Only `kill -9` leaves
-the hubs running. The next `up` then refuses to start, and shows a command that lists them.
+ports is in use. Closing its terminal stops everything, as Ctrl-C and Ctrl-\ do. Only
+`kill -9` leaves the hubs running. The next `up` then refuses to start, and shows a command
+that lists them.
 
 HAProxy logs to the terminal of `up`. The logs of the hubs are in `rehearsal/.run/`. To put
 them elsewhere, give the same `--run-dir DIR` to both commands, because `check` asks `up`
@@ -101,8 +106,9 @@ HAProxy's view of each hub is at <http://127.0.0.1:8404/>, and its Prometheus me
 **Take a hub out of the load balancer before stopping it.** A hub that only gets SIGTERM
 exits within 8 seconds (`PIPECAT_HUB_SHUTDOWN_WAIT_SECS`), and a search that needs longer is
 cut off. The proxy can also still send it a search on an open connection while it closes, and
-that search fails. `check` shows the order that loses none: drain, wait for its searches to
-end, stop.
+that search fails. When `check` asks for a planned stop, `up` shows the order that loses
+none: drain, wait for its searches to end, stop, and send it searches again only once its
+replacement is healthy.
 
 HAProxy tries another hub when it can't connect to the first. It never resends a request
 that a hub has received.
