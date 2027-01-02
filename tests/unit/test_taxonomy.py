@@ -1243,22 +1243,24 @@ class TestExampleInAGroup:
         assert (entry.readme_content, entry.summary) == (None, "")
 
 
-def test_every_root_level_example_has_an_id_of_its_own(tmp_path: Path):
-    for path in ("a-b/bot.py", "a/b/bot.py", "a/b-c/bot.py", "a-b-c/bot.py"):
-        (tmp_path / path).parent.mkdir(parents=True)
-        (tmp_path / path).write_text("x = 1\n")
+@pytest.mark.parametrize(
+    "paths",
+    [
+        ["a-b", "a/b", "a/b-c", "a-b-c"],
+        # Frozen from guidance-for-voice-agents-on-aws: both were "example-src".
+        ["examples/TEMPLATE/src", "examples/nova-sonic-webrtc/src", "examples/src", "examples"],
+    ],
+)
+def test_every_example_has_an_id_of_its_own(tmp_path: Path, paths: list[str]):
+    for path in paths:
+        (tmp_path / path).mkdir(parents=True, exist_ok=True)
+        (tmp_path / path / "bot.py").write_text("x = 1\n")
     builder = TaxonomyBuilder()
     builder.build_from_directory(tmp_path)
 
-    ids = {
-        "example-a-b": "a-b",
-        "example-a-b-c": "a-b-c",
-        "example-a/b": "a/b",
-        "example-a/b-c": "a/b-c",
-    }
-    assert {e.example_id: e.path for e in builder.entries} == ids
-    for example_id, path in ids.items():
-        entry = builder.query_by_example_id(example_id)
+    assert {e.example_id: e.path for e in builder.entries} == {f"example-{p}": p for p in paths}
+    for path in paths:
+        entry = builder.query_by_example_id(f"example-{path}")
         assert entry is not None and entry.path == path
 
 

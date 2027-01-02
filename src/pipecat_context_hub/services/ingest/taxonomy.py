@@ -292,6 +292,11 @@ def _find_key_files(
     return [(PurePosixPath(path) / p).as_posix() for p in found[:_MAX_NESTED_KEY_FILES]]
 
 
+def _example_id(path: str) -> str:
+    """The id of the example at *path*, with its "/": ``a/b`` and ``a-b`` are two examples."""
+    return f"example-{path}"
+
+
 @dataclass(frozen=True)
 class _Group:
     """What the examples in a root-level folder share. Its README is read once for all."""
@@ -694,7 +699,6 @@ class TaxonomyBuilder:
         ``None`` for all topic-layout entries (deprecated legacy field).
         """
         dirname = example_dir.name
-        example_id = f"example-{dirname}"
         rel_path = example_dir.relative_to(repo_root).as_posix()
 
         tags: list[CapabilityTag] = []
@@ -716,7 +720,7 @@ class TaxonomyBuilder:
         tags.extend(self._infer_tags_from_files(code_files))
 
         return TaxonomyEntry(
-            example_id=example_id,
+            example_id=_example_id(rel_path),
             repo=repo,
             path=rel_path,
             foundational_class=None,
@@ -772,8 +776,6 @@ class TaxonomyBuilder:
         rel_path = example_dir.relative_to(repo_root).as_posix()
         # The names of a group and its example both give tags. The root has only its own.
         name = example_dir.name if example_dir == repo_root else rel_path
-        # With the "/": ``a/b`` and ``a-b`` are two examples.
-        example_id = f"example-{name}"
 
         tags: list[CapabilityTag] = []
         tags.extend(_infer_tags_from_directory_name(name))
@@ -796,7 +798,7 @@ class TaxonomyBuilder:
         tags.extend(self._infer_tags_from_files(code_files))
 
         return TaxonomyEntry(
-            example_id=example_id,
+            example_id=_example_id(rel_path),
             repo=repo,
             path=rel_path,
             foundational_class=None,
