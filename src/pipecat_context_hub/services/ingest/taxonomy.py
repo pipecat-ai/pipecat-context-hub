@@ -772,7 +772,8 @@ class TaxonomyBuilder:
         rel_path = example_dir.relative_to(repo_root).as_posix()
         # The names of a group and its example both give tags. The root has only its own.
         name = example_dir.name if example_dir == repo_root else rel_path
-        example_id = f"example-{name.replace('/', '-')}"
+        # With the "/": ``a/b`` and ``a-b`` are two examples.
+        example_id = f"example-{name}"
 
         tags: list[CapabilityTag] = []
         tags.extend(_infer_tags_from_directory_name(name))
