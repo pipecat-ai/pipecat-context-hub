@@ -18,8 +18,13 @@ This changelog retains repository and Context Hub package history.
   and publishes it. A version that a newer release has ended is frozen: it keeps what it was built
   from. `builds show` lists the versions, and `PIPECAT_HUB_INDEX_VERSION` chooses the one that a hub
   answers from. Existing indexes work as before, and so does `refresh`, but it refuses to run while
-  `PIPECAT_HUB_INDEX_VERSION` names a version: unset it to refresh the local index. See "Versioned builds" in
-  `docs/cli.md`.
+  `PIPECAT_HUB_INDEX_VERSION` names a version: unset it to refresh the local index. On a machine that only serves
+  versions, `builds fetch-models` downloads the models. `get_hub_status` has two new fields,
+  `index_version` and `index_version_checked_at`. See "Versioned builds" in `docs/cli.md`.
+
+### Fixed
+- **`refresh` follows a repo to another default branch.** The branch was read only when the repo was
+  cloned, so a clone stayed on the old one, or took any branch once the old one was deleted.
 
 ## [0.11.0] - 2026-12-31
 

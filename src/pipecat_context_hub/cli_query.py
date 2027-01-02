@@ -52,7 +52,7 @@ from pipecat_context_hub.shared.index_lock import (
     RefreshInProgressError,
 )
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError, ServingIndex
-from pipecat_context_hub.shared.model_loading import quiet_model_loading
+from pipecat_context_hub.shared.model_loading import download_command, quiet_model_loading
 from pipecat_context_hub.shared.paths import redact_home_in_text
 from pipecat_context_hub.shared.reranker import runtime_reranker_reason
 from pipecat_context_hub.shared.support_links import (
@@ -196,7 +196,7 @@ def _maybe_warn_reranker_not_cached(
         return False
     _echo_stderr_warning(
         "Warning: reranking disabled (model not cached) — run "
-        f"'pipecat-context-hub refresh' to download it. {bug_report_hint()}"
+        f"'{download_command()}' to download it. {bug_report_hint()}"
     )
     return True
 
@@ -238,7 +238,7 @@ def _maybe_warn_reranker_load_failed(
         return False
     _echo_stderr_warning(
         "Warning: reranking disabled (the cached model failed to load during "
-        "this query). Run 'pipecat-context-hub refresh' to re-download it; see "
+        f"this query). Run '{download_command()}' to re-download it; see "
         f"stderr warnings above for details. {bug_report_hint()}"
     )
     return True

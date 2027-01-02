@@ -769,6 +769,7 @@ the indexed pipecat version; re-verify against the current registry if they drif
     `pipecat.audio.recording.s3`; with `1.18`, no hit names it, and `status` reports
     `indexed_framework_version` 1.18.0. `builds show 1.19 --lock > FILE`, then
     `builds create --lock FILE --force`: `record_digest` in `builds show 1.19 --report` stays the same.
+    With an empty `HF_HOME`, `builds fetch-models` exits 0, and a search of 1.19 then works there.
     Unit-side counterpart: `tests/integration/test_builds_create.py`.
 
 If any of these fail, investigate before merging — the unit test suite will

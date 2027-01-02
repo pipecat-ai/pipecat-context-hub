@@ -14,11 +14,7 @@ from pipecat_context_hub.shared.corpus_hint import (
     groups_not_indexed,
     indexed_repos,
 )
-from pipecat_context_hub.shared.index_metadata import (
-    FRAMEWORK_PIN_KEY,
-    ServedVersion,
-    served_version,
-)
+from pipecat_context_hub.shared.index_metadata import FRAMEWORK_PIN_KEY, ServedVersion
 from pipecat_context_hub.shared.interfaces import ServingIndex
 from pipecat_context_hub.shared.repo_catalog import load_catalog
 from pipecat_context_hub.shared.types import HubStatusOutput, RerankerStatus
@@ -77,7 +73,7 @@ async def handle_get_hub_status(
                 index_store.get_index_stats(),
                 index_store.get_all_metadata(),
                 indexed_repos(index_store),
-                served_version(index_store),
+                index_store.served_version(),
             )
 
     stats, metadata, indexed, version = await asyncio.get_running_loop().run_in_executor(
@@ -100,6 +96,10 @@ async def handle_get_hub_status(
         counts_by_type=stats["counts_by_type"],
         commit_shas=stats.get("commit_shas", []),
         index_path=index_store.location,
+        index_version=None if version is None else version.name,
+        index_version_checked_at=version.checked_at.isoformat()
+        if version is not None and version.checked_at is not None
+        else None,
         framework_version=metadata.get(FRAMEWORK_PIN_KEY),
         indexed_framework_version=metadata.get("indexed_framework_version"),
         indexed_framework_commits_ahead=commits_ahead,

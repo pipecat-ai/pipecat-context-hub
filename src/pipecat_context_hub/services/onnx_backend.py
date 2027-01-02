@@ -426,8 +426,8 @@ class OnnxCrossEncoder:
 def ensure_downloaded(model_name: str) -> None:
     """Pre-download every file the backend needs for ``model_name``.
 
-    Called from ``refresh`` — the one code path allowed to hit the network —
-    so a first run fails there with a clear error rather than mid-query under
+    Called by the commands that download (``shared/model_loading.py``), so a
+    first run fails there with a clear error rather than mid-query under
     ``HF_HUB_OFFLINE=1``.
     """
     repo_id = resolve_repo_id(model_name)

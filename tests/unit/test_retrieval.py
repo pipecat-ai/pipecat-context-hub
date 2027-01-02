@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from pipecat_context_hub.shared.interfaces import NoVersion
 from pipecat_context_hub.services.retrieval.evidence import (
     assemble_evidence,
     build_citation,
@@ -115,6 +116,7 @@ def _mock_index_reader(
     mock.vector_search = AsyncMock(return_value=vector_results or [])
     mock.keyword_search = AsyncMock(return_value=keyword_results or [])
     mock.snapshot = MagicMock(return_value=mock)
+    mock.served_version = MagicMock(return_value=None)
     return mock
 
 
@@ -612,7 +614,7 @@ class TestHybridRetrieverSearchDocs:
 
             keyword_search = vector_search
 
-        class ReplaceableReader:
+        class ReplaceableReader(NoVersion):
             def snapshot(self):
                 snapshots.append(Snapshot())
                 return snapshots[-1]
@@ -1715,7 +1717,7 @@ class TestCandidatePool:
                 for rank, cid in enumerate(order[:n])
             ]
 
-        class Reader:
+        class Reader(NoVersion):
             def snapshot(self) -> Any:
                 return self
 

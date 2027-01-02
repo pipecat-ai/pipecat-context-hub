@@ -181,8 +181,8 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   client, because it can name the user and the server. A running `serve` recovers by itself once
   the database is back.
 - **`does not write to the database at …`** — the schema `pipecat_hub`, or a table in
-  it, belongs to another database user. If that user is yours, run `refresh` as that user. If not,
-  have an administrator look at who made it, and drop the schema; the next `refresh` builds the
+  it, belongs to another database user. If that user is yours, run the same command as that user. If
+  not, have an administrator look at who made it, and drop the schema; the next run builds the
   index anew. The reason is in [the configuration guide](configuration.md#keeping-the-index-in-postgres).
 - **`does not use pgvector in the database at …`** — the pgvector extension, or the schema that
   holds it, belongs to a user that the hub does not trust. Its log names that user. What to do is in

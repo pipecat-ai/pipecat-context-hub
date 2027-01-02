@@ -64,6 +64,7 @@ class VersionRow:
     frozen_at: datetime | None
     superseded_by: str | None
     hold: bool
+    #: When it was last compared with the newest commits of its sources. None if it never was.
     checked_at: datetime | None
     #: None for a version that is known but has no good build yet.
     live: LockedBuild | None
@@ -92,7 +93,7 @@ def _writing(storage: StorageConfig) -> Iterator[_Conn | None]:
     """A connection in a transaction that may change versions. None if there never was one."""
     with _connected(storage) as conn, conn.transaction():
         # Before all else, because even a read can run the code of whoever owns a view.
-        _refuse_unsafe_objects(conn, _parse_url(storage)[1])
+        _refuse_unsafe_objects(conn, _parse_url(storage)[1], command="builds create")
         found = conn.execute("SELECT to_regclass('pipecat_hub.locked_build')").fetchone()
         yield None if found is None or found[0] is None else conn
 
@@ -105,7 +106,7 @@ def read_versions(storage: StorageConfig, *, to_write: bool = False) -> Versions
     """
     with _connected(storage) as conn:
         if to_write:
-            _refuse_unsafe_objects(conn, _parse_url(storage)[1])
+            _refuse_unsafe_objects(conn, _parse_url(storage)[1], command="builds create")
         found = conn.execute("SELECT to_regclass('pipecat_hub.locked_build')").fetchone()
         if found is None or found[0] is None:
             return Versions({}, None)  # nothing was ever built here
@@ -157,12 +158,18 @@ def _register(conn: _Conn, name: str, pipecat_version: str, superseded_by: str |
     return str(row[0])
 
 
-def confirm_up_to_date(storage: StorageConfig, name: str, superseded_by: str | None) -> None:
-    """Record that the live build of the version *name* is still what a new one would be."""
+def confirm_up_to_date(
+    storage: StorageConfig, name: str, superseded_by: str | None, *, compared: bool
+) -> None:
+    """Record that the live build of the version *name* is what this run would build. Only if it
+    was *compared* with the newest commits of its sources is it up to date as of now."""
     with _writing(storage) as conn:
         assert conn is not None  # nosec B101 - it has a live build
         _register(conn, name, "", superseded_by)
-        conn.execute("UPDATE pipecat_hub.version SET checked_at = now() WHERE name = %s", (name,))
+        if compared:
+            conn.execute(
+                "UPDATE pipecat_hub.version SET checked_at = now() WHERE name = %s", (name,)
+            )
 
 
 class VersionIndexStore(PostgresIndexStore):
@@ -171,6 +178,8 @@ class VersionIndexStore(PostgresIndexStore):
     *read* is the version as it was when the caller chose what to build, or None if there was
     none. If it is another one by now, that choice may be wrong: :class:`VersionChangedError`.
     Only a freeze by *superseded_by* is no change, because the caller reckoned with it.
+
+    *compared* says that the build has the newest commits of the version's sources.
     """
 
     def __init__(
@@ -180,7 +189,10 @@ class VersionIndexStore(PostgresIndexStore):
         pipecat_version: str,
         superseded_by: str | None,
         read: VersionRow | None,
+        *,
+        compared: bool,
     ) -> None:
+        self._compared = compared
         super().__init__(storage, reset=True, address=name)
         try:
             with self._using() as conn, conn.transaction():
@@ -253,8 +265,8 @@ class VersionIndexStore(PostgresIndexStore):
                 )
             conn.execute(
                 "UPDATE pipecat_hub.version SET pipecat_version = %s, commits_ahead = %s,"
-                " checked_at = now() WHERE name = %s",
-                (pipecat_version, commits_ahead, self._address),
+                " checked_at = CASE WHEN %s THEN now() ELSE checked_at END WHERE name = %s",
+                (pipecat_version, commits_ahead, self._compared, self._address),
             )
             conn.execute(
                 "INSERT INTO pipecat_hub.locked_build (build, name, lock_json, lock_digest,"

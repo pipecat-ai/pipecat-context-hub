@@ -51,6 +51,7 @@ def _assert_url_is_not_message_leading(stderr: str, url: str) -> None:
 def _index_store_mock(total: int) -> MagicMock:
     """A stand-in IndexStore with the methods the query runtime touches."""
     store = MagicMock()
+    store.served_version.return_value = None
     store.location = "/tmp/hub"
     store.get_index_stats.return_value = {
         "total": total,
@@ -753,6 +754,20 @@ class TestRerankerNotCachedWarning:
         # A removed redaction wrapper would still pass a naive "no literal
         # home path in the warning" check, so spy on the call instead.
         assert any(BUG_REPORT_ISSUE_URL in str(call.args[0]) for call in redact_spy.call_args_list)
+
+    @pytest.mark.parametrize("version", ["local", "1.19"])
+    def test_both_warnings_name_a_command_that_runs_here(self, monkeypatch, capsys, version):
+        """`refresh` refuses to run while a version is chosen."""
+        from pipecat_context_hub import cli_query
+        from pipecat_context_hub.shared.types import RerankerStatus
+
+        monkeypatch.setenv("PIPECAT_HUB_INDEX_VERSION", version)
+        status = RerankerStatus(enabled=False, disabled_reason="not_cached")
+        assert cli_query._maybe_warn_reranker_not_cached(True, status)
+        failed = MagicMock(enabled=False)
+        assert cli_query._maybe_warn_reranker_load_failed(True, failed)
+        command = "refresh" if version == "local" else "builds fetch-models"
+        assert capsys.readouterr().err.count(f"'pipecat-context-hub {command}'") == 2
 
     @pytest.mark.parametrize("disabled_reason", ["config_disabled", None])
     def test_does_not_fire_for_config_disabled_or_enabled(self, tmp_path, disabled_reason):

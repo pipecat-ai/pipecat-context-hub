@@ -24,6 +24,7 @@ uv run pipecat-context-hub refresh --framework-version head     # ...or at its d
 uv run pipecat-context-hub serve                    # start MCP server (`start` is an alias)
 uv run pipecat-context-hub serve --transport http   # same over HTTP, http://127.0.0.1:8000/mcp (no auth; docs/cli.md)
 uv run pipecat-context-hub builds create --version 1.19  # shared hubs, Postgres only: build, check and publish one version (or head); `builds show [--json]` lists them (docs/cli.md)
+uv run pipecat-context-hub builds fetch-models      # download the two models, for a machine that only serves versions
 uv run pipecat-context-hub install --print-config   # show MCP client config; change nothing
 uv run pipecat-context-hub repos list [--groups]    # effective repos (default/catalog/unlisted) and the catalog groups
 uv run pipecat-context-hub repos add <slug>         # edit PIPECAT_HUB_EXTRA_REPOS in config.toml, or the file PIPECAT_HUB_CONFIG_FILE names (--unlisted, --group NAME, --config-only); also `remove`
@@ -175,14 +176,18 @@ hub wrote, and `refresh` calls it at every open.
 Versioned builds (`builds/`, `services/index/postgres_versions.py`) share the database with the
 `local` index of `refresh`: each version is an address of its own. They never use the live build as a
 start, `_settle_sources` or `SourceConfig.effective_repos`, and any ingest error fails them. What
-decides their content is the lock alone. A frozen version follows no branch: `cli_builds._create`
-builds it from its stored lock. `publish_version` locks the row of the version and refuses if its
-state changed, so a freeze needs no other lock. `VersionIndexStore` takes the row that the run read,
+decides their content is the lock alone, and `builds/choose.py`'s `choose_lock` alone decides which
+lock: from a file, the stored one, or the sources now. It checks the one it chose, wherever it came
+from. A frozen version follows no branch: it is built from its stored lock, or looked up only as of
+the release that froze it. Only a lock from the newest commits sets `checked_at`. `publish_version`
+locks the row of the version and refuses if its state changed, so a freeze needs no other lock.
+`VersionIndexStore` takes the row that the run read,
 and refuses a version that has changed since. A command that writes reads with
 `read_versions(to_write=True)`, which checks the owners of the tables first. A table that
 builds share goes into `_SHARED_TABLES`. The metadata keys that `refresh` and the builder both write
-are in `shared/index_metadata.py`. So is `served_version`: an answer from a version must not advise
-`refresh`, which never changes one.
+are in `shared/index_metadata.py`. An answer from a version (`IndexReader.served_version`) must not
+advise `refresh`, which never changes one; for the models, `model_loading.download_command` names
+the command.
 
 Four rules, each enforced in one place:
 
@@ -266,8 +271,8 @@ src/pipecat_context_hub/
 ├── cli_install.py            # `install` — register the MCP server with a coding agent
 ├── cli_audit.py              # `audit extract|repack|gist|discard|ingest` — review how agents used Context Hub in real sessions (participant side is the CLI alone; the skill adds organizer judgment)
 ├── cli_repos.py              # `repos list|add|remove` — edit PIPECAT_HUB_EXTRA_REPOS in config.toml (check order, shadow refusal, hand-edit advice naming the resolved config path, `parseable = false` add warning)
-├── cli_builds.py             # `builds create|show` — versioned builds for shared hubs (hidden group; exit codes)
-├── builds/                   # lock.py (one commit per source, its digest and strict parser), sources.py (data/hosted_sources.toml), resolve.py (version to lock: release tags from `ls-remote`, listed before and after the branches), builder.py (fills, checks and publishes one build), checks.py, versions.py (the public versions.json)
+├── cli_builds.py             # `builds create|show|fetch-models` — versioned builds for shared hubs (hidden group; exit codes)
+├── builds/                   # lock.py (one commit per source, its digest and strict parser), sources.py (data/hosted_sources.toml), resolve.py (version to lock: release tags from `ls-remote`, listed before and after the branches), choose.py (`choose_lock`: which lock a run builds, and the one check of it), builder.py (fills, checks and publishes one build), checks.py, versions.py (the public versions.json)
 ├── data/repo_catalog.toml    # curated public repos by vendor/topic; source for generated .env.example / docs sections
 ├── plugin.py                 # Typer bridge: mounts this CLI as `pipecat context-hub`
 ├── shared/                   # Pydantic data contracts, interfaces, config
@@ -284,7 +289,8 @@ src/pipecat_context_hub/
 │   ├── interfaces.py         # IndexWriter/Reader (a search reads through `IndexReader.snapshot()`), ServingIndex (`one_state()` for several synchronous reads whose results are combined), Retriever, Ingester; FatalIndexError (ingesters re-raise: stops refresh), IndexUnavailableError (message for the caller)
 │   ├── tracking.py           # Runtime helpers (IdleTracker)
 │   ├── reranker.py           # probe_reranker — shared serve/CLI reranker startup decision
-│   ├── model_loading.py      # quiet_model_loading — offline-first HF env defaults (serve + CLI)
+│   ├── index_metadata.py     # the metadata keys that refresh and builds create both write (run_metadata, repo_sha_key, ...), ServedVersion, rebuild_command
+│   ├── model_loading.py      # download_models (refresh, builds create, builds fetch-models) / download_command (which of them to advise here); quiet_model_loading — offline-first HF env defaults (serve + CLI)
 │   ├── paths.py              # redact_home / redact_home_in_text (log redaction), shown_path (the one rule for naming a configured path: redact_home + shown) + same_dir / is_inside / resolution_chain / lookup_target (filesystem-identity predicates shared by every deletion, trust and write guard; lookup_target is the config writer's target, walked as the kernel does)
 │   ├── terminal.py           # the output boundary, one enforcement point per kind (leaf, stdlib only at import): echo (human text: escape_controls, every non-printable char but newline/tab) and echo_json (JSON stdout: escape_json, \uXXXX inside strings, value-preserving) are the only click.echo in src/ (pinned by test_terminal); escaped_click_errors behind cli.TerminalSafeGroup (click's own ClickException rendering); install_output_escaping (record class escaping message/exc_text/stack_info on read, a foreign factory's records re-classed; default sys.excepthook wrapped; load_env_layers installs it first); shown flags one configured slug/path as repr + [invalid]
 │   ├── index_lock.py         # clones.lock (exclusive for every refresh) / refresh.lock (exclusive for a refresh that writes the index in the data dir; readers hold it shared while opening: refresh_excluded) / serve.lock (shared) advisory flocks; serve_is_running

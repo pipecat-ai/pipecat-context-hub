@@ -218,10 +218,11 @@ user to file; do not file it yourself.
 hub is running in a degraded mode.
 
 If the reason is ``not_cached``, suggest the user run \
-``pipecat-context-hub refresh`` first — this downloads the reranker model \
+``pipecat-context-hub refresh`` first (``pipecat-context-hub builds fetch-models`` \
+if ``index_version`` is set) — this downloads the reranker model \
 and is the most common fix. This ``pipecat-context-hub`` MCP server process \
 already resolved its reranker state at startup and does not re-check the \
-model cache while running, so ``refresh`` alone will not change what this \
+model cache while running, so that command alone will not change what this \
 connection reports: the fix requires actually terminating and restarting \
 the underlying ``pipecat-context-hub`` server process — a client-side \
 "reconnect" that reuses the same running process will not help, since \
@@ -230,7 +231,7 @@ connection. After the process has genuinely restarted, re-run \
 ``get_hub_status`` on the new connection to confirm the fix — \
 re-checking ``get_hub_status`` on the current connection, or on a \
 reconnect that did not restart the process, will still show \
-``not_cached`` even after a successful ``refresh``. If \
+``not_cached`` even after a successful download. If \
 restarting doesn't resolve it, or the reason is \
 ``load_failed``, share the ``get_hub_status`` response, leaving out \
 ``indexed_repos`` and ``configured_no_records`` (they name every repo \

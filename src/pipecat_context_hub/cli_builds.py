@@ -1,7 +1,10 @@
 """The ``builds`` command group: versioned builds for a shared hub. For its operators.
 
-Exit codes: 0 done, or already up to date; 1 invalid input, or the build failed and nothing
-changed for readers; 2 the database cannot be used; 75 another build or `refresh` is running.
+Exit codes: 0 done, or already up to date; 1 a lock that may not be built, or the build failed and
+nothing changed for readers; 2 the database cannot be used, or was lost: if that was while a build
+was published, it may be live, so look with `builds show` first; 75 another build or `refresh` is
+running. As in every command of this CLI, click exits with 2 for a command line that is wrong, a
+bad version name included.
 """
 
 from __future__ import annotations
@@ -10,28 +13,24 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import click
 
-from pipecat_context_hub.shared.env_keys import (
-    DATABASE_URL_ENV,
-    TAINTED_REFS_ENV,
-    TAINTED_REPOS_ENV,
-)
+from pipecat_context_hub.shared.env_keys import DATABASE_URL_ENV
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY
 from pipecat_context_hub.shared.index_lock import RefreshInProgressError
 from pipecat_context_hub.shared.interfaces import FatalIndexError, IndexUnavailableError
+from pipecat_context_hub.shared.model_loading import download_models
 from pipecat_context_hub.shared.paths import redact_home_in_text
 from pipecat_context_hub.shared.terminal import echo, echo_json
 from pipecat_context_hub.shared.versioning import is_version_name, version_order
 
 if TYPE_CHECKING:
     from pipecat_context_hub.builds.checks import Baseline
-    from pipecat_context_hub.builds.lock import Lock
     from pipecat_context_hub.services.index.postgres_versions import Versions
     from pipecat_context_hub.shared.config import HubConfig
 
@@ -190,12 +189,12 @@ def _create(
     dry_run: bool,
 ) -> None:
     from pipecat_context_hub.builds.builder import Builder
+    from pipecat_context_hub.builds.choose import choose_lock
     from pipecat_context_hub.builds.lock import Lock, LockError
     from pipecat_context_hub.builds.resolve import Resolver
-    from pipecat_context_hub.builds.sources import load_hosted_sources, require_hosted
+    from pipecat_context_hub.builds.sources import load_hosted_sources
     from pipecat_context_hub.services.embedding import EmbeddingIndexWriter, EmbeddingService
     from pipecat_context_hub.services.index.postgres_versions import (
-        FROZEN,
         VersionIndexStore,
         confirm_up_to_date,
         read_versions,
@@ -213,45 +212,38 @@ def _create(
         given = Lock.from_json(text)
         if name not in (None, given.version):
             raise click.UsageError(f"The lock is for {given.version}, not {name}")
-        require_hosted(given, sources)
         name = given.version
     assert name is not None  # nosec B101 - the caller checked it
     known = versions.rows.get(name)
     live = known.live if known is not None else None
 
-    if given is not None:
-        _refuse_blocked(config, _commits(given))
-    else:
-        _refuse_blocked(config, dict.fromkeys((sources.docs_repo, *sources.repos)))
-
     embedding = EmbeddingService(config.embedding)
     # Nothing is written through this one before there is a store: it makes the clones.
     cloner = GitHubRepoIngester(config, EmbeddingIndexWriter(None, embedding))
     resolver = Resolver(sources, cloner)
-    # No branch is followed for a version that has ended: what it was built from stays. Looked
-    # at before the branches are, which may not have a commit for it.
-    kept = live if as_of is None and docs_commit is None else None
-    if given is None and kept is not None and known is not None:
-        if known.state == FROZEN or resolver.superseded_by(name) is not None:
-            given = Lock.from_json(kept.lock_json)
-    if given is not None:
-        lock, superseded_by = given, resolver.superseded_by(name)
-    else:
-        resolved = resolver.resolve(name, as_of=as_of, docs_commit=docs_commit)
-        lock, superseded_by = resolved.lock, resolved.superseded_by
-        if superseded_by is not None and kept is not None:  # it ended just now
-            lock = Lock.from_json(kept.lock_json)
-    _refuse_blocked(config, _commits(lock), resolver.clone)
+    chosen = choose_lock(
+        name,
+        known,
+        resolver,
+        sources,
+        config.sources,
+        given=given,
+        as_of=as_of,
+        docs_commit=docs_commit,
+    )
+    lock, superseded_by, compared = chosen.lock, chosen.superseded_by, chosen.compared
     if dry_run:
         echo_json(lock.to_json())
         return
     if not force and live is not None and live.readable and live.lock_digest == lock.digest:
-        confirm_up_to_date(config.storage, name, superseded_by)
+        confirm_up_to_date(config.storage, name, superseded_by, compared=compared)
         echo(f"{name} is up to date: {live.name}")
         return
 
-    embedding.ensure_model()
-    store = VersionIndexStore(config.storage, name, lock.pipecat_version, superseded_by, known)
+    download_models(config)
+    store = VersionIndexStore(
+        config.storage, name, lock.pipecat_version, superseded_by, known, compared=compared
+    )
     try:
         github = GitHubRepoIngester(config, EmbeddingIndexWriter(store, embedding))
         builder = Builder(config, sources, lock, store, github, resolver.clone, embedding)
@@ -269,45 +261,23 @@ def _create(
     echo(f"Published {built}: {report.total} records in {report.seconds:.0f} s ({store.state})")
 
 
-def _commits(lock: Lock) -> dict[str, str | None]:
-    """The commit of every source of *lock*, the docs included."""
-    return {
-        lock.docs_repo: lock.docs.commit,
-        **{slug: source.commit for slug, source in lock.repos.items()},
-    }
+@builds_group.command("fetch-models")
+@click.pass_context
+def fetch_models_command(ctx: click.Context) -> None:
+    """Download the models that searches need, for a machine that only serves versions.
 
-
-def _refuse_blocked(
-    config: HubConfig,
-    commits: Mapping[str, str | None],
-    clone: Callable[[str], Path] | None = None,
-) -> None:
-    """Stop if this machine's settings exclude a source. They never change what a lock names, so
-    a build without that source would not be what its lock says.
-
-    Only a clone can tell which commit an excluded tag is, so without *clone* those are left.
+    Needs no database. `refresh` and `builds create` download them too.
     """
-    from pipecat_context_hub.services.ingest.github_ingest import (
-        commit_is_tainted,
-        repo_ref_is_tainted,
-    )
-
-    excluded = config.sources.tainted_refs_by_repo
-    blocked = []
-    for slug, commit in commits.items():
-        refs = set(excluded.get(slug, []))
-        if config.sources.is_tainted(slug):
-            blocked.append(slug)
-        elif commit is not None and refs:
-            if commit_is_tainted(commit, refs) or (
-                clone is not None and repo_ref_is_tainted(clone(slug), commit, refs)
-            ):
-                blocked.append(f"{slug} at {commit}")
-    if blocked:
-        raise click.ClickException(
-            f"{TAINTED_REPOS_ENV} or {TAINTED_REFS_ENV} excludes a source of this build: "
-            f"{', '.join(blocked)}. A build has every source of its lock, so nothing was built"
-        )
+    config: HubConfig = ctx.obj["config"]
+    try:
+        complete = download_models(config)
+    except Exception as exc:
+        reason = redact_home_in_text(str(exc))
+        raise click.ClickException(f"The embedding model cannot be downloaded: {reason}") from exc
+    if not complete:
+        model = config.reranker.effective_model
+        raise click.ClickException(f"The reranking model {model} cannot be downloaded or loaded")
+    echo("The models are ready. Start `serve` again if it is running.")
 
 
 def _baseline(versions: Versions, name: str) -> Baseline | None:

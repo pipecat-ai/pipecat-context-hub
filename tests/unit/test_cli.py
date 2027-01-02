@@ -6364,6 +6364,28 @@ class TestServeRerankerTelemetry:
         )
         return captured_kwargs
 
+    @pytest.mark.parametrize("version", ["local", "1.19"])
+    def test_not_cached_names_a_command_that_runs_here(
+        self, tmp_path, monkeypatch, caplog, version
+    ):
+        import contextlib
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PIPECAT_HUB_INDEX_VERSION", version)
+        reopening = "pipecat_context_hub.services.index.reopening"
+        monkeypatch.setattr(f"{reopening}._require_database_for_version", lambda _storage: None)
+        with contextlib.ExitStack() as stack:
+            self._patch_common(stack, self._mock_store())
+            stack.enter_context(
+                patch(
+                    "pipecat_context_hub.shared.reranker.probe_reranker",
+                    return_value=("cross-encoder/ms-marco-MiniLM-L-6-v2", None, "not_cached"),
+                )
+            )
+            CliRunner().invoke(main, ["serve"])
+        assert ("hub refresh'" in caplog.text) == (version == "local")
+        assert ("hub builds fetch-models'" in caplog.text) == (version != "local")
+
     def test_not_cached_includes_bug_report_url(self, tmp_path, monkeypatch, caplog):
         import contextlib
 

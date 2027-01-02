@@ -34,7 +34,7 @@ from pipecat_context_hub.shared.index_lock import (
     refresh_in_progress,
 )
 from pipecat_context_hub.shared.index_metadata import rebuild_command
-from pipecat_context_hub.shared.interfaces import IndexUnavailableError
+from pipecat_context_hub.shared.interfaces import IndexUnavailableError, NoVersion
 from pipecat_context_hub.shared.paths import redact_home_in_text, shown_path
 from pipecat_context_hub.shared.support_links import bug_report_hint
 from pipecat_context_hub.shared.terminal import shown
@@ -207,7 +207,7 @@ class _Handle:
     counts: dict[str, tuple[int, Any]] = field(default_factory=dict)
 
 
-class IndexSnapshot:
+class IndexSnapshot(NoVersion):
     """Reads that all come from one state of the index, or fail with a retry message.
 
     A read is refused if the index was reopened since the first one, or if a
@@ -246,7 +246,7 @@ class IndexSnapshot:
             return search(handle.store)
 
 
-class ReopeningIndexStore:
+class ReopeningIndexStore(NoVersion):
     """Lazily opened, replaceable read handle satisfying ``ServingIndex``.
 
     *opener* builds a ready ``IndexStore`` or raises ``IndexUnavailableError``

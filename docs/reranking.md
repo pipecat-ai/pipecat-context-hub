@@ -19,7 +19,8 @@ for semantic relevance after RRF merge, significantly improving result quality
   So a paraphrase that shares no such words with
   the code still scores the start, and so does a query that has none, such as one
   in Japanese. Previews in tool results always show the start of the chunk.
-- **First run:** `uv run pipecat-context-hub refresh` downloads the model (size
+- **First run:** `uv run pipecat-context-hub refresh` (on a machine that only serves
+  versioned builds, `builds fetch-models`) downloads the model (size
   depends on selection — see table below)
 - **Disable:** `PIPECAT_HUB_RERANKER_ENABLED=0` env var
 - **Swap models:** `PIPECAT_HUB_RERANKER_MODEL=<name>` env var (unknown values

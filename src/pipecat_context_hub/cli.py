@@ -31,6 +31,7 @@ from pipecat_context_hub.cli_install import register_install_command
 from pipecat_context_hub.cli_query import register_query_commands
 from pipecat_context_hub.cli_repos import register_repos_commands, repos_group
 from pipecat_context_hub.shared import env_loading
+from pipecat_context_hub.shared.model_loading import download_command, download_models
 from pipecat_context_hub.shared.config import HubConfig, ServerConfig
 from pipecat_context_hub.shared.env_keys import INDEX_VERSION_ENV
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
@@ -1332,7 +1333,7 @@ def serve(
                 probed = shown_path(CrossEncoderReranker.resolve_hf_cache_dir())
                 hint = (
                     f"model not downloaded (checked HF cache: {probed}). "
-                    "Run 'pipecat-context-hub refresh' to pre-download, or set "
+                    f"Run '{download_command()}' to pre-download, or set "
                     "PIPECAT_HUB_RERANKER_MODEL to a smaller cached model "
                     "(e.g. cross-encoder/ms-marco-TinyBERT-L-2-v2). "
                     "If this path is unexpected, check HF_HOME / HUGGINGFACE_HUB_CACHE. "
@@ -1709,22 +1710,10 @@ def refresh(
     embedding_svc = EmbeddingService(config.embedding)
     writer = EmbeddingIndexWriter(index_store, embedding_svc)
 
-    # Pre-download the embedding model. refresh is the only code path allowed
-    # to reach the network (serve and the one-shot CLI both set
-    # HF_HUB_OFFLINE=1), so fetching here turns a missing or newly-required
-    # model file into a clear failure now rather than an opaque one on the
-    # first query. Cheap when already cached.
-    embedding_svc.ensure_model()
-
-    # Pre-download cross-encoder model if enabled (env var or config)
-    if config.reranker.effective_enabled:
-        from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
-
-        ce = CrossEncoderReranker(
-            model_name=config.reranker.effective_model,
-            enabled=True,
-        )
-        ce.ensure_model()
+    # serve and the one-shot CLI both set HF_HUB_OFFLINE=1, so fetching here turns
+    # a missing or newly-required model file into a clear failure now rather than
+    # an opaque one on the first query. Cheap when already cached.
+    download_models(config)
 
     total_upserted = 0
     all_errors: list[str] = []

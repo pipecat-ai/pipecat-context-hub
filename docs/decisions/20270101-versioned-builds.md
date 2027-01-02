@@ -29,5 +29,5 @@
 ## Consequences
 
 - Two paths make a Postgres build live. For `refresh`, `20261231-postgres-build-per-refresh.md` holds. For a version, `Builder.run` decides and only `VersionIndexStore.publish_version` publishes: with the lock, and not if the version was frozen or built by someone else since the run read it.
-- Only `hosted_sources.toml` names the sources. A lock from a file may not name others, and its Pipecat commit has to be the one of the release tag.
+- Only `hosted_sources.toml` names the sources. No lock may name others, whether it comes from a file or from the database, and its Pipecat commit has to be the one of the release tag.
 - If Pipecat stops publishing the file, or stops committing it, this has to be decided again.

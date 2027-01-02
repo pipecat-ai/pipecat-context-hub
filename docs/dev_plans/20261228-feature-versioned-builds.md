@@ -63,7 +63,7 @@ Out of scope: serving several versions, hosting the database, backups, the sched
 - **Order of writes.** The freeze is committed before the build starts, and `/latest` moves in the same transaction that publishes the new build.
 - **A run that lost its lock must not write.** Postgres releases an advisory lock when its session ends, for example after a network failure. The publish and `/latest` writes therefore use the session that holds the lock, so they fail with it. A freeze is safe without one.
 - **A versioned build starts empty.** A Postgres `refresh` starts from a copy of the live build and takes back sources that failed (`_settle_sources` in `cli.py`). The builder must use neither, or records from outside the lock could get in.
-- **A connection lost during the publishing commit leaves the outcome unknown.** The run exits 1 and reports that. The next run reads what is live before it decides anything.
+- **A connection lost during the publishing commit leaves the outcome unknown.** The run exits 2, as for any database that cannot be used, and reports that. The next run reads what is live before it decides anything.
 - **Cleanup touches only version addresses.** The same database can hold a `local` index whose `refresh` is running, and its unpublished build must survive. Released cleanup already works on one address at a time.
 - `SourceConfig.effective_repos` reads the environment. The builder must not call it, directly or through an ingester default (`GitHubRepoIngester.ingest(repos=None)` does).
 - Version comparison uses `parse_release_version`, never strings: 1.10 is newer than 1.9.
@@ -94,15 +94,15 @@ Everything is in the `pipecat_hub` schema that hub 0.11.0 creates, in table form
 | `locked_build` (*new*) | One row for each versioned build: its name, lock, lock digest, list of deprecated APIs, and a report with the check results and a digest of its records |
 | `metadata` | What `refresh` records about an index, for each build |
 | `live` | One row for each address: its live build and the one before |
-| `version` (*new*) | One row for each version: Pipecat version, `active` or `frozen`, when and by which release it was frozen, `hold`, and when a run last found it up to date |
+| `version` (*new*) | One row for each version: Pipecat version, `active` or `frozen`, when and by which release it was frozen, `hold`, and when a run last compared it with its sources |
 | `latest` (*new*) | One row: the version that `/latest` serves |
 
 - **The address of a build is its version name**: `1.19`, `1.20` or `head`. A local hub's address stays `local`, so both can share a database.
 - **So what is frozen?** The version's row says `frozen`, and nothing moves its `live` row to a newer refresh again. The four tables it points to hold Pipecat, the docs and all the other repos together, so they freeze as one.
 - A version can have a row here and none in `live`: it is known but has no good build yet.
-- **"Up to date" is not the age of the build.** If no source changed, a run makes no new build. So a run records the time at which it confirmed a version, and monitoring uses that time to notice a schedule that has stopped.
+- **"Up to date" is not the age of the build.** If no source changed, a run makes no new build. So a run that took the newest commit of every branch records the time at which it confirmed a version, and monitoring uses that time to notice a schedule that has stopped.
 - A build is named `<pipecat version or head>-<UTC time>-<first 8 characters of the lock digest>`, for people and for the version list.
-- The deprecation map of a versioned build is stored with it, about 0.6 MB, so a machine that serves versions never needs to run `refresh`. The `local` index keeps its file, as in 0.11.0: changing it would help nobody who uses it.
+- The deprecation map of a versioned build is stored with it, about 0.6 MB, so a machine that serves versions never needs to run `refresh`. It gets the models with `builds fetch-models`. The `local` index keeps its file, as in 0.11.0: changing it would help nobody who uses it.
 - The clone cache stays on the disk of the machine that builds. A build takes `clones.lock`, as `refresh` does, because both work in the same clones.
 
 ### The lock
@@ -201,7 +201,7 @@ For up to 12 hours after a release, a new version may carry the previous version
 
 ### Phase 1: Build one version from a lock
 
-**Impl files:** `src/pipecat_context_hub/builds/{__init__,lock,sources,resolve,builder,checks,versions}.py, src/pipecat_context_hub/data/hosted_sources.toml, src/pipecat_context_hub/cli_builds.py, src/pipecat_context_hub/cli.py, src/pipecat_context_hub/shared/{config,index_metadata}.py, src/pipecat_context_hub/services/ingest/github_ingest.py, src/pipecat_context_hub/services/index/{postgres,postgres_versions,reopening}.py`
+**Impl files:** `src/pipecat_context_hub/builds/{__init__,lock,sources,resolve,choose,builder,checks,versions}.py, src/pipecat_context_hub/data/hosted_sources.toml, src/pipecat_context_hub/cli_builds.py, src/pipecat_context_hub/cli.py, src/pipecat_context_hub/shared/{config,index_metadata}.py, src/pipecat_context_hub/services/ingest/github_ingest.py, src/pipecat_context_hub/services/index/{postgres,postgres_versions,reopening}.py`
 **Test files:** `tests/unit/test_builds_lock.py, tests/integration/test_builds_create.py, tests/integration/_release_world.py`
 **Test command:** `uv run pytest tests/unit/test_builds_lock.py tests/integration/test_builds_create.py -v`
 **Validation cmd:** `uv run pipecat-context-hub builds create --version 1.19`
@@ -216,7 +216,8 @@ For up to 12 hours after a release, a new version may carry the previous version
 - Resolve a lock from branches and tags. `builds create` for a version that already has a successor resolves it as of the successor's tag and stores it as frozen, so 1.18 is never refreshed. `--docs-commit` overrides the docs commit. With `--as-of TIME`, ignore later tags and take each branch's last first-parent commit before that time. With `--lock FILE`, use the file, which may name only the hosted sources, and as the release only the commit of its tag.
 - Read the docs with `git show <commit>:llms-full.txt`, apply the crawler's size limit, and pass the text to `DocsCrawler.ingest(prefetched_text=…)`. It reports text without any page as an error, which fails the build.
 - Write a builder that composes the existing ingesters over an empty index. Don't call `refresh`: most of its code handles changes to an existing index. Move two things into helpers that both use, so they can't drift: deciding which Pipecat release the checkout is, which now labels every source record, and the metadata stamped for it.
-- An answer from a version never advises `refresh`, which doesn't change one. A frozen version gets no age notice. An active one gets it when the last comparison with its sources, not the build, is too old.
+- An answer from a version never advises `refresh`, which doesn't change one. A frozen version gets no age notice. An active one gets it when the last comparison with its sources, not the build, is too old. One that was never compared, because its lock came from a file or from `--as-of`, counts from its build.
+- One place, `builds/choose.py`, decides which lock a run builds and refuses one that names sources that are not hosted or are excluded here. A frozen version that has to be looked up is refused if GitHub no longer lists the release that froze it.
 - Dropped: a clone cache path of its own in `StorageConfig`. The clones of a build stay in `data_dir / "repos"`, as for `refresh`, and nothing needs them elsewhere.
 - Run the checks below on the unpublished build, store the report, then publish.
 - Record build time, database size of a build and clone cache size under Findings.

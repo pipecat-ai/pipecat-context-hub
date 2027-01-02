@@ -61,6 +61,7 @@ from pipecat_context_hub.shared.interfaces import (
     DOCS_COUNT_KEY,
     FatalIndexError,
     IndexUnavailableError,
+    NoVersion,
 )
 from pipecat_context_hub.shared.paths import redact_home_in_text
 from pipecat_context_hub.shared.terminal import shown
@@ -924,23 +925,23 @@ def _take_write_lock(conn: _Conn, location: str, *, versions: bool) -> None:
         )
 
 
-def _refuse_unsafe_objects(conn: _Conn, location: str) -> None:
+def _refuse_unsafe_objects(conn: _Conn, location: str, *, command: str) -> None:
     unsafe = conn.execute(_UNSAFE_OBJECTS, (list(_SHARED_TABLES),)).fetchone()
     if unsafe is None:
         return
     name, usable, owner = unsafe
     problem = f"belongs to the database user {owner!r}" if usable else "is not a table"
     raise IndexUnavailableError(
-        f"`refresh` does not write to the database at {location}: {name} {problem}. "
+        f"`{command}` does not write to the database at {location}: {name} {problem}. "
         "It uses only what its own user or a superuser made there, because the owner could "
         "make it run code with its user's rights. If the index is that user's, run "
-        "`refresh` as that user. If not, have an administrator check who made it and run "
-        "`DROP SCHEMA pipecat_hub CASCADE`; the next `refresh` builds the index anew "
+        f"`{command}` as that user. If not, have an administrator check who made it and run "
+        f"`DROP SCHEMA pipecat_hub CASCADE`; the next `{command}` builds the index anew "
         "(docs/configuration.md)."
     )
 
 
-class PostgresIndexStore:
+class PostgresIndexStore(NoVersion):
     """The writer that ``refresh`` uses, with ``IndexStore``'s methods.
 
     Everything goes to one unpublished build over one connection, whose session
@@ -1005,12 +1006,12 @@ class PostgresIndexStore:
         # Also looked up first: even with IF NOT EXISTS it needs CREATE on the database.
         if not conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'pipecat_hub'").fetchone():
             conn.execute("CREATE SCHEMA pipecat_hub")
-        _refuse_unsafe_objects(conn, self.location)
+        _refuse_unsafe_objects(conn, self.location, command=self._command)
         for statement in _SETUP:
             conn.execute(statement)
         # Again, because IF NOT EXISTS also accepts what someone else made until then. From
         # here on only the owners just checked can replace a table.
-        _refuse_unsafe_objects(conn, self.location)
+        _refuse_unsafe_objects(conn, self.location, command=self._command)
 
         # Before the copy, which needs the space.
         self._drop_old_builds()
@@ -1575,6 +1576,18 @@ class _Snapshot:
                 self._reader = self.index._latest_reader()
             return self._reader
 
+    def served_version(self) -> ServedVersion | None:
+        if self.index._address == LOCAL_INDEX:
+            return None
+        reader = self.reader()
+        found = reader.shared_rows(
+            "SELECT v.name, v.state = 'frozen', v.checked_at, b.published_at"
+            " FROM pipecat_hub.build b JOIN pipecat_hub.version v ON v.name = b.address"
+            " WHERE b.id = %s",
+            [reader.build],
+        )
+        return ServedVersion(*found[0]) if found else None
+
     async def vector_search(self, query: IndexQuery) -> list[IndexResult]:
         return await self._search(lambda: self.reader().vector_search(query))
 
@@ -1808,16 +1821,7 @@ class PostgresServingIndex:
 
     def served_version(self) -> ServedVersion | None:
         """The version whose build this call reads. None for the index of ``refresh``."""
-        if self._address == LOCAL_INDEX:
-            return None
-        reader = self._live_reader()
-        found = reader.shared_rows(
-            "SELECT v.name, CASE WHEN v.state = 'active' THEN v.checked_at END"
-            " FROM pipecat_hub.build b JOIN pipecat_hub.version v ON v.name = b.address"
-            " WHERE b.id = %s",
-            [reader.build],
-        )
-        return ServedVersion(*found[0]) if found else None
+        return self.snapshot().served_version()
 
     def deprecation_map_json(self) -> str | None:
         """The deprecation map stored with a versioned build. Only

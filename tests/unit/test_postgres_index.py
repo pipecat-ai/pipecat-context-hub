@@ -1543,8 +1543,8 @@ class TestBuilds:
 
         with psycopg.connect(database, autocommit=True) as conn:
 
-            def then_plant(writer: Any, location: str) -> None:
-                refuse(writer, location)
+            def then_plant(writer: Any, location: str, *, command: str) -> None:
+                refuse(writer, location, command=command)
                 monkeypatch.setattr(pg, "_refuse_unsafe_objects", refuse)
                 conn.execute(sql.SQL("GRANT ALL ON SCHEMA pipecat_hub TO {}").format(role))
                 conn.execute(sql.SQL("SET ROLE {}").format(role))

@@ -31,7 +31,7 @@ _DOCS_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
 class LockError(ValueError):
-    """A text that is not a lock."""
+    """A text that is not a lock, or a lock that may not be built."""
 
 
 @dataclass(frozen=True)

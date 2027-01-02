@@ -85,6 +85,12 @@ def successor_of(minor: tuple[float, float], releases: Iterable[Release]) -> Rel
     return min((r for r in releases if r.minor > minor), default=None)
 
 
+def ended_by(version: str, releases: Iterable[Release]) -> str | None:
+    """The release that ended the version of this name. None for head, which never ends."""
+    successor = successor_of(version_order(version), releases)
+    return None if successor is None else str(successor.version)
+
+
 @dataclass(frozen=True)
 class Resolved:
     lock: Lock
@@ -115,18 +121,30 @@ class Resolver:
 
     def superseded_by(self, version: str) -> str | None:
         """The release that ended *version*. None while it is the newest, and for head."""
-        successor = successor_of(version_order(version), self.releases())
-        return None if successor is None else str(successor.version)
+        return ended_by(version, self.releases())
 
     def resolve(
-        self, version: str, *, as_of: datetime | None = None, docs_commit: str | None = None
+        self,
+        version: str,
+        *,
+        as_of: datetime | None = None,
+        docs_commit: str | None = None,
+        frozen_by: str | None = None,
     ) -> Resolved:
         """The lock of *version* now, or as it would have been at *as_of*.
 
-        *docs_commit* is used for the docs instead of a branch.
+        *docs_commit* is used for the docs instead of a branch. *frozen_by* is the release that
+        is known to have ended the version. Without that one there is no telling where the
+        version stops, so it is refused, also if GitHub now lists another one.
         """
         before = self.releases()
         for _ in range(2):
+            if frozen_by is not None and (ended := ended_by(version, before)) != frozen_by:
+                raise ResolveError(
+                    f"{version} was frozen by {frozen_by}, but by the releases that GitHub lists "
+                    f"{'nothing' if ended is None else ended} ended it. So its sources cannot be "
+                    "looked up. Name them with --lock"
+                )
             self._clones.clear()  # so that every commit is newer than that list
             resolved = self._resolve(version, before, as_of, docs_commit)
             after = self.releases()
@@ -152,7 +170,8 @@ class Resolver:
             if framework is None:
                 raise ResolveError(f"{_FRAMEWORK_REPO} has no commit before {as_of}")
             path = self.clone(_FRAMEWORK_REPO)
-            last = describe_framework_checkout(path, framework.commit, before=as_of)
+            tags = {release.tag for release in releases}
+            last = describe_framework_checkout(path, framework.commit, tags=tags)
             if last.version is None:
                 raise ResolveError("No Pipecat release comes before this commit of its main branch")
             pipecat_version = last.version

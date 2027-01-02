@@ -12,6 +12,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 from pipecat_context_hub.shared.config import EmbeddingConfig
+from pipecat_context_hub.shared.model_loading import download_command
 from pipecat_context_hub.shared.types import ChunkedRecord
 
 if TYPE_CHECKING:
@@ -40,14 +41,21 @@ class EmbeddingService:
                 from pipecat_context_hub.services.onnx_backend import OnnxTextEncoder
 
                 logger.info("Loading embedding model %s", self._model_name)
-                self._model = OnnxTextEncoder(self._model_name)
+                try:
+                    self._model = OnnxTextEncoder(self._model_name)
+                except Exception:
+                    logger.error(
+                        "The embedding model cannot be loaded. If it is not on this machine, "
+                        "run '%s'",
+                        download_command(),
+                    )
+                    raise
             return self._model
 
     def ensure_model(self) -> None:
-        """Pre-download the model weights (called during ``refresh``).
+        """Pre-download the model weights (called by ``model_loading.download_models``).
 
-        ``refresh`` is the only code path permitted to reach the network, so
-        downloading here turns a missing model into a clear failure there
+        A missing model is then a clear failure of the command that downloads
         rather than an opaque one on the first query, where ``HF_HUB_OFFLINE``
         forbids the fetch.
         """

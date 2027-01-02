@@ -825,7 +825,7 @@ def _example_answer(
     input: GetExampleInput,
     result: IndexResult,
     records: list[ChunkedRecord] | None,
-    index: object = None,
+    index: IndexReader,
 ) -> GetExampleOutput:
     """The answer for *result*, whose file has the chunks *records*. It reads *index* only to
     say what would build that again."""
@@ -942,7 +942,7 @@ def _stored(record: ChunkedRecord) -> ChunkedRecord:
 
 
 def _file_pieces(
-    chunk: ChunkedRecord, records: list[ChunkedRecord] | None, index: object
+    chunk: ChunkedRecord, records: list[ChunkedRecord] | None, index: IndexReader
 ) -> tuple[list[str] | None, int, str]:
     """The file of *chunk* in pieces without overlap, and which of them is *chunk*'s.
 

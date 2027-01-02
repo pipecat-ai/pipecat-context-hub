@@ -12,12 +12,13 @@ from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from click.testing import CliRunner
 from mcp.types import CallToolRequestParams
 
+from pipecat_context_hub.shared.interfaces import IndexReader, NoVersion
 from pipecat_context_hub.cli import main
 from pipecat_context_hub.server.main import create_server
 from pipecat_context_hub.services.index.fts import FTSIndex
@@ -71,7 +72,7 @@ def _shown(text: str, file: ExampleFile) -> str:
     return "".join(_lines(text)[file.line_start - 1 : file.line_end])
 
 
-class _Reader:
+class _Reader(NoVersion):
     """A ``FTSIndex`` as an ``IndexReader``, which counts its reads."""
 
     def __init__(self, index: FTSIndex) -> None:
@@ -415,7 +416,10 @@ def _answer(records: list[ChunkedRecord], known: bool, **options: Any) -> GetExa
     request = GetExampleInput(example_id=records[0].chunk_id, **options)
     read = records if known else [*records, records[0]]
     return hybrid._example_answer(
-        request, IndexResult(chunk=records[0], score=1.0, match_type="keyword"), read
+        request,
+        IndexResult(chunk=records[0], score=1.0, match_type="keyword"),
+        read,
+        cast(IndexReader, NoVersion()),
     )
 
 

@@ -410,7 +410,7 @@ def test_a_version_that_changes_under_a_run(
 
     def another(name: str) -> None:
         row = read_versions(storage).rows.get("1.19")
-        store = VersionIndexStore(storage, "1.19", "1.19.0", None, row)
+        store = VersionIndexStore(storage, "1.19", "1.19.0", None, row, compared=True)
         publish(store, name)
         store.close()
 
@@ -422,7 +422,9 @@ def test_a_version_that_changes_under_a_run(
             (state,),
         )
 
-    VersionIndexStore(storage, "head", "1.19.0", None, None).close()  # makes the tables
+    VersionIndexStore(
+        storage, "head", "1.19.0", None, None, compared=True
+    ).close()  # makes the tables
     if before is not None:
         another("first")
         set_state(before)
@@ -434,7 +436,7 @@ def test_a_version_that_changes_under_a_run(
 
     def open_store() -> VersionIndexStore:
         by = "1.20.0" if ended else None
-        return VersionIndexStore(storage, "1.19", "1.19.0", by, read)
+        return VersionIndexStore(storage, "1.19", "1.19.0", by, read, compared=True)
 
     def live() -> str | None:
         found = read_versions(storage).rows.get("1.19")
@@ -491,7 +493,7 @@ def test_interrupted_right_after_publishing(world: _World, monkeypatch: pytest.M
 
 
 def test_a_version_is_published_only_with_its_lock(world: _World) -> None:
-    store = VersionIndexStore(world.storage(), "1.19", "1.19.0", None, None)
+    store = VersionIndexStore(world.storage(), "1.19", "1.19.0", None, None, compared=True)
     try:
         with pytest.raises(NotImplementedError):
             store.publish()
@@ -513,8 +515,10 @@ def test_the_tables_of_another_user(world: _World, caplog: pytest.LogCaptureFixt
             caplog.clear()
             assert world.create("1.19", *args).exit_code == 2
             assert "pipecat_hub.version belongs to the database user" in caplog.text
+            assert "`builds create` as that user" in caplog.text
+            assert "`refresh`" not in caplog.text
         with pytest.raises(IndexUnavailableError, match="belongs to the database user"):
-            confirm_up_to_date(world.storage(), "1.19", None)
+            confirm_up_to_date(world.storage(), "1.19", None, compared=True)
         assert read_versions(world.storage()).rows["1.19"].checked_at == checked
         _ok(world.run("builds", "show"))
     finally:
@@ -551,6 +555,8 @@ def test_what_a_version_says_about_itself(
 
     # `someone/private` is in this machine's settings.
     assert json.loads(_ok_stdout(world.run("status")))["configured_no_records"] == []
+    status = json.loads(_ok_stdout(world.run("status")))
+    assert status["index_version"] == "1.19" and status["index_version_checked_at"]
     world.admin.execute("UPDATE pipecat_hub.locked_build SET deprecation_map_json = '{'")
     answer = json.loads(_ok_stdout(world.run("check-deprecation", "Oldfirst")))
     assert "`pipecat-context-hub builds create --version 1.19 --force`" in answer["note"]
@@ -627,6 +633,7 @@ def test_a_commit_or_a_list_that_git_cannot_get(
         (f"REFS={PIPECAT}@v1.19.0", [PIPECAT], True),
         (f"REFS={PIPECAT}@aaaaaaaa", [], True),
         ("REPOS=someone/else", [], True),
+        (f"REFS={EXAMPLES.upper()}@COMMIT", [EXAMPLES], False),
     ],
 )
 def test_a_source_that_is_excluded_here(
@@ -674,6 +681,102 @@ def test_a_release_while_the_commits_are_looked_up(
     assert "later" not in world.text("1.19")
 
 
+def test_only_a_look_at_the_branches_counts_as_a_check(world: _World) -> None:
+    """Anything else would hide that the content is old."""
+
+    def checked() -> Any:
+        return read_versions(world.storage()).rows["1.19"].checked_at
+
+    world.write(EXAMPLES, "second")
+    saved = json.dumps(json.loads(_ok_stdout(world.create("1.19", "--dry-run"))))
+    lock = world.root / "first.json"
+    lock.write_text(saved)
+    then, docs = world.clock.isoformat(), world.git(DOCS, "rev-parse", "production")
+    others = (["--lock", str(lock)], ["--as-of", then], ["--docs-commit", docs])
+    for args in others:
+        assert "Published" in _ok(world.create("1.19", "--force", *args))
+        assert "up to date" in _ok(world.create("1.19", *args))
+        assert checked() is None
+    assert "up to date" in _ok(world.create("1.19"))
+    first = checked()
+    assert first is not None
+    for args in others:
+        _ok(world.create("1.19", *args))
+        _ok(world.create("1.19", "--force", *args))
+        assert checked() == first
+    assert "up to date" in _ok(world.create("1.19"))
+    assert checked() > first
+
+
+def test_a_frozen_version_whose_successor_is_gone(world: _World) -> None:
+    """Its first build failed after the freeze. Without the tag nothing says where it ends."""
+    world.release("1.20.0")
+    world.write(DOCS, "broken", "production")
+    world.git(DOCS, "rm", "-q", "llms-full.txt")
+    world.clock -= timedelta(days=1)
+    world.git(DOCS, "commit", "-qm", "broken")
+    world.clock += timedelta(days=1)
+    with_docs = world.git(DOCS, "rev-parse", "production~2")
+    assert (
+        world.create("1.19", "--docs-commit", world.git(DOCS, "rev-parse", "HEAD")).exit_code == 1
+    )
+    row = world.show()["versions"]["1.19"]
+    assert row["state"] == "frozen" and row["build"] is None
+    world.git(PIPECAT, "tag", "-d", "v1.20.0")
+    world.write_everywhere("later")
+    for args in ([], ["--as-of", world.clock.isoformat()], ["--docs-commit", with_docs]):
+        result = world.create("1.19", *args)
+        assert result.exit_code == 1 and "1.19 was frozen by 1.20.0" in result.output
+    world.release("1.21.0")
+    result = world.create("1.19", "--docs-commit", with_docs)
+    assert result.exit_code == 1 and "1.21.0 ended it" in result.output
+    assert world.show()["versions"]["1.19"]["build"] is None
+
+
+def test_a_stored_lock_with_a_repo_that_is_not_hosted(world: _World) -> None:
+    """Whoever may change that one row must not get a private repo into a public build."""
+    world.release("1.20.0")
+    _ok(world.create("1.19"))
+    before = world.show()["versions"]
+    lock = world.lock("1.19")
+    lock["sources"]["repos"]["someone/private"] = lock["sources"]["repos"][EXAMPLES]
+    world.admin.execute("UPDATE pipecat_hub.locked_build SET lock_json = %s", (json.dumps(lock),))
+    for args in ([], ["--force"], ["--dry-run"]):
+        result = world.create("1.19", *args)
+        assert result.exit_code == 1
+        assert "no longer hosted" in result.output and "someone/private" in result.output
+    assert world.show()["versions"]["1.19"]["build"] == before["1.19"]["build"]
+
+
+def test_a_repo_that_changes_its_default_branch(world: _World) -> None:
+    """Git sets it only when it clones, and the clones stay."""
+
+    def examples() -> Any:
+        lock = json.loads(_ok_stdout(world.create("head", "--dry-run")))
+        return lock["sources"]["repos"][EXAMPLES]
+
+    main = examples()
+    assert main["ref"] == "main"
+    world.git(EXAMPLES, "checkout", "-q", "-b", "trunk")
+    trunk = world.write(EXAMPLES, "second", "trunk")
+    assert examples() == {"ref": "trunk", "commit": trunk}
+    # The branch that it knew is gone.
+    world.git(EXAMPLES, "branch", "-m", "trunk", "next")
+    assert examples() == {"ref": "next", "commit": trunk}
+
+
+def test_a_release_tag_that_was_deleted(world: _World) -> None:
+    """The clone still has it, but GitHub does not."""
+    world.release("1.20.0")
+
+    def release_of_head() -> Any:
+        return json.loads(_ok_stdout(world.create("head", "--dry-run")))["pipecat_version"]
+
+    assert release_of_head() == "1.20.0"
+    world.git(PIPECAT, "tag", "-d", "v1.20.0")
+    assert release_of_head() == "1.19.0"
+
+
 def test_as_of_a_time(world: _World) -> None:
     """The world as it was then: 1.19 has no successor yet."""
     then = world.clock
@@ -718,7 +821,7 @@ def test_beside_an_unfinished_refresh(world: _World) -> None:
     finally:
         store.close()
 
-    other = VersionIndexStore(storage, "head", "1.19.0", None, None)
+    other = VersionIndexStore(storage, "head", "1.19.0", None, None, compared=True)
     try:
         result = world.create("1.19", "--force")
         assert result.exit_code == 75 and "build of a version" in result.output

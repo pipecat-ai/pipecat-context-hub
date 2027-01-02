@@ -26,7 +26,7 @@ from collections.abc import Iterable, Mapping, Set
 from typing import Any, Protocol
 
 from pipecat_context_hub.shared.exclusion_folds import taint_matcher
-from pipecat_context_hub.shared.index_metadata import served_version
+from pipecat_context_hub.shared.index_metadata import ServedVersion
 from pipecat_context_hub.shared.interfaces import DOCS_COUNT_KEY, IndexUnavailableError
 from pipecat_context_hub.shared.repo_catalog import (
     Catalog,
@@ -44,6 +44,10 @@ class _CountsSource(Protocol):
     """The one capability :func:`indexed_repos` needs from a serving index."""
 
     def get_counts_by_repo(self) -> dict[str, int]: ...
+
+
+class _HintSource(_CountsSource, Protocol):
+    def served_version(self) -> ServedVersion | None: ...
 
 
 def indexed_repos(index_store: _CountsSource) -> frozenset[str] | None:
@@ -184,7 +188,7 @@ def _alias_matches(alias: str, forms: tuple[str, ...]) -> bool:
 
 
 def corpus_hint(
-    index_store: _CountsSource,
+    index_store: _HintSource,
     *,
     tool: str,
     args: Mapping[str, Any],
@@ -224,7 +228,7 @@ def corpus_hint(
             return None
         # What a version holds does not depend on this machine's settings, so neither
         # command below would add to it.
-        versioned = served_version(index_store) is not None
+        versioned = index_store.served_version() is not None
         # Tainted repos never reach ``missing`` (``missing_repos`` drops them),
         # so ``configured`` needs no tainted subtraction of its own.
         configured = frozenset[str]() if versioned else _fold(configured_repos)

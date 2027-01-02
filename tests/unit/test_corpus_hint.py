@@ -29,7 +29,7 @@ from pipecat_context_hub.shared.corpus_hint import (
     indexed_repos,
     missing_repos,
 )
-from pipecat_context_hub.shared.interfaces import DOCS_COUNT_KEY, IndexUnavailableError
+from pipecat_context_hub.shared.interfaces import DOCS_COUNT_KEY, IndexUnavailableError, NoVersion
 from pipecat_context_hub.shared.repo_catalog import Catalog, CatalogGroup, CatalogRepo
 from pipecat_context_hub.shared.index_metadata import ServedVersion
 from pipecat_context_hub.shared.response_finish import finish_response, read_index_notes
@@ -37,7 +37,7 @@ from pipecat_context_hub.shared.support_links import RETRIEVAL_QUALITY_ISSUE_URL
 from pipecat_context_hub.shared.types import ChunkedRecord, SearchDocsInput
 
 
-class _CountsIndex:
+class _CountsIndex(NoVersion):
     """Fake serving index exposing only ``get_counts_by_repo``."""
 
     def __init__(self, counts: Any) -> None:
@@ -47,7 +47,7 @@ class _CountsIndex:
         return self._counts
 
 
-class _RaisingIndex:
+class _RaisingIndex(NoVersion):
     def __init__(self, exc: Exception) -> None:
         self._exc = exc
 
@@ -55,7 +55,7 @@ class _RaisingIndex:
         raise self._exc
 
 
-class _NoMethodIndex:
+class _NoMethodIndex(NoVersion):
     """A fake lacking ``get_counts_by_repo`` entirely."""
 
 
@@ -484,7 +484,7 @@ class TestCorpusHint:
                 return {"a/b": 1}
 
             def served_version(self) -> ServedVersion:
-                return ServedVersion("1.19", None)
+                return ServedVersion("1.19", False, None, datetime.now(UTC))
 
         for configured in (frozenset[str](), frozenset({"nv/one"})):
             hint = corpus_hint(
@@ -797,8 +797,9 @@ class TestCorpusHintCatalogLoadFailure:
 
 class TestCorpusHintNeverTouchesNetworkOrEmbeddings:
     @pytest.mark.usefixtures("hint_catalog")
-    def test_only_the_counts_method_is_called(self) -> None:
-        store = MagicMock(spec=["get_counts_by_repo"])
+    def test_only_the_counts_and_the_version_are_read(self) -> None:
+        store = MagicMock(spec=["get_counts_by_repo", "served_version"])
+        store.served_version.return_value = None
         store.get_counts_by_repo.return_value = {}
         assert _hint("nvidia", index=store) is not None
         store.get_counts_by_repo.assert_called_once_with()
@@ -1061,6 +1062,7 @@ class TestFinishResponse:
             return '{"hits": []}'
 
         index = MagicMock()
+        index.served_version.return_value = None
         index.get_index_stats.return_value = {"total": 1, "counts_by_type": {}}
         index.get_all_metadata.return_value = {}
         monkeypatch.setattr(module, "_matchable", spy)

@@ -666,6 +666,17 @@ class HubStatusOutput(BaseModel):
         description="Where the index is: its data directory, or the address of its Postgres "
         "database as postgresql://host:port/name.",
     )
+    index_version: str | None = Field(
+        default=None,
+        description="The Pipecat version that this shared index is for, such as '1.19' or "
+        "'head'. None for an index that `refresh` made.",
+    )
+    index_version_checked_at: str | None = Field(
+        default=None,
+        description="ISO timestamp of when index_version was last compared with its sources. "
+        "last_refresh_at is then only when it was built. None if it never was, or for an index "
+        "that `refresh` made.",
+    )
     framework_version: str | None = Field(
         default=None,
         description=(

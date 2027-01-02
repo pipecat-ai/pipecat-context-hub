@@ -32,7 +32,7 @@
 # Which index of that database to read: a version made with `builds create`, such as
 # "1.19", "head" or "latest", or "local", the one that `refresh` writes. A version needs
 # PIPECAT_HUB_DATABASE_URL: without it, `serve` and the query commands refuse to answer, and
-# `refresh` refuses to run while a version is set.
+# `refresh` refuses to run while a version is set. Keep the quotes: TOML reads 1.20 as 1.2.
 # PIPECAT_HUB_INDEX_VERSION = "local"
 
 # Repo slugs to ingest alongside defaults, as a native TOML array. Edit it by

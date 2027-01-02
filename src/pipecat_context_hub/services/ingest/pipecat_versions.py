@@ -7,8 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Iterable
-from datetime import datetime
+from collections.abc import Callable, Collection, Iterable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -155,7 +154,7 @@ def describe_framework_checkout(
     commit: str = "HEAD",
     version: str | None = None,
     *,
-    before: datetime | None = None,
+    tags: Collection[str] | None = None,
 ) -> FrameworkVersion:
     """Find the release tag that is nearest to *commit*, among those that it contains.
 
@@ -166,24 +165,25 @@ def describe_framework_checkout(
 
     A tag that names no release does not count. Of several releases on one commit, the
     highest does, so a final release and not its release candidate. With *version*, only the
-    tags of that release count, and with *before*, only those made before that time.
+    tags of that release count, and with *tags*, only those: a clone keeps a tag that was
+    deleted on GitHub.
 
     If git fails, no release is known: callers stamp provenance from this, so a wrong answer
     is worse than none. The reason is logged rather than raised.
     """
     try:
         git = GitRepo(str(repo_path)).git
-        tags = git.for_each_ref(
+        listed = git.for_each_ref(
             "refs/tags",
             merged=commit,
-            format="%(refname:strip=2) %(creatordate:unix) %(objectname) %(*objectname)",
+            format="%(refname:strip=2) %(objectname) %(*objectname)",
         )
         # `git describe` stops at the nearest tag of any name, and prefers an annotated one
         # on the same commit. So it gets to see one tag for each released commit.
         releases: dict[str, tuple[Version, str]] = {}
-        for line in tags.splitlines():
-            name, made, *objects = line.split()  # an annotated tag's last one is its commit
-            if before is not None and int(made) >= before.timestamp():
+        for line in listed.splitlines():
+            name, *objects = line.split()  # an annotated tag's last one is its commit
+            if tags is not None and name not in tags:
                 continue
             found = exact_release_version(name)
             if found is not None and version in (None, found):

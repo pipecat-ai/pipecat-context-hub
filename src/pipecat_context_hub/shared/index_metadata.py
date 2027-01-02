@@ -12,13 +12,14 @@ from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
+    from pipecat_context_hub.shared.interfaces import IndexReader
 
 # Version of the published read contract over `index_metadata` — the shape
 # external tooling may depend on when reading this database directly (see
 # "Index metadata contract" in docs/index-contract.md). Bump only on a breaking change
 # to that table's shape or to the meaning of a documented key; adding a new key
-# is backwards compatible and does not warrant a bump. Written on refresh, so
-# an index built before the contract was published simply lacks it — consumers
+# is backwards compatible and does not warrant a bump. Written by refresh and by
+# builds create (both through `run_metadata`), so an index built before the contract was published simply lacks it — consumers
 # treat an absent value as "pre-contract", not as an error.
 #
 # v2: `framework_version` can now hold the literal sentinel "latest" in
@@ -41,21 +42,17 @@ class ServedVersion(NamedTuple):
     """The version that an index made by ``builds create`` answers for."""
 
     name: str
-    #: When it was last compared with its sources. None if it is frozen and follows none.
+    #: Whether a newer release has ended it. It follows no source then, so it is never stale.
+    frozen: bool
+    #: When it was last compared with its sources. None if it never was.
     checked_at: datetime | None
+    #: When the build that answers went live.
+    published_at: datetime
 
 
-def served_version(index: object) -> ServedVersion | None:
-    """What version *index* is, or None for the index of ``refresh``. Only
-    ``PostgresServingIndex`` can hold one."""
-    read = getattr(index, "served_version", None)
-    found = read() if read is not None else None
-    return found if isinstance(found, ServedVersion) else None
-
-
-def rebuild_command(index: object) -> str:
+def rebuild_command(index: IndexReader) -> str:
     """What builds *index* again from nothing. ``refresh`` never changes a version."""
-    version = served_version(index)
+    version = index.served_version()
     if version is None:
         return "pipecat-context-hub refresh --force"
     return f"pipecat-context-hub builds create --version {version.name} --force"

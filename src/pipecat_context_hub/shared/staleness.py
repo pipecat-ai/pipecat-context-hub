@@ -15,7 +15,8 @@ the CLI's ``_dispatch``) annotate every tool response with an
 
 The field is **absent** when the index is fresh (or its age is unknown), so
 the common case carries zero noise. In a version that ``builds create`` made, the age counts
-from when it was last compared with its sources (``last_checked_at``), and the hint names
+from when it was last compared with its sources (``last_checked_at``), or if it never was from
+when its build went live (``last_checked_at`` is then null), and the hint names
 ``builds create``, because ``refresh`` never changes a version. A frozen one is never stale. The signal arrives exactly where an agent
 is already looking — inside the response it asked for — with the remediation
 command attached, mirroring the CLI's exit-2 "run refresh" contract.
@@ -32,7 +33,6 @@ import os
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-from pipecat_context_hub.shared.index_metadata import served_version
 from pipecat_context_hub.shared.interfaces import IndexUnavailableError
 
 if TYPE_CHECKING:
@@ -98,19 +98,22 @@ def _staleness_info(index_store: ServingIndex) -> dict[str, Any] | None:
     if threshold <= 0:
         return None
 
-    version = served_version(index_store)
+    version = index_store.served_version()
     if version is not None:
-        if version.checked_at is None:
+        if version.frozen:
             return None
-        age_days = _age_days(version.checked_at)
+        checked_at = version.checked_at
+        age_days = _age_days(checked_at or version.published_at)
         if age_days < threshold:
             return None
+        since = "was last" if checked_at else "has never been"
+        built = "" if checked_at else ", and was built"
         return {
-            "last_checked_at": version.checked_at.isoformat(),
+            "last_checked_at": checked_at.isoformat() if checked_at else None,
             "age_days": round(age_days, 1),
             "hint": (
-                f"{version.name} was last compared with its sources {age_days:.0f} days ago. The "
-                "operator of this hub can update it with 'pipecat-context-hub builds create "
+                f"{version.name} {since} compared with its sources{built} {age_days:.0f} days "
+                "ago. The operator of this hub can update it with 'pipecat-context-hub builds create "
                 f"--version {version.name}'."
             ),
         }

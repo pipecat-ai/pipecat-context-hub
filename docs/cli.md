@@ -256,6 +256,7 @@ Pipecat version, all in the same database, and a build never changes once it is 
 ```bash
 pipecat-context-hub builds create --version 1.19     # or head
 pipecat-context-hub builds show                      # the versions and their state
+pipecat-context-hub builds fetch-models              # on each machine that only serves
 PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that version
 ```
 
@@ -267,12 +268,18 @@ PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that ve
   taken as they were when the next version came out. If it has one, that one stays. For versions
   that ended before 2026-12-23, add `--docs-commit SHA`, because the history of the docs does not
   show what was live then.
+  A frozen version is never looked up in today's sources. If it has to be looked up, for a first
+  build or with `--as-of` or `--docs-commit`, GitHub must still list the release that froze it, or
+  the command refuses. `--lock` still works then.
+- **A machine that only serves versions needs the models.** `serve` and the queries download
+  nothing, and `refresh` refuses to run where `PIPECAT_HUB_INDEX_VERSION` names a version.
+  `builds fetch-models` downloads the two models if they are missing. It needs no database.
 - **A build that fails is not published**, and the one that was live stays live. Any file that
   cannot be read fails it, and so does a check: a repo without records, a search that finds
   nothing, or less than 80% of the records from before (`--accept-shrink` allows that).
 - **Each build has a lock**, which lists its commits. `builds show 1.19 --lock` prints it, and
-  `builds create --lock FILE` makes the same index again. The file may name only the sources in
-  that fixed list, and the commit of Pipecat has to be the one of its release tag. A commit of
+  `builds create --lock FILE` makes the same index again. Every lock, a stored one too, may name
+  only the sources in that fixed list, and the commit of Pipecat has to be the one of its release tag. A commit of
   another repo that is on no branch or tag gives a warning, because it can come from a fork.
   `--report` shows the results of the checks, and `--json` the list of versions for publishing.
 - **`--as-of TIME`** builds what the version was at that time, such as `2026-12-18T04:05Z` (UTC
@@ -282,15 +289,21 @@ PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that ve
   database.
 - **A source that you exclude stops the build.** If `PIPECAT_HUB_TAINTED_REPOS` or
   `PIPECAT_HUB_TAINTED_REFS` names the docs, a repo or a commit of it, the command says which and
-  builds nothing.
+  builds nothing. Here the case of a repo's name does not matter.
 - **A build in the format of another hub version is made again** by the next `builds create`, also
   if its commits are the same. `builds show` says when this hub cannot read one.
 - **An old version is not stale.** A frozen one never says that it is out of date. An active one
-  does when nobody has run `builds create` for it in 7 days (`PIPECAT_HUB_STALE_AFTER_DAYS`).
+  does when nobody has compared it with its sources in 7 days (`PIPECAT_HUB_STALE_AFTER_DAYS`).
+  A plain `builds create --version` does that. A run with `--lock`, `--as-of` or `--docs-commit`
+  does not, so a version that was only built that way counts from when its build went live.
+  `status` shows both in `index_version` and `index_version_checked_at`.
 - **Nothing is scheduled yet.** A version freezes when `builds create` is run for it after the
   next release.
-- **Exit codes:** 0 published or up to date, 1 invalid input or a failed build, 2 the database
-  cannot be used, 75 another build or `refresh` is running.
+- **Exit codes:** 0 published or up to date, 1 a lock that may not be built or a failed build, 2
+  the database cannot be used, 75 another build or `refresh` is running. If the connection is lost
+  while a build is published, the code is 2 too, and the build may be live: look with `builds show`
+  before you run it again. As everywhere in this CLI, a command line that is wrong also gives 2,
+  for example `--version 1.19.0`; its message starts with `Usage:`.
 
 ## Exit codes
 

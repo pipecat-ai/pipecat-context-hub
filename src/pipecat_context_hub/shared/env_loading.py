@@ -629,9 +629,18 @@ def _coerce_config_value(key: str, value: object, *, warn: bool) -> str | None:
     """The string ``load_global_config`` sets for a raw config.toml value, or ``None`` (skipped).
 
     The one coercion rule: a scalar via ``str()``, a homogeneous scalar array
-    joined with commas (no element may contain one); anything else is skipped.
+    joined with commas (no element may contain one); anything else is skipped. So
+    is a version of the index that is not a string.
     ``warn`` is False for read-only callers that report the skip themselves.
     """
+    if _environment_key(key) == INDEX_VERSION_ENV and not isinstance(value, str):
+        if warn:
+            _module_logger.warning(
+                'config.toml key %r needs quotes, such as "1.20": without them TOML reads the '
+                "number 1.2, which is another version; skipping",
+                key,
+            )
+        return None
     if isinstance(value, list):
         if not _is_homogeneous_scalar_array(value):
             if warn:

@@ -45,7 +45,7 @@ class HostedSources:
 
 
 def require_hosted(lock: Lock, sources: HostedSources) -> None:
-    """Refuse a lock from outside that names anything but the hosted sources, or not Pipecat."""
+    """Refuse a lock that names anything but the hosted sources, or not Pipecat."""
     others = [slug for slug in lock.repos if slug not in sources.repos]
     if lock.docs_repo != sources.docs_repo:
         others.append(lock.docs_repo)
