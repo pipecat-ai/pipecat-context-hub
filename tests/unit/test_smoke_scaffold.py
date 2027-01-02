@@ -273,6 +273,8 @@ def test_copy_filtered_refuses_symlinks(tmp_path: Path) -> None:
         (["client/a.png", "client/README.md", "bot/main.py"], []),
         (["client/a.png", "client/src/", "bot/main.py"], ["client/src/.gitkeep"]),
         (["client/", "bot/main.py"], ["client/.gitkeep"]),
+        (["client/dist/index.html", "bot/main.py"], ["client/.gitkeep"]),
+        (["client/build/app.js", "client/a.ts", "bot/main.py"], []),
         (["client", "bot/main.py"], []),
         (["images/a.png", "one/bot.py", "two/bot.py"], ["images/.gitkeep"]),
     ],

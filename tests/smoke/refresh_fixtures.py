@@ -40,6 +40,7 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
+from pipecat_context_hub.services.ingest.github_ingest import _SKIP_DIRS
 from pipecat_context_hub.services.ingest.ingest_filters import is_plain_dir
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -129,7 +130,9 @@ def _copy_filtered(src: Path, dst: Path) -> None:
     cause the copy to escape the clone root.
 
     A folder without a copied file below it gets a ``.gitkeep``: discovery decides
-    by the name of a folder such as ``client/``, whether it holds code or not.
+    by the name of a folder such as ``client/``, whether it holds code or not. Folders
+    that ingest never reads are left out: git ignores some of them, such as ``dist/``,
+    and a ``.gitkeep`` in them would not be committed.
     """
     if not src.exists():
         return
@@ -141,7 +144,7 @@ def _copy_filtered(src: Path, dst: Path) -> None:
             shutil.copy2(src, dst)
         return
     for entry in src.iterdir():
-        if entry.name == ".git":
+        if entry.name == ".git" or (entry.name in _SKIP_DIRS and entry.is_dir()):
             continue
         _copy_filtered(entry, dst / entry.name)
     if not dst.exists():
