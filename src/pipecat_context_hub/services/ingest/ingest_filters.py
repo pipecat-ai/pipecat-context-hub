@@ -183,15 +183,19 @@ def is_storybook_file(path: Path) -> bool:
     return path.name.endswith(_STORYBOOK_SUFFIXES)
 
 
-# Only those whose suffix counts as code: ``uv.lock`` or ``yarn.lock`` is never a candidate.
-_LOCKFILE_NAMES = frozenset(
+# The suffixes of config and data, which hold no program.
+DATA_SUFFIXES: frozenset[str] = frozenset({".json", ".yaml", ".yml", ".toml"})
+
+# By stem, because a tool can write its lockfile with another suffix (``conda-lock --lockfile``).
+# ``uv.lock`` or ``yarn.lock`` is never a candidate: its suffix does not count as code.
+_LOCKFILE_STEMS: frozenset[str] = frozenset(
     {
-        "package-lock.json",
-        "npm-shrinkwrap.json",
-        "pnpm-lock.yaml",
-        "shrinkwrap.yaml",  # pnpm before version 3
-        "conda-lock.yml",
-        "packages.lock.json",  # NuGet
+        "package-lock",
+        "npm-shrinkwrap",
+        "pnpm-lock",
+        "shrinkwrap",  # pnpm before version 3
+        "conda-lock",
+        "packages.lock",  # NuGet
     }
 )
 # PEP 751: ``pylock.toml``, or ``pylock.<name>.toml`` with no other dot.
@@ -200,7 +204,9 @@ _PYLOCK_RE = re.compile(r"pylock(\.[^.]+)?\.toml")
 
 def is_lockfile(path: Path) -> bool:
     """True for a dependency lockfile: generated, and as long as hundreds of chunks."""
-    return path.name in _LOCKFILE_NAMES or _PYLOCK_RE.fullmatch(path.name) is not None
+    return (path.stem in _LOCKFILE_STEMS and path.suffix in DATA_SUFFIXES) or _PYLOCK_RE.fullmatch(
+        path.name
+    ) is not None
 
 
 def hash_source(text: str) -> str:

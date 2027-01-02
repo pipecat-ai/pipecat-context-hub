@@ -742,19 +742,7 @@ class TestIterCodeFiles:
         assert "button.stories.tsx" not in names
         assert "index.stories.ts" not in names
 
-    def test_skips_lockfiles(self, tmp_path: Path):
-        """They are generated, and made up over half of the chunks of pipecat-examples."""
-        lockfiles = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"]
-        lockfiles += ["shrinkwrap.yaml", "conda-lock.yml", "packages.lock.json"]
-        lockfiles += ["pylock.toml", "pylock.dev.toml"]
-        others = ["lock.json", "package.json", "pylock.a.b.toml", "pylocks.toml"]
-        for name in lockfiles + others:
-            (tmp_path / name).write_text("{}")
-
-        assert [p.name for p in _iter_code_files(tmp_path)] == others
-        assert [p.name for p in _iter_root_level_code_files(tmp_path)] == others
-
-    @pytest.mark.parametrize("lockfile", ["conda-lock.yml", "pylock.toml", "packages.lock.json"])
+    @pytest.mark.parametrize("lockfile", ["conda-lock.yaml", "pylock.toml", "packages.lock.json"])
     def test_a_lockfile_does_not_displace_the_source_code(self, tmp_path: Path, lockfile: str):
         for path in (f"env/{lockfile}", "src/pkg/bot.py"):
             (tmp_path / path).parent.mkdir(parents=True)

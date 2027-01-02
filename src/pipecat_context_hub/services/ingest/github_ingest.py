@@ -24,6 +24,7 @@ from git.exc import BadObject, GitCommandError, InvalidGitRepositoryError, NoSuc
 from packaging.version import InvalidVersion, Version
 
 from pipecat_context_hub.services.ingest.ingest_filters import (
+    DATA_SUFFIXES,
     Unlisted,
     hash_source,
     is_lockfile,
@@ -74,7 +75,7 @@ _CODE_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 # The code files that are programs, not config or data.
-_SOURCE_EXTENSIONS: frozenset[str] = _CODE_EXTENSIONS - {".json", ".yaml", ".yml", ".toml"}
+_SOURCE_EXTENSIONS: frozenset[str] = _CODE_EXTENSIONS - DATA_SUFFIXES
 
 # Directories to skip during traversal.
 _SKIP_DIRS: frozenset[str] = frozenset(

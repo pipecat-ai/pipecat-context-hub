@@ -13,11 +13,11 @@ This changelog retains repository and Context Hub package history.
 ## [Unreleased]
 
 ### Changed
-- **Lockfiles are no longer indexed as examples** (`package-lock.json`, `npm-shrinkwrap.json`,
-  `pnpm-lock.yaml`, `shrinkwrap.yaml`, `conda-lock.yml`, `packages.lock.json`, `pylock.toml`,
-  `pylock.<name>.toml`). They are generated, and with the folders below they would have been more
-  than half of the chunks of `pipecat-examples`. A lockfile alone does not make its folder an
-  example.
+- **Lockfiles are no longer indexed as examples** (`package-lock`, `npm-shrinkwrap`, `pnpm-lock`,
+  `shrinkwrap`, `conda-lock` and `packages.lock` with the suffix `.json`, `.yaml`, `.yml` or
+  `.toml`, and `pylock.toml`, `pylock.<name>.toml`). They are generated, and with the folders below
+  they would have been more than half of the chunks of `pipecat-examples`. A lockfile alone does not
+  make its folder an example.
 - **`key_files` holds paths from the repo root**, like `path` (`simple-chatbot/server/bot.py`), no
   longer bare names such as `bot.py`. If an example has no Python file directly in its folder, files
   in its subfolders are named, at most 20; an example that is the repo root names only files

@@ -19,8 +19,10 @@ from git import Repo as GitRepo
 from pipecat_context_hub.services.ingest import ingest_filters
 from pipecat_context_hub.services.ingest.github_ingest import GitHubRepoIngester
 from pipecat_context_hub.services.ingest.ingest_filters import (
+    DATA_SUFFIXES,
     Unlisted,
     hash_source,
+    is_lockfile,
     is_plain_dir,
     is_plain_file,
     is_storybook_file,
@@ -40,6 +42,34 @@ class TestHashSource:
 
     def test_different_text_hashes_differ(self):
         assert hash_source("export const x = 1;\n") != hash_source("export const x = 2;\n")
+
+
+class TestIsLockfile:
+    STEMS = ("package-lock", "npm-shrinkwrap", "pnpm-lock", "shrinkwrap", "conda-lock")
+
+    @pytest.mark.parametrize("suffix", sorted(DATA_SUFFIXES))
+    @pytest.mark.parametrize("stem", [*STEMS, "packages.lock"])
+    def test_every_stem_with_every_data_suffix(self, stem: str, suffix: str):
+        assert is_lockfile(Path(stem + suffix))
+        assert not is_lockfile(Path(f"my-{stem}{suffix}"))
+        assert not is_lockfile(Path(f"{stem}-notes{suffix}"))
+
+    @pytest.mark.parametrize("suffix", [".py", ".js", ".ts", ".jsx", ".tsx", ""])
+    @pytest.mark.parametrize("stem", [*STEMS, "packages.lock", "pylock"])
+    def test_source_code_is_no_lockfile(self, stem: str, suffix: str):
+        assert not is_lockfile(Path(stem + suffix))
+
+    @pytest.mark.parametrize("name", ["pylock.toml", "pylock.dev.toml"])
+    def test_pep_751(self, name: str):
+        assert is_lockfile(Path(name))
+
+    @pytest.mark.parametrize(
+        "name",
+        ["lock.json", "package.json", "packages.json", "pylock.a.b.toml", "pylocks.toml"]
+        + ["pylock.json", "my-package-lock-notes.yaml"],
+    )
+    def test_other_names(self, name: str):
+        assert not is_lockfile(Path(name))
 
 
 class TestIsStorybookFile:
