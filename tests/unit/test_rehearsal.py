@@ -1255,7 +1255,10 @@ def test_check_can_stop_at_any_moment(setup: World, planned: bool, pause: int) -
     with pytest.raises(setup.rehearse.Stopped):
         _lose_a_hub(setup, planned=planned)
     accepted = setup.states != [] or hub.signals != []
-    assert accepted or pause == 1
+    # `up` looks for a request each 0.5 s, and `check` pauses for 0.2 s. So the second pause can
+    # be on either side: that depends on how long the first searches took.
+    if pause != 2:
+        assert accepted == (pause > 1)
     assert hub.signals == ([signal.SIGTERM if planned else signal.SIGKILL] if accepted else [])
     assert setup.drained is False
 
