@@ -20,7 +20,11 @@ This changelog retains repository and Context Hub package history.
   example.
 - **`key_files` holds paths from the repo root**, like `path` (`simple-chatbot/server/bot.py`), no
   longer bare names such as `bot.py`. If an example has no Python file directly in its folder, files
-  in its subfolders are named, at most 20. An index keeps the old names until a `refresh --force`.
+  in its subfolders are named, at most 20; an example that is the repo root names only files
+  directly in it. An index keeps the old names until a `refresh --force`.
+- **A Python file gives tags and an `execution_mode` only to the example it is indexed with.** One
+  in `venv` or `node_modules`, or over 500 KB, gives none. Files directly in the root of a repo or
+  in `examples/` no longer take those of the examples beside them.
 
 ### Fixed
 - **Most of `pipecat-examples` was never indexed.** In a repo without an `examples/` folder, only

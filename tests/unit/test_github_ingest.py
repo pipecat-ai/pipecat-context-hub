@@ -8,6 +8,7 @@ import stat
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1817,6 +1818,109 @@ class TestRootLevelLayouts:
             path.write_text("x" * 512_001)
 
         assert _find_example_dirs(tmp_path) == [tmp_path / "examples/topic/a"]
+
+
+class TestTaxonomyReadsWhatIsIndexed:
+    """The tags of a chunk come from the Python files that are indexed as its example.
+
+    Each file imports a vendor of its own, so the tags tell which files were read.
+    """
+
+    VENDORS = ("deepgram", "openai", "anthropic", "cartesia", "whisper", "silero", "groq", "lmnt")
+
+    # The Python files of each example, and those that no example has.
+    LAYOUTS: dict[str, tuple[list[list[str]], list[str]]] = {
+        "project at the root": (
+            [["solo/bot.py"], ["kit/server/bot.py", "kit/tests/t.py", "kit/.hidden/h.py"]],
+            ["kit/venv/stubs.py", "kit/server/node_modules/p.py", "kit/large.py"],
+        ),
+        "folder with direct code": (
+            [["kit/bot.py", "kit/sub/deep/a.py"]],
+            ["kit/dist/a.py", "kit/sub/large.py"],
+        ),
+        "group": (
+            [["solo/bot.py"], ["kit/one/bot.py", "kit/one/sub/a.py"], ["kit/two/bot.py"]],
+            ["kit/one/build/a.py", "kit/two/large.py", "kit/.hidden/h.py"],
+        ),
+        "repo root": (
+            [["main.py", "src/pkg/bot.py", "src/pkg/tests/t.py"]],
+            ["tests/t.py", "docs/conf.py", "venv/v.py", "src/large.py"],
+        ),
+        "files in the root beside examples": (
+            [["main.py"], ["kit/bot.py"]],
+            ["large.py", "src/pkg/a.py", "tests/t.py"],
+        ),
+        "topic examples": (
+            [["examples/voice/a/bot.py", "examples/voice/a/sub/b.py"], ["examples/voice/b/bot.py"]],
+            ["examples/voice/a/venv/v.py", "examples/voice/b/large.py"],
+        ),
+        "topic with direct code": (
+            [["examples/voice/bot.py", "examples/voice/sub/b.py"]],
+            ["examples/voice/dist/a.py", "examples/voice/large.py"],
+        ),
+        "files in examples beside examples": (
+            [["examples/solo.py"], ["examples/voice/a/bot.py"]],
+            ["examples/large.py", "examples/venv/v.py"],
+        ),
+        "only files in examples": (
+            [["examples/solo.py", "examples/two.py"]],
+            ["examples/large.py"],
+        ),
+        "foundational folders": (
+            [
+                ["examples/foundational/01-a/bot.py", "examples/foundational/01-a/sub/b.py"],
+                ["examples/voice/bot.py"],
+            ],
+            ["examples/foundational/01-a/venv/v.py", "examples/foundational/01-a/large.py"],
+        ),
+        "foundational files": (
+            [["examples/foundational/01-a.py"], ["examples/foundational/02-b.py"]],
+            ["examples/foundational/large.py"],
+        ),
+    }
+
+    @staticmethod
+    async def _metadata(repo: Path) -> dict[str, dict[str, Any]]:
+        writer = _make_mock_writer()
+        config = HubConfig(storage=StorageConfig(data_dir=repo.parent))
+        ingester = GitHubRepoIngester(config, writer)
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo, "a" * 40, None)
+        ):
+            result = await ingester.ingest(["o/r"])
+        assert result.errors == []
+        return {r.path: r.metadata for r in writer.upsert.call_args[0][0]}
+
+    @pytest.mark.parametrize("layout", LAYOUTS)
+    async def test_tags_and_key_files(self, tmp_path: Path, layout: str):
+        examples, never = self.LAYOUTS[layout]
+        vendor_of = dict(zip([p for e in examples for p in e] + never, self.VENDORS, strict=False))
+        assert len(vendor_of) == sum(map(len, examples)) + len(never)
+        repo = tmp_path / "repo"
+        for path, vendor in vendor_of.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            padding = "#" * 512_001 if path.endswith("large.py") else ""
+            (repo / path).write_text(f"import {vendor}\n{padding}")
+
+        records = await self._metadata(repo)
+        assert set(records) == {path for example in examples for path in example}
+        for example in examples:
+            for path in example:
+                tags = set(records[path]["capability_tags"])
+                assert tags & set(self.VENDORS) == {vendor_of[p] for p in example}
+                assert {p for p in records[path].get("key_files", []) if p in vendor_of} <= set(
+                    example
+                )
+
+    async def test_a_skipped_file_does_not_make_an_example_cloud(self, tmp_path: Path):
+        repo = tmp_path / "repo"
+        _lay_out(repo, ["solo/bot.py", "kit/server/bot.py", "kit/venv/stubs.py"])
+        (repo / "kit/venv/stubs.py").write_text("from pipecat.transports.daily import D\n")
+        (repo / "kit/generated.py").write_text("#" * 512_001)
+
+        records = await self._metadata(repo)
+        assert records["kit/server/bot.py"]["execution_mode"] == "local"
+        assert records["kit/server/bot.py"]["key_files"] == ["kit/server/bot.py"]
 
 
 # ---------------------------------------------------------------------------

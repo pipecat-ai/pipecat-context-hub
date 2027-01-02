@@ -17,6 +17,10 @@ from pipecat_context_hub.services.ingest.github_ingest import (
     _SKIP_DIRS,
     _discover_root_level_examples,
     _discover_under_examples,
+    _example_code_files,
+    _is_code_file,
+    _iter_code_files,
+    _iter_root_level_code_files,
 )
 from pipecat_context_hub.services.ingest.ingest_filters import (
     Unlisted,
@@ -168,20 +172,6 @@ def _make_tag(name: str, confidence: float, source: CapabilitySource) -> Capabil
     return CapabilityTag(name=name, confidence=confidence, source=source)
 
 
-def _scannable_py_files(
-    directory: Path, unlisted: Unlisted | None = None, *, recursive: bool = False
-) -> list[Path]:
-    """Python files under *directory* that are safe to read, in sorted order.
-
-    Non-regular entries (symlinks, FIFOs, devices) are skipped by ``is_plain_file``,
-    the shared discovery rule: a committed symlink can dangle (an absolute path that exists only on the author's machine,
-    which makes ``read_text`` raise and abort the whole refresh) or point outside
-    the clone. The same rule applies to the README and ``key_files`` listing.
-    """
-    found = walk(directory, unlisted) if recursive else list_dir(directory, unlisted)
-    return [p for p in found if p.match("*.py") and is_plain_file(p)]
-
-
 def _dedup_tags(tags: list[CapabilityTag]) -> list[CapabilityTag]:
     """Keep highest-confidence tag per name, prefer code > readme > directory."""
     source_priority: dict[str, int] = {"manual": 4, "code": 3, "readme": 2, "directory": 1}
@@ -269,9 +259,9 @@ def _extract_summary_from_readme(readme_text: str) -> str:
 
 
 def _is_key_file(path: Path) -> bool:
-    return (path.suffix == ".py" or path.name in ("README.md", "requirements.txt")) and (
-        is_plain_file(path)
-    )
+    if path.name in ("README.md", "requirements.txt"):  # Not indexed as code, but notable.
+        return is_plain_file(path)
+    return path.suffix == ".py" and _is_code_file(path)
 
 
 def _find_key_files(
@@ -367,7 +357,7 @@ class TaxonomyBuilder:
             if is_plain_dir(child):
                 entry = self._build_entry_for_foundational(child, repo=repo, commit_sha=commit_sha)
                 entries.append(entry)
-            elif child.suffix == ".py" and is_plain_file(child):
+            elif child.suffix == ".py" and _is_code_file(child):
                 entry = self._build_entry_for_foundational_file(
                     child, repo=repo, commit_sha=commit_sha
                 )
@@ -381,6 +371,7 @@ class TaxonomyBuilder:
         *,
         repo: str = "unknown",
         commit_sha: str | None = None,
+        beside_examples: bool = False,
     ) -> TaxonomyEntry:
         """Build a single TaxonomyEntry treating the repo root as the example.
 
@@ -388,12 +379,16 @@ class TaxonomyBuilder:
         ``src/``-layout packages).  The returned entry uses ``path="."`` so the
         ingester's taxonomy lookup succeeds when
         ``_discover_root_level_examples`` falls back to repo root.
+
+        With *beside_examples*, the entry is for the files directly in the root of a
+        repo whose folders are examples of their own, so only those give tags.
         """
         entry = self._build_entry_for_example(
             root,
             repo_root=root,
             repo=repo,
             commit_sha=commit_sha,
+            direct_only=beside_examples,
         )
         self._entries.append(entry)
         return entry
@@ -579,10 +574,7 @@ class TaxonomyBuilder:
             tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
-        # Scan Python files for code-level tags
-        for py_file in _scannable_py_files(example_dir, self._unlisted):
-            code = read_file(py_file, self._unlisted)
-            tags.extend(_infer_tags_from_code(code or ""))
+        tags.extend(self._infer_tags_from_files(_iter_code_files(example_dir, self._unlisted)))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -720,10 +712,8 @@ class TaxonomyBuilder:
             tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
-        # Scan Python files (including subdirectories) for code-level tags.
-        for py_file in _scannable_py_files(example_dir, self._unlisted, recursive=True):
-            code = read_file(py_file, self._unlisted)
-            tags.extend(_infer_tags_from_code(code or ""))
+        code_files = _example_code_files(example_dir, repo_root, self._unlisted)
+        tags.extend(self._infer_tags_from_files(code_files))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -741,6 +731,14 @@ class TaxonomyBuilder:
             indexed_at=datetime.now(UTC),
         )
 
+    def _infer_tags_from_files(self, code_files: list[Path]) -> list[CapabilityTag]:
+        """The tags of the Python files among *code_files*, those indexed of an example."""
+        tags: list[CapabilityTag] = []
+        for path in code_files:
+            if path.suffix == ".py":
+                tags.extend(_infer_tags_from_code(read_file(path, self._unlisted) or ""))
+        return tags
+
     def _read_group(self, folder: Path) -> _Group:
         readme_path = folder / "README.md"
         readme = read_file(readme_path, self._unlisted) if is_plain_file(readme_path) else None
@@ -755,6 +753,7 @@ class TaxonomyBuilder:
         repo: str,
         commit_sha: str | None,
         group: _Group | None = None,
+        direct_only: bool = False,
     ) -> TaxonomyEntry:
         """Build a TaxonomyEntry for an example in a repo without ``examples/``.
 
@@ -768,6 +767,7 @@ class TaxonomyBuilder:
             group: The root-level folder that holds this example and its siblings.
                 Its README stands in for a missing one.
                 That README gives no tags, because it describes the siblings as well.
+            direct_only: Only the files directly in *example_dir* are indexed as it.
         """
         rel_path = example_dir.relative_to(repo_root).as_posix()
         # The names of a group and its example both give tags. The root has only its own.
@@ -789,10 +789,11 @@ class TaxonomyBuilder:
         elif group is not None:
             readme_content, summary = group.readme_content, group.summary
 
-        # Scan Python files (including subdirectories) for code-level tags
-        for py_file in _scannable_py_files(example_dir, self._unlisted, recursive=True):
-            code = read_file(py_file, self._unlisted)
-            tags.extend(_infer_tags_from_code(code or ""))
+        if direct_only:
+            code_files = _iter_root_level_code_files(example_dir, self._unlisted)
+        else:
+            code_files = _example_code_files(example_dir, repo_root, self._unlisted)
+        tags.extend(self._infer_tags_from_files(code_files))
 
         return TaxonomyEntry(
             example_id=example_id,

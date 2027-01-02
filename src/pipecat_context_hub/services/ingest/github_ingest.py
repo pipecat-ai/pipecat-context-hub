@@ -582,6 +582,23 @@ def _iter_root_level_code_files(directory: Path, unlisted: Unlisted | None = Non
     return [p for p in list_dir(directory, unlisted) if _is_code_file(p)]
 
 
+def _example_code_files(
+    ex_dir: Path, repo_root: Path, unlisted: Unlisted | None = None
+) -> list[Path]:
+    """The files that are indexed as the example *ex_dir*.
+
+    The taxonomy infers the tags from the same files, so that a file that no search
+    can find does not decide the ``execution_mode`` of the example.
+    """
+    # The subdirectories of ``examples/`` are examples of their own.
+    if ex_dir == repo_root / "examples":
+        return _iter_root_level_code_files(ex_dir, unlisted)
+    # When the repo root IS the example, its top-level non-source dirs (tests/, docs/,
+    # .github/, …) would pollute example search.
+    skip_root_dirs = _ROOT_FALLBACK_SKIP_ROOT_DIRS if ex_dir == repo_root else frozenset()
+    return _iter_code_files(ex_dir, unlisted, skip_root_dirs=skip_root_dirs)
+
+
 # ---------------------------------------------------------------------------
 # Taxonomy + metadata enrichment
 # ---------------------------------------------------------------------------
@@ -968,7 +985,6 @@ class GitHubRepoIngester:
             api_source=False,
         )
 
-        is_root_fallback = repo_path in example_dirs
         duplicate_files_skipped = 0
 
         for ex_dir in example_dirs:
@@ -983,23 +999,7 @@ class GitHubRepoIngester:
                     repo_slug,
                 )
 
-            # When the repo root IS the example, skip top-level non-source
-            # dirs (tests/, docs/, .github/, …) to avoid polluting example
-            # search.  Only the first path component is checked so nested
-            # modules like src/pkg/config/ are still indexed.
-            #
-            # When examples/ itself is in the list (flat-file layout),
-            # only index direct children to avoid re-processing subdirectory
-            # examples that are already handled as separate entries.
-            examples_subdir = repo_path / "examples"
-            if ex_dir == examples_subdir:
-                code_files = _iter_root_level_code_files(ex_dir, unlisted)
-            elif is_root_fallback and ex_dir == repo_path:
-                code_files = _iter_code_files(
-                    ex_dir, unlisted, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS
-                )
-            else:
-                code_files = _iter_code_files(ex_dir, unlisted)
+            code_files = _example_code_files(ex_dir, repo_path, unlisted)
 
             # Process shallower paths first: when byte-identical content is
             # later found at a deeper path (e.g. a registry component also
@@ -1105,6 +1105,7 @@ class GitHubRepoIngester:
                     repo_path,
                     repo=repo_slug,
                     commit_sha=commit_sha,
+                    beside_examples=True,
                 )
             root_taxonomy = taxonomy_lookup.get(".")
 
