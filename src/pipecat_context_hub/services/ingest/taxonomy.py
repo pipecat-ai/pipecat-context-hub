@@ -10,17 +10,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Literal
 
 from pipecat_context_hub.services.ingest.github_ingest import (
-    _SKIP_DIRS,
     _discover_root_level_examples,
     _discover_under_examples,
-    _example_code_files,
+    _example_files,
+    _holds_examples,
     _is_code_file,
-    _iter_code_files,
-    _iter_root_level_code_files,
 )
 from pipecat_context_hub.services.ingest.ingest_filters import (
     Unlisted,
@@ -28,7 +26,6 @@ from pipecat_context_hub.services.ingest.ingest_filters import (
     is_plain_file,
     list_dir,
     read_file,
-    walk,
 )
 from pipecat_context_hub.shared.types import CapabilityTag, TaxonomyEntry
 
@@ -264,32 +261,25 @@ def _is_key_file(path: Path) -> bool:
     return path.suffix == ".py" and _is_code_file(path)
 
 
-def _find_key_files(
-    example_dir: Path, path: str, unlisted: Unlisted | None = None, *, nested: bool = True
-) -> list[str]:
-    """The notable files of an example, as POSIX paths from the repo root.
+def _find_key_files(files: list[Path], example_dir: Path, repo_root: Path) -> list[str]:
+    """The notable ones of the *files* of an example, as POSIX paths from the repo root.
 
-    *path* is that of *example_dir*, as the entry of the example gives it.
-
-    These are the files directly in it. If no Python file is among them and *nested*
-    is set, those in its subfolders follow, the shallowest first. Hidden subfolders
-    count only if the other ones hold no Python file.
+    These are the files directly in *example_dir*. If no Python file is among them, those
+    in its subfolders follow, the shallowest first; of the repo root, never. Hidden
+    subfolders count only if the other ones hold no Python file.
     """
-    direct = [p for p in list_dir(example_dir, unlisted) if _is_key_file(p)]
-    if not nested or any(p.suffix == ".py" for p in direct):
-        # Windows sorts paths without case, and an index must not depend on that.
-        return [(PurePosixPath(path) / n).as_posix() for n in sorted(p.name for p in direct)]
-
-    found = [
-        p.relative_to(example_dir)
-        for p in walk(example_dir, unlisted, skip=lambda entered: entered.name in _SKIP_DIRS)
-        if _is_key_file(p)
-    ]
-    visible = [p for p in found if not any(part.startswith(".") for part in p.parts)]
-    if any(p.suffix == ".py" for p in visible):
-        found = visible
+    # As POSIX: Windows sorts paths without case, and an index must not depend on that.
+    found = [p.relative_to(example_dir) for p in files if _is_key_file(p)]
     found.sort(key=lambda p: (len(p.parts), p.as_posix()))
-    return [(PurePosixPath(path) / p).as_posix() for p in found[:_MAX_NESTED_KEY_FILES]]
+    direct = [p for p in found if len(p.parts) == 1]
+    if example_dir == repo_root or any(p.suffix == ".py" for p in direct):
+        found = direct
+    else:
+        visible = [p for p in found if not any(part.startswith(".") for part in p.parts)]
+        if any(p.suffix == ".py" for p in visible):
+            found = visible
+        found = found[:_MAX_NESTED_KEY_FILES]
+    return [(example_dir / p).relative_to(repo_root).as_posix() for p in found]
 
 
 def _example_id(path: str) -> str:
@@ -376,7 +366,6 @@ class TaxonomyBuilder:
         *,
         repo: str = "unknown",
         commit_sha: str | None = None,
-        beside_examples: bool = False,
     ) -> TaxonomyEntry:
         """Build a single TaxonomyEntry treating the repo root as the example.
 
@@ -385,15 +374,14 @@ class TaxonomyBuilder:
         ingester's taxonomy lookup succeeds when
         ``_discover_root_level_examples`` falls back to repo root.
 
-        With *beside_examples*, the entry is for the files directly in the root of a
-        repo whose folders are examples of their own, so only those give tags.
+        If folders of the repo are examples of their own, the entry is for the files
+        directly in the root, so only those give tags.
         """
         entry = self._build_entry_for_example(
             root,
             repo_root=root,
             repo=repo,
             commit_sha=commit_sha,
-            direct_only=beside_examples,
         )
         self._entries.append(entry)
         return entry
@@ -579,7 +567,9 @@ class TaxonomyBuilder:
             tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
-        tags.extend(self._infer_tags_from_files(_iter_code_files(example_dir, self._unlisted)))
+        repo_root = example_dir.parents[2]
+        files = _example_files(example_dir, repo_root, self._unlisted)
+        tags.extend(self._infer_tags_from_files(files))
 
         return TaxonomyEntry(
             example_id=example_id,
@@ -587,7 +577,7 @@ class TaxonomyBuilder:
             path=rel_path,
             foundational_class=foundational_class,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(example_dir, rel_path, self._unlisted),
+            key_files=_find_key_files(files, example_dir, repo_root),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,
@@ -713,11 +703,13 @@ class TaxonomyBuilder:
         if is_plain_file(readme_path):
             readme_content = read_file(readme_path, self._unlisted)
         if readme_content is not None:
-            tags.extend(_infer_tags_from_readme(readme_content))
+            # One that describes other examples as well gives no tags.
+            if not _holds_examples(example_dir, repo_root, self._unlisted):
+                tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
 
-        code_files = _example_code_files(example_dir, repo_root, self._unlisted)
-        tags.extend(self._infer_tags_from_files(code_files))
+        files = _example_files(example_dir, repo_root, self._unlisted)
+        tags.extend(self._infer_tags_from_files(files))
 
         return TaxonomyEntry(
             example_id=_example_id(rel_path),
@@ -725,21 +717,18 @@ class TaxonomyBuilder:
             path=rel_path,
             foundational_class=None,
             capabilities=_dedup_tags(tags),
-            # The subfolders of ``examples/`` are examples of their own.
-            key_files=_find_key_files(
-                example_dir, rel_path, self._unlisted, nested=rel_path != "examples"
-            ),
+            key_files=_find_key_files(files, example_dir, repo_root),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,
             indexed_at=datetime.now(UTC),
         )
 
-    def _infer_tags_from_files(self, code_files: list[Path]) -> list[CapabilityTag]:
-        """The tags of the Python files among *code_files*, those indexed of an example."""
+    def _infer_tags_from_files(self, files: list[Path]) -> list[CapabilityTag]:
+        """The tags of the Python files that are indexed among the *files* of an example."""
         tags: list[CapabilityTag] = []
-        for path in code_files:
-            if path.suffix == ".py":
+        for path in files:
+            if path.suffix == ".py" and _is_code_file(path):
                 tags.extend(_infer_tags_from_code(read_file(path, self._unlisted) or ""))
         return tags
 
@@ -757,21 +746,18 @@ class TaxonomyBuilder:
         repo: str,
         commit_sha: str | None,
         group: _Group | None = None,
-        direct_only: bool = False,
     ) -> TaxonomyEntry:
         """Build a TaxonomyEntry for an example in a repo without ``examples/``.
 
         ``path`` is relative to *repo_root*, as in ``_build_entry_for_topic_example``.
 
         Args:
-            example_dir: The example directory to scan, or *repo_root* itself. Of that,
-                only the files directly in it are key files.
+            example_dir: The example directory to scan, or *repo_root* itself.
             repo: GitHub repo slug.
             commit_sha: Optional commit SHA for provenance.
             group: The root-level folder that holds this example and its siblings.
                 Its README stands in for a missing one.
                 That README gives no tags, because it describes the siblings as well.
-            direct_only: Only the files directly in *example_dir* are indexed as it.
         """
         rel_path = example_dir.relative_to(repo_root).as_posix()
         # The names of a group and its example both give tags. The root has only its own.
@@ -786,16 +772,15 @@ class TaxonomyBuilder:
         if is_plain_file(readme_path):
             readme_content = read_file(readme_path, self._unlisted)
         if readme_content is not None:
-            tags.extend(_infer_tags_from_readme(readme_content))
+            # One that describes other examples as well gives no tags.
+            if not _holds_examples(example_dir, repo_root, self._unlisted):
+                tags.extend(_infer_tags_from_readme(readme_content))
             summary = _extract_summary_from_readme(readme_content)
         elif group is not None:
             readme_content, summary = group.readme_content, group.summary
 
-        if direct_only:
-            code_files = _iter_root_level_code_files(example_dir, self._unlisted)
-        else:
-            code_files = _example_code_files(example_dir, repo_root, self._unlisted)
-        tags.extend(self._infer_tags_from_files(code_files))
+        files = _example_files(example_dir, repo_root, self._unlisted)
+        tags.extend(self._infer_tags_from_files(files))
 
         return TaxonomyEntry(
             example_id=_example_id(rel_path),
@@ -803,9 +788,7 @@ class TaxonomyBuilder:
             path=rel_path,
             foundational_class=None,
             capabilities=_dedup_tags(tags),
-            key_files=_find_key_files(
-                example_dir, rel_path, self._unlisted, nested=example_dir != repo_root
-            ),
+            key_files=_find_key_files(files, example_dir, repo_root),
             summary=summary,
             readme_content=readme_content,
             commit_sha=commit_sha,

@@ -15,18 +15,16 @@ import pytest
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
 from pipecat_context_hub.services.ingest.github_ingest import (
-    _ROOT_FALLBACK_SKIP_ROOT_DIRS,
     CloneResult,
     GitHubRepoIngester,
     TagNotFoundError,
     _cut_code,
     _discover_root_level_examples,
+    _example_code_files,
     _find_example_dirs,
     _force_rmtree,
     _infer_domain,
     _is_valid_clone,
-    _iter_code_files,
-    _iter_root_level_code_files,
     _make_chunk_id,
     _resolve_origin_head_commit,
     repo_ref_is_tainted,
@@ -691,11 +689,11 @@ class TestFindExampleDirs:
 
 
 # ---------------------------------------------------------------------------
-# _iter_code_files tests
+# _example_code_files tests
 # ---------------------------------------------------------------------------
 
 
-class TestIterCodeFiles:
+class TestExampleCodeFiles:
     """Tests for code file iteration."""
 
     def test_finds_python_files(self, tmp_path: Path):
@@ -703,7 +701,7 @@ class TestIterCodeFiles:
         (tmp_path / "config.yaml").write_text("key: val")
         (tmp_path / "readme.md").write_text("# Hi")  # not a code extension
 
-        result = _iter_code_files(tmp_path)
+        result = _example_code_files(tmp_path, tmp_path)
         extensions = {p.suffix for p in result}
         assert ".py" in extensions
         assert ".yaml" in extensions
@@ -714,14 +712,14 @@ class TestIterCodeFiles:
         cache.mkdir()
         (cache / "mod.cpython-312.pyc").write_text("...")
 
-        result = _iter_code_files(tmp_path)
+        result = _example_code_files(tmp_path, tmp_path)
         assert len(result) == 0
 
     def test_skips_large_files(self, tmp_path: Path):
         big = tmp_path / "big.py"
         big.write_text("x" * 600_000)
 
-        result = _iter_code_files(tmp_path)
+        result = _example_code_files(tmp_path, tmp_path)
         assert len(result) == 0
 
     def test_skips_storybook_files(self, tmp_path: Path):
@@ -736,7 +734,7 @@ class TestIterCodeFiles:
         )
         (tmp_path / "index.stories.ts").write_text("export const meta = {};")
 
-        result = _iter_code_files(tmp_path)
+        result = _example_code_files(tmp_path, tmp_path)
         names = {p.name for p in result}
         assert "button.tsx" in names
         assert "button.stories.tsx" not in names
@@ -750,8 +748,8 @@ class TestIterCodeFiles:
 
         assert _find_example_dirs(tmp_path) == [tmp_path]
 
-    def test_skip_root_dirs_excludes_top_level_tests_and_docs(self, tmp_path: Path):
-        """With skip_root_dirs, top-level tests/ and docs/ are excluded."""
+    def test_repo_root_excludes_top_level_tests_and_docs(self, tmp_path: Path):
+        """If the repo root is the example, top-level tests/ and docs/ are excluded."""
         (tmp_path / "src" / "pkg").mkdir(parents=True)
         (tmp_path / "src" / "pkg" / "server.py").write_text("pass")
         (tmp_path / "tests").mkdir()
@@ -761,33 +759,33 @@ class TestIterCodeFiles:
         (tmp_path / ".github" / "workflows").mkdir(parents=True)
         (tmp_path / ".github" / "workflows" / "ci.yml").write_text("on: push")
 
-        result = _iter_code_files(tmp_path, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS)
+        result = _example_code_files(tmp_path, tmp_path)
         paths = {p.relative_to(tmp_path).as_posix() for p in result}
         assert "src/pkg/server.py" in paths
         assert "tests/test_server.py" not in paths
         assert "docs/conf.py" not in paths
         assert ".github/workflows/ci.yml" not in paths
 
-    def test_skip_root_dirs_keeps_src_and_lib(self, tmp_path: Path):
+    def test_repo_root_keeps_src_and_lib(self, tmp_path: Path):
         """Root fallback intentionally keeps src/ and lib/ (source code)."""
         (tmp_path / "src").mkdir()
         (tmp_path / "src" / "mod.py").write_text("pass")
         (tmp_path / "lib").mkdir()
         (tmp_path / "lib" / "util.py").write_text("pass")
 
-        result = _iter_code_files(tmp_path, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS)
+        result = _example_code_files(tmp_path, tmp_path)
         names = {p.name for p in result}
         assert "mod.py" in names
         assert "util.py" in names
 
-    def test_skip_root_dirs_keeps_nested_config_module(self, tmp_path: Path):
+    def test_repo_root_keeps_nested_config_module(self, tmp_path: Path):
         """Nested config/ module is NOT excluded — only top-level config/ is."""
         (tmp_path / "src" / "pkg" / "config").mkdir(parents=True)
         (tmp_path / "src" / "pkg" / "config" / "settings.py").write_text("DB='postgres'")
         (tmp_path / "config").mkdir()
         (tmp_path / "config" / "deploy.yaml").write_text("env: prod")
 
-        result = _iter_code_files(tmp_path, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS)
+        result = _example_code_files(tmp_path, tmp_path)
         paths = {p.relative_to(tmp_path).as_posix() for p in result}
         assert "src/pkg/config/settings.py" in paths
         assert "config/deploy.yaml" not in paths
@@ -1900,6 +1898,47 @@ class TestTaxonomyReadsWhatIsIndexed:
                     example
                 )
 
+    # The README that says "LiveKit", a file of the example beside it, and what else there is:
+    # does that file take the tag? The README is its readme_content in any case.
+    READMES: dict[str, tuple[str, str, list[str], bool]] = {
+        "repo root": ("README.md", "src/bot.py", [], True),
+        "root beside examples": ("README.md", "main.py", ["kit/bot.py"], False),
+        "root beside a group": ("README.md", "main.py", ["solo/a.py", "kit/one/bot.py"], False),
+        "folder": ("kit/README.md", "kit/bot.py", [], True),
+        "project in parts": ("kit/README.md", "kit/server/bot.py", ["solo/bot.py"], True),
+        "group": ("kit/README.md", "kit/one/bot.py", ["solo/bot.py"], False),
+        "child of a group": ("kit/one/README.md", "kit/one/bot.py", ["solo/bot.py"], True),
+        "only files in examples": ("examples/README.md", "examples/bot.py", [], True),
+        "files in examples beside examples": (
+            "examples/README.md",
+            "examples/bot.py",
+            ["examples/voice/a/bot.py"],
+            False,
+        ),
+        "topic example": ("examples/voice/a/README.md", "examples/voice/a/bot.py", [], True),
+        "foundational folder": (
+            "examples/foundational/01-a/README.md",
+            "examples/foundational/01-a/bot.py",
+            ["examples/voice/bot.py"],
+            True,
+        ),
+    }
+
+    @pytest.mark.parametrize("layout", READMES)
+    async def test_a_readme_gives_tags_only_if_it_describes_one_example(
+        self, tmp_path: Path, layout: str
+    ):
+        """Frozen from pipecat-examples: its README made the pyproject.toml in the root "cloud"."""
+        readme, path, others, gives_tags = self.READMES[layout]
+        repo = tmp_path / "repo"
+        _lay_out(repo, [readme, path, *others])
+        (repo / readme).write_text("# Bots\n\nThey run on LiveKit.\n")
+
+        metadata = (await self._metadata(repo))[path]
+        assert ("livekit" in metadata.get("capability_tags", [])) is gives_tags
+        assert metadata["execution_mode"] == ("cloud" if gives_tags else "local")
+        assert metadata["readme_content"].startswith("# Bots")
+
     @pytest.mark.parametrize("first", ["a.yaml", "a.json", "a.ts"])
     async def test_an_equal_file_with_another_suffix_is_no_copy(self, tmp_path: Path, first: str):
         """The Python file was dropped as a copy, and made the example "cloud" all the same."""
@@ -1922,51 +1961,6 @@ class TestTaxonomyReadsWhatIsIndexed:
         records = await self._metadata(repo)
         assert records["kit/server/bot.py"]["execution_mode"] == "local"
         assert records["kit/server/bot.py"]["key_files"] == ["kit/server/bot.py"]
-
-
-# ---------------------------------------------------------------------------
-# _iter_root_level_code_files tests
-# ---------------------------------------------------------------------------
-
-
-class TestIterRootLevelCodeFiles:
-    """Tests for _iter_root_level_code_files (non-recursive)."""
-
-    def test_finds_root_level_code_files(self, tmp_path: Path):
-        """Returns code files directly in the directory."""
-        (tmp_path / "app.py").write_text("pass")
-        (tmp_path / "config.yaml").write_text("key: val")
-        (tmp_path / "README.md").write_text("# Hi")
-
-        result = _iter_root_level_code_files(tmp_path)
-        names = {p.name for p in result}
-        assert "app.py" in names
-        assert "config.yaml" in names
-        assert "README.md" not in names
-
-    def test_does_not_recurse(self, tmp_path: Path):
-        """Does NOT return files in subdirectories."""
-        sub = tmp_path / "subdir"
-        sub.mkdir()
-        (sub / "nested.py").write_text("pass")
-        (tmp_path / "root.py").write_text("pass")
-
-        result = _iter_root_level_code_files(tmp_path)
-        names = {p.name for p in result}
-        assert "root.py" in names
-        assert "nested.py" not in names
-
-    def test_skips_large_files(self, tmp_path: Path):
-        """Skips files exceeding the size limit."""
-        big = tmp_path / "big.py"
-        big.write_text("x" * 600_000)
-
-        result = _iter_root_level_code_files(tmp_path)
-        assert len(result) == 0
-
-    def test_empty_dir(self, tmp_path: Path):
-        result = _iter_root_level_code_files(tmp_path)
-        assert result == []
 
 
 # ---------------------------------------------------------------------------
@@ -2293,7 +2287,7 @@ class TestSymlinkedExampleDirs:
 
         assert _find_example_dirs(repo) == []
 
-    def test_iter_code_files_skips_links_before_stat(self, tmp_path: Path):
+    def test_example_code_files_skips_links_before_stat(self, tmp_path: Path):
         """A link into an untraversable directory must not abort the walk."""
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             pytest.skip("root can traverse any directory")
@@ -2306,7 +2300,6 @@ class TestSymlinkedExampleDirs:
         (ex / "linked.py").symlink_to(locked / "t.py")
         locked.chmod(0o000)
         try:
-            assert [p.name for p in _iter_code_files(ex)] == ["bot.py"]
-            assert [p.name for p in _iter_root_level_code_files(ex)] == ["bot.py"]
+            assert [p.name for p in _example_code_files(ex, tmp_path)] == ["bot.py"]
         finally:
             locked.chmod(0o700)

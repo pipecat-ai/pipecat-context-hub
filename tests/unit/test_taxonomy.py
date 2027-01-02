@@ -10,12 +10,13 @@ from unittest.mock import patch
 import pytest
 
 from pipecat_context_hub.services.ingest import taxonomy
+from pipecat_context_hub.services.ingest.github_ingest import _example_files
 from pipecat_context_hub.services.ingest.ingest_filters import read_file
 from pipecat_context_hub.services.ingest.taxonomy import (
-    _find_key_files,
     TaxonomyBuilder,
     _dedup_tags,
     _extract_summary_from_readme,
+    _find_key_files,
     _infer_tags_from_code,
     _infer_tags_from_directory_name,
     _infer_tags_from_readme,
@@ -1271,13 +1272,18 @@ class TestKeyFiles:
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text("x = 1\n")
 
+    @staticmethod
+    def _key_files(root: Path, example: str) -> list[str]:
+        files = _example_files(root / example, root)
+        return _find_key_files(files, root / example, root)
+
     def test_direct_python_files_are_enough(self, tmp_path: Path):
-        self._lay_out(tmp_path, "b.py", "README.md", "a.py", "app.ts", "sub/c.py")
-        assert _find_key_files(tmp_path, "x/ex") == ["x/ex/README.md", "x/ex/a.py", "x/ex/b.py"]
+        self._lay_out(tmp_path / "x/ex", "b.py", "README.md", "a.py", "app.ts", "sub/c.py")
+        assert self._key_files(tmp_path, "x/ex") == ["x/ex/README.md", "x/ex/a.py", "x/ex/b.py"]
 
     def test_nested_files_the_shallowest_first(self, tmp_path: Path):
         self._lay_out(
-            tmp_path,
+            tmp_path / "ex",
             "README.md",
             "a/deep/z.py",
             "server/bot.py",
@@ -1288,21 +1294,21 @@ class TestKeyFiles:
             ".claude/h.py",
             "server/venv/v.py",
         )
-        assert _find_key_files(tmp_path, ".") == [
-            "README.md",
-            "client/README.md",
-            "server/bot.py",
-            "server/requirements.txt",
-            "a/deep/z.py",
+        assert self._key_files(tmp_path, "ex") == [
+            "ex/README.md",
+            "ex/client/README.md",
+            "ex/server/bot.py",
+            "ex/server/requirements.txt",
+            "ex/a/deep/z.py",
         ]
 
     def test_at_most_twenty(self, tmp_path: Path):
-        self._lay_out(tmp_path, *(f"a/{i:02}.py" for i in range(30)), "z.txt", "z/0.py")
-        assert _find_key_files(tmp_path, "ex") == [f"ex/a/{i:02}.py" for i in range(20)]
+        self._lay_out(tmp_path / "ex", *(f"a/{i:02}.py" for i in range(30)), "z.txt", "z/0.py")
+        assert self._key_files(tmp_path, "ex") == [f"ex/a/{i:02}.py" for i in range(20)]
 
     def test_hidden_files_if_no_other_folder_has_python(self, tmp_path: Path):
-        self._lay_out(tmp_path, "README.md", "web/app.ts", ".claude/server/bot.py")
-        assert _find_key_files(tmp_path, ".") == ["README.md", ".claude/server/bot.py"]
+        self._lay_out(tmp_path / "ex", "README.md", "web/app.ts", ".claude/server/bot.py")
+        assert self._key_files(tmp_path, "ex") == ["ex/README.md", "ex/.claude/server/bot.py"]
 
     def test_the_examples_folder_lists_no_files_of_the_examples_in_it(self, tmp_path: Path):
         self._lay_out(tmp_path, "examples/compose.yaml", "examples/README.md", "examples/a/bot.py")

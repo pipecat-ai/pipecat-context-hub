@@ -459,7 +459,7 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
 
     When no directory has a code file directly in it (e.g. single-project repos
     where all code lives under ``src/``), falls back to returning the repo
-    root itself so that ``_iter_code_files`` can recurse into it. Nested code
+    root itself, whose files ``_example_files`` finds at any depth. Nested code
     must not prevent that: the root covers it already, and ``src/`` with it.
     """
     direct: set[Path] = set()
@@ -482,7 +482,7 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
         if child in direct:
             result.append(child)
             continue
-        code_files = _iter_code_files(child, unlisted)
+        code_files = _example_code_files(child, repo_root, unlisted)
         if any(f.suffix in _SOURCE_EXTENSIONS for f in code_files):
             result.extend(_split_group(child, code_files, unlisted))
     return result
@@ -539,65 +539,44 @@ def _is_code_file(path: Path) -> bool:
     )
 
 
-def _iter_code_files(
-    directory: Path,
-    unlisted: Unlisted | None = None,
-    *,
-    skip_root_dirs: frozenset[str] = frozenset(),
-) -> list[Path]:
-    """Return all code files under *directory*, respecting skip/size rules.
+def _holds_examples(ex_dir: Path, repo_root: Path, unlisted: Unlisted | None = None) -> bool:
+    """True if folders in the example *ex_dir* are examples of their own.
 
-    Args:
-        directory: Root directory to scan recursively.
-        skip_root_dirs: Extra directory names to exclude, checked only against
-            the **first** path component relative to *directory*.  This avoids
-            excluding nested modules that share a name with a top-level
-            non-source directory (e.g. ``src/pkg/config/`` is kept even when
-            top-level ``config/`` is excluded).  ``_SKIP_DIRS`` is always
-            checked at all depths.
+    Only the repo root and ``examples/`` can hold others. What is directly in such a
+    folder is then an example beside them, and its README describes them too.
     """
+    if ex_dir not in (repo_root, repo_root / "examples"):
+        return False
+    return any(d != ex_dir for d in _find_example_dirs(repo_root, unlisted))
+
+
+def _example_files(ex_dir: Path, repo_root: Path, unlisted: Unlisted | None = None) -> list[Path]:
+    """Everything in *ex_dir* that belongs to it as an example, and to no other example.
+
+    The one rule for what is in an example. Its chunks, its tags and its ``key_files`` all
+    come from this list, so that a file that no search can find decides none of them.
+    """
+    # Every folder in ``examples/`` is an example or a topic.
+    if ex_dir == repo_root / "examples" or _holds_examples(ex_dir, repo_root, unlisted):
+        return list_dir(ex_dir, unlisted)
+    # When the repo root IS the example, its top-level non-source dirs (tests/, docs/,
+    # .github/, …) would pollute example search.
+    skip_at_top = _ROOT_FALLBACK_SKIP_ROOT_DIRS if ex_dir == repo_root else frozenset()
 
     def skip(entered: Path) -> bool:
-        at_top = entered.parent == directory
-        return entered.name in _SKIP_DIRS or (at_top and entered.name in skip_root_dirs)
+        return entered.name in _SKIP_DIRS or (
+            entered.parent == ex_dir and entered.name in skip_at_top
+        )
 
-    files: list[Path] = []
-    for p in walk(directory, unlisted, skip=skip):
-        if any(part in _SKIP_DIRS for part in p.parts):
-            continue
-        if skip_root_dirs:
-            first_component = p.relative_to(directory).parts[0]
-            if first_component in skip_root_dirs:
-                continue
-        if _is_code_file(p):
-            files.append(p)
-    return files
-
-
-def _iter_root_level_code_files(directory: Path, unlisted: Unlisted | None = None) -> list[Path]:
-    """Return code files directly in *directory* (non-recursive).
-
-    Captures entry-point files (e.g. ``sidekick.py``, config YAMLs) that
-    sit at the repo root alongside subdirectory examples.
-    """
-    return [p for p in list_dir(directory, unlisted) if _is_code_file(p)]
+    found = walk(ex_dir, unlisted, skip=skip)
+    return [p for p in found if _SKIP_DIRS.isdisjoint(p.parts)]
 
 
 def _example_code_files(
     ex_dir: Path, repo_root: Path, unlisted: Unlisted | None = None
 ) -> list[Path]:
-    """The files that are indexed as the example *ex_dir*.
-
-    The taxonomy infers the tags from the same files, so that a file that no search
-    can find does not decide the ``execution_mode`` of the example.
-    """
-    # The subdirectories of ``examples/`` are examples of their own.
-    if ex_dir == repo_root / "examples":
-        return _iter_root_level_code_files(ex_dir, unlisted)
-    # When the repo root IS the example, its top-level non-source dirs (tests/, docs/,
-    # .github/, …) would pollute example search.
-    skip_root_dirs = _ROOT_FALLBACK_SKIP_ROOT_DIRS if ex_dir == repo_root else frozenset()
-    return _iter_code_files(ex_dir, unlisted, skip_root_dirs=skip_root_dirs)
+    """The files that are indexed as the example *ex_dir*."""
+    return [p for p in _example_files(ex_dir, repo_root, unlisted) if _is_code_file(p)]
 
 
 # ---------------------------------------------------------------------------
@@ -961,11 +940,11 @@ class GitHubRepoIngester:
         if not example_dirs:
             logger.warning("No example directories found in %s", repo_slug)
 
-        # When the root fallback is active (repo_path IS an example dir),
-        # the taxonomy lookup key is "." but build_from_directory never
-        # produces that key.  Synthesize it so chunks get full enrichment
-        # (execution_mode, capability_tags, key_files).
-        if repo_path in example_dirs and "." not in taxonomy_lookup:
+        # Without a real examples/ directory (absent, or a symlink/junction, which is
+        # refused), files of the repo root are indexed: as the one example, or beside the
+        # examples in its folders. The builder leaves that entry to its caller.
+        is_layout_b = not is_plain_dir(repo_path / "examples")
+        if is_layout_b:
             from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 
             root_builder = TaxonomyBuilder(unlisted)
@@ -1088,31 +1067,15 @@ class GitHubRepoIngester:
                 repo_slug,
             )
 
-        # For Layout B repos (no real examples/ directory: absent, or a symlink/
-        # junction, which is refused) where subdirectory examples
-        # were found, also capture root-level code files (e.g. entry-point
-        # scripts like sidekick.py) that would otherwise be missed.
-        examples_dir = repo_path / "examples"
-        is_layout_b = not is_plain_dir(examples_dir)
+        # For Layout B repos where subdirectory examples were found, also capture
+        # root-level code files (e.g. entry-point scripts like sidekick.py) that would
+        # otherwise be missed.
         has_subdir_examples = any(d != repo_path for d in example_dirs)
         if is_layout_b and has_subdir_examples:
-            # Ensure a repo-root taxonomy entry exists so root-level files
-            # inherit execution_mode / capability_tags (file-level keys like
-            # "sidekick.py" almost never appear in the taxonomy).
-            if "." not in taxonomy_lookup:
-                from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
-
-                root_builder = TaxonomyBuilder(unlisted)
-                taxonomy_lookup["."] = root_builder.build_entry_for_repo_root(
-                    repo_path,
-                    repo=repo_slug,
-                    commit_sha=commit_sha,
-                    beside_examples=True,
-                )
+            # File-level keys like "sidekick.py" almost never appear in the taxonomy.
             root_taxonomy = taxonomy_lookup.get(".")
 
-            root_files = _iter_root_level_code_files(repo_path, unlisted)
-            for code_file in root_files:
+            for code_file in _example_code_files(repo_path, repo_path, unlisted):
                 if code_file.is_symlink():
                     continue
                 try:
