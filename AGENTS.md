@@ -31,6 +31,8 @@ uv run pipecat-context-hub audit gist <dir> [--yes] [--allow-empty]  # secret (u
 just catalog-regen                                  # regenerate .env.example / docs from data/repo_catalog.toml (--check, --bump-verified)
 just catalog-health                                 # network: flag private/missing/archived/renamed catalog repos (weekly in catalog-health.yml)
 just catalog-curate                                 # network, report-only: per-repo stats + code-search vendor candidates (needs a GitHub token)
+uv run --extra postgres rehearsal/rehearse.py up    # several hubs behind HAProxy on this machine (rehearsal/README.md)
+uv run --extra postgres rehearsal/rehearse.py check # test them, from a second terminal
 ```
 
 Exit codes: `catalog-health` 0 all ok, 1 a private/missing/archived/renamed
@@ -300,6 +302,8 @@ scripts/                      # Not packaged; scripts run by `just` recipes and 
 ├── check_repo_catalog.py     # `just catalog-health` / catalog-health.yml: weekly existence check of catalog repos
 ├── curate_repo_catalog.py    # `just catalog-curate`: report-only curation (file counts, code-search vendor candidates)
 └── catalog_script_common.py  # shared by both: catalog loading, GitHub headers, validated_body (the one response validator)
+
+rehearsal/                    # Not packaged; several hubs on one machine behind HAProxy (haproxy.cfg, versions.map), started and tested by rehearse.py
 
 .claude/skills/context-hub-session-audit/SKILL.md   # agent front end for `audit`: share-or-discard flow, organizer judgment rubric
 
