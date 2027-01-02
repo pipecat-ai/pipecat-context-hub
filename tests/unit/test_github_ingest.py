@@ -7,13 +7,14 @@ import os
 import stat
 import sys
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
+from pipecat_context_hub.services.ingest import github_ingest
 from pipecat_context_hub.services.ingest.github_ingest import (
     CloneResult,
     GitHubRepoIngester,
@@ -1776,6 +1777,31 @@ class TestRootLevelLayouts:
         assert [e.path for e in entries] == [path for path in expected if path != "."]
         assert len({e.example_id for e in entries}) == len(entries)
         assert_no_example_dir_missed(tmp_path)
+
+    def test_folders_that_differ_only_in_case_on_windows(self, monkeypatch: pytest.MonkeyPatch):
+        """``kit`` has direct code, and equals ``Kit`` as a Windows path. ``Kit`` is a group."""
+        root = PureWindowsPath("C:/clone")
+        files = [root / p for p in ("kit/bot.py", "Kit/inbound/bot.py", "Kit/outbound/bot.py")]
+
+        def below(folder: PureWindowsPath) -> list[PureWindowsPath]:
+            return [f for f in files if f.parts[: len(folder.parts)] == folder.parts]
+
+        def list_dir(folder: PureWindowsPath, unlisted: object = None) -> list[PureWindowsPath]:
+            names = dict.fromkeys(f.parts[len(folder.parts)] for f in below(folder))
+            return [folder / name for name in names]
+
+        monkeypatch.setattr(github_ingest, "list_dir", list_dir)
+        monkeypatch.setattr(github_ingest, "walk", lambda folder, *_, **__: below(folder))
+        monkeypatch.setattr(github_ingest, "is_plain_dir", lambda p: not p.suffix)
+        monkeypatch.setattr(github_ingest, "is_plain_file", lambda p: str(p) in map(str, files))
+        monkeypatch.setattr(github_ingest, "_is_code_file", lambda p: p.suffix == ".py")
+
+        found = _discover_root_level_examples(root)  # type: ignore[arg-type]
+        assert [d.relative_to(root).as_posix() for d in found] == [
+            "kit",
+            "Kit/inbound",
+            "Kit/outbound",
+        ]
 
     @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
     def test_a_symlinked_part_does_not_count(self, tmp_path: Path):

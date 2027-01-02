@@ -462,7 +462,8 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
     root itself, whose files ``_example_files`` finds at any depth. Nested code
     must not prevent that: the root covers it already, and ``src/`` with it.
     """
-    direct: set[Path] = set()
+    # By name: on Windows, ``Path("Kit") == Path("kit")``, and a folder can hold both.
+    direct: set[str] = set()
     candidates: list[Path] = []
     for child in list_dir(repo_root, unlisted):
         if not is_plain_dir(child):
@@ -471,7 +472,7 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
             continue
         candidates.append(child)
         if any(_is_code_file(f) for f in list_dir(child, unlisted)):
-            direct.add(child)
+            direct.add(child.name)
 
     # Fallback: treat the whole repo as a single example (e.g. src/-layout packages).
     if not direct:
@@ -479,7 +480,7 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
 
     result: list[Path] = []
     for child in candidates:
-        if child in direct:
+        if child.name in direct:
             result.append(child)
             continue
         code_files = _example_code_files(child, repo_root, unlisted)
