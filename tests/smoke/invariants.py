@@ -107,7 +107,7 @@ def assert_every_discovered_dir_has_taxonomy_entry(
     """Each dir returned by discovery must have a matching taxonomy entry.
 
     This is the load-bearing lookup-key invariant: the ingester keys the
-    taxonomy lookup on ``str(ex_dir.relative_to(repo_root))`` for every
+    taxonomy lookup on ``ex_dir.relative_to(repo_root).as_posix()`` for every
     ``ex_dir`` discovery returns. If the builder emits a different path shape,
     the ingester silently loses metadata.
     """
@@ -116,13 +116,10 @@ def assert_every_discovered_dir_has_taxonomy_entry(
     discovered = _iter_discovered_dirs(repo_root)
     missing: list[str] = []
     for ex_dir in discovered:
-        try:
-            rel = str(ex_dir.relative_to(repo_root))
-        except ValueError:
-            rel = str(ex_dir)
+        rel = ex_dir.relative_to(repo_root).as_posix()
         # Root fallback keys under "." — synthesised by the ingester, not the
         # builder. Skip that case here.
-        if rel in (".", ""):
+        if rel == ".":
             continue
         if rel not in lookup:
             missing.append(rel)

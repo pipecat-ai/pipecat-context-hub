@@ -19,7 +19,8 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -364,3 +365,15 @@ def test_capability_tags_fail_for_a_repo_root_without_tags(tmp_path: Path) -> No
     _write_bot(tmp_path, "src/pkg/bot.py", "x = 1\n")
     with pytest.raises(AssertionError, match="empty capability_tags"):
         check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+def test_entries_are_looked_up_by_posix_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``str`` of a Windows path has backslashes, and no entry does."""
+    root = PureWindowsPath("C:/clone")
+    monkeypatch.setattr(
+        invariants, "_find_example_dirs", lambda _: [root / "twilio-chatbot" / "inbound"]
+    )
+    builder = MagicMock()
+    builder.build_from_directory.return_value = [MagicMock(path="twilio-chatbot/inbound")]
+
+    invariants.assert_every_discovered_dir_has_taxonomy_entry(root, builder)  # type: ignore[arg-type]
