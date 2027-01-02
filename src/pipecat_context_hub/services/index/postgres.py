@@ -936,8 +936,8 @@ def _refuse_unsafe_objects(conn: _Conn, location: str, *, command: str) -> None:
         "It uses only what its own user or a superuser made there, because the owner could "
         "make it run code with its user's rights. If the index is that user's, run "
         f"`{command}` as that user. If not, have an administrator check who made it and run "
-        f"`DROP SCHEMA pipecat_hub CASCADE`; the next `{command}` builds the index anew "
-        "(docs/configuration.md)."
+        "`DROP SCHEMA pipecat_hub CASCADE`. That also deletes every version that `builds create` "
+        f"made, and the next `{command}` builds only its own index (docs/configuration.md)."
     )
 
 

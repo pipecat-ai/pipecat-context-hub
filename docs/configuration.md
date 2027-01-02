@@ -98,13 +98,17 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   (`ALTER SCHEMA <schema> OWNER TO <user>`). The owner of an extension cannot be changed: it has to
   be dropped and created again as a trusted user. `DROP EXTENSION vector CASCADE` also deletes
   every column of vectors in the database, those of other programs too, so run
-  `refresh --reset-index` afterwards.
+  `refresh --reset-index` afterwards, and `builds create --version <version> --force` for each
+  [version](cli.md#versioned-builds).
 - **`refresh` writes only to a schema of its own user.** The owner of the schema `pipecat_hub`, or
   of the tables `build`, `metadata` and `live` in it, could make a write run their code with the
   rights of the hub's user. So `refresh` stops with exit code 2, before it writes to them, unless
   each of them belongs to its user or to a superuser. This happens when you change the user that
   runs `refresh`, or when another user of a shared database made the schema first. Run `refresh`
   as the owner, or drop the schema (`DROP SCHEMA pipecat_hub CASCADE`) and build the index anew.
+  Dropping it also deletes every [version](cli.md#versioned-builds), with its lock, and each has to
+  be built again. So if they are yours, save the locks first (`builds show <version> --lock`), for
+  `builds create --lock`.
 - **Readers trust the owner of the index.** `serve` and the query commands may run as another user
   than `refresh`, so they do not check who made the schema. Whoever owns it decides what they
   answer, and can make a read run code with the rights of the reading user. If others can create

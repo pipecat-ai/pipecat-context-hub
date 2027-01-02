@@ -182,8 +182,9 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   the database is back.
 - **`does not write to the database at …`** — the schema `pipecat_hub`, or a table in
   it, belongs to another database user. If that user is yours, run the same command as that user. If
-  not, have an administrator look at who made it, and drop the schema; the next run builds the
-  index anew. The reason is in [the configuration guide](configuration.md#keeping-the-index-in-postgres).
+  not, have an administrator look at who made it, and drop the schema. That also deletes every
+  version that `builds create` made, and the next run builds only its own index. The reason is in
+  [the configuration guide](configuration.md#keeping-the-index-in-postgres).
 - **`does not use pgvector in the database at …`** — the pgvector extension, or the schema that
   holds it, belongs to a user that the hub does not trust. Its log names that user. What to do is in
   [the configuration guide](configuration.md#keeping-the-index-in-postgres), under "pgvector has to

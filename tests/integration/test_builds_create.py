@@ -613,6 +613,7 @@ def test_the_tables_of_another_user(world: _World, caplog: pytest.LogCaptureFixt
             assert world.create("1.19", *args).exit_code == 2
             assert "pipecat_hub.version belongs to the database user" in caplog.text
             assert "`builds create` as that user" in caplog.text
+            assert "also deletes every version" in caplog.text  # what it advises otherwise
             assert "`refresh`" not in caplog.text
         with pytest.raises(IndexUnavailableError, match="belongs to the database user"):
             confirm_up_to_date(world.storage(), row, compared=True)
