@@ -588,6 +588,47 @@ class TestCloneOrFetchWithTag:
         # No tag was requested, so there is no tag identity to report.
         assert resolved_tag is None
 
+    def test_it_follows_the_remote_to_another_default_branch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Git reads which branch that is only when it clones. To ask each time would be one
+        more connection for every repo of every refresh, so only a change may cost one."""
+        from git import Repo as GitRepo
+
+        slug = "test-org/test-repo"
+        source_dir, _ = _create_remote_and_clone_with_tags(tmp_path, slug, {"main.py": "1\n"}, [])
+        source = GitRepo(str(source_dir))
+        remote = GitRepo(str(tmp_path / "origin.git"))
+        config = HubConfig(storage=StorageConfig(data_dir=tmp_path / "data"))
+        trace = tmp_path / "trace"
+        monkeypatch.setenv("GIT_TRACE", str(trace))
+
+        def fetched() -> tuple[str, int]:
+            trace.write_text("")
+            result = GitHubRepoIngester(config, _make_mock_writer()).clone_or_fetch(slug)
+            return result.commit_sha, trace.read_text().count("built-in: git upload-pack")
+
+        def push(branch: str) -> str:
+            source.index.commit(branch)
+            source.git.push("origin", f"HEAD:refs/heads/{branch}")
+            return source.head.commit.hexsha
+
+        first, old = source.head.commit.hexsha, source.active_branch.name
+        _, usual = fetched()
+        newer = push(old)
+        assert fetched() == (newer, usual) and newer != first
+        trunk = push("trunk")
+        assert fetched() == (newer, usual)
+        remote.git.symbolic_ref("HEAD", "refs/heads/trunk")
+        assert fetched() == (trunk, usual + 1)
+        assert fetched() == (trunk, usual)
+        # Of several branches it took any one, once the one that it knew was gone.
+        push("a-side-branch")
+        last = push("next")
+        remote.git.symbolic_ref("HEAD", "refs/heads/next")
+        remote.git.branch("-D", "trunk")
+        assert fetched()[0] == last
+
     def test_clone_or_fetch_with_latest_resolves_newest_release(self, tmp_path: Path):
         """`tag="latest"` lands on the newest release tag, not on HEAD."""
         from git import Repo as GitRepo

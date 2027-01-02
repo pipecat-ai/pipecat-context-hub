@@ -41,6 +41,9 @@ in one transaction, so a reader never observes a partially-updated related-key
 set — e.g. a new `indexed_framework_version` can never be paired with a stale
 `indexed_framework_commits_ahead` from a previous refresh.
 
+`builds create` writes the same keys into each version's build in Postgres, before it publishes
+that build. `last_refresh_at` is then the time of the build.
+
 ## Contracted keys
 
 | Key | Meaning |
@@ -50,7 +53,7 @@ set — e.g. a new `indexed_framework_version` can never be paired with a stale
 | `last_refresh_error_count` | Errors in that refresh; `last_refresh_errored_at` is present only when non-zero |
 | `indexed_framework_version` | Nearest pipecat release tag the index was built from, e.g. `1.6.0` |
 | `indexed_framework_commits_ahead` | Commits from that tag to the indexed revision. `0` means the index *is* that release |
-| `deprecation_map_commit_sha` | Pipecat commit SHA the on-disk deprecation map was built from. Cross-checked against `indexed_framework_version`'s stamp by `resolve_framework_version` — a mismatch means the map and the stamp were published in different runs (crash between the two writes), so the exact-version answer falls back to `None`/intrinsic status |
+| `deprecation_map_commit_sha` | Pipecat commit SHA the on-disk deprecation map was built from. Cross-checked against `indexed_framework_version`'s stamp by `resolve_framework_version` — a mismatch means the map and the stamp were published in different runs (crash between the two writes), so the exact-version answer falls back to `None`/intrinsic status. A versioned build in Postgres holds its own map, so the two are published together |
 | `framework_version` | The pin behind the indexed framework records, recorded verbatim — so a `latest` pin stores `latest`, not the tag it resolved to, and the default-branch sentinel stores `head`. Present whenever the index holds framework records, since an unspecified pin defaults to `latest` rather than to no pin — this is *not* the version the index was built from |
 | `repo:<org>/<repo>:commit_sha` | Indexed commit for each source repo |
 | `repo:<org>/<repo>:pipecat_version` | The release that `refresh` found for the indexed revision of the framework repo when it labelled the records, and how many commits that revision is past it, as `<version>+<commits>`, e.g. `1.6.0+0`. Only `pipecat-ai/pipecat` has it. Absent when no release is known, or when an older hub wrote the records. `refresh` indexes the framework again, also at an unchanged commit, if this differs from what it finds now |
@@ -100,7 +103,7 @@ key's meaning changes; adding a key is backwards compatible and does not bump it
 Treat a value **higher** than you understand as "unknown" and stay silent rather
 than guessing.
 
-The keys are written on refresh, so an index built by an older hub simply lacks
+The keys are written on refresh and by `builds create`, so an index built by an older hub simply lacks
 the newer ones. `last_refresh_at` and `repo:*:commit_sha` predate the contract
 and are present on essentially every index in the wild, so a staleness check
 works immediately; version comparison starts working after the next refresh.

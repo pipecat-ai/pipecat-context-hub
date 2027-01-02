@@ -24,6 +24,7 @@ from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 import pytest
 from mcp import types
 
+from pipecat_context_hub.shared.interfaces import NoVersion
 from pipecat_context_hub.server.main import (
     _BASE_TOOLS,
     _HUB_STATUS_TOOL,
@@ -467,7 +468,7 @@ LIMITED_CALLS = [*SEARCH_CALLS, ("get_example", {"example_id": "e1"})]
 UNLIMITED_CALLS: list[tuple[str, dict[str, Any]]] = [("get_doc", {"doc_id": "d1"})]
 
 
-class _ServingStub:
+class _ServingStub(NoVersion):
     """Just enough of a serving index for hub status and check_deprecation."""
 
     one_state = staticmethod(contextlib.nullcontext)
@@ -923,7 +924,7 @@ class TestGetHubStatusRerankerFields:
     """Reranker fields in handle_get_hub_status reflect live runtime state."""
 
     def _stub_store(self) -> Any:
-        class _Stub:
+        class _Stub(NoVersion):
             location = "/tmp/hub"
             one_state = staticmethod(contextlib.nullcontext)
 
@@ -1080,7 +1081,7 @@ class TestGetHubStatusCoverageOverMcp:
 
     @staticmethod
     def _store(counts: Any) -> Any:
-        class _Stub:
+        class _Stub(NoVersion):
             location = "/tmp/hub"
             one_state = staticmethod(contextlib.nullcontext)
 
@@ -1335,6 +1336,15 @@ class TestServerInstructions:
         refresh_pos = _SERVER_INSTRUCTIONS.index("pipecat-context-hub refresh")
         bug_report_pos = _SERVER_INSTRUCTIONS.index(BUG_REPORT_ISSUE_URL)
         assert refresh_pos < bug_report_pos
+
+    def test_not_cached_remediation_for_a_version(self):
+        """`refresh` refuses to run on a machine that serves one."""
+        from pipecat_context_hub.server.main import _SERVER_INSTRUCTIONS
+        from pipecat_context_hub.shared.types import HubStatusOutput
+
+        assert "pipecat-context-hub builds fetch-models" in _SERVER_INSTRUCTIONS
+        assert "``index_version`` is set" in _SERVER_INSTRUCTIONS
+        assert "index_version" in HubStatusOutput.model_fields
 
     def test_not_cached_remediation_requires_reconnect(self):
         """``refresh`` alone does not fix an already-running ``serve`` process.
@@ -1876,6 +1886,7 @@ class TestCorpusHintOverMcp:
         from datetime import timedelta
 
         store = MagicMock()
+        store.served_version.return_value = None
         store.location = "/tmp/hub"
         store.get_index_stats.return_value = {"total": 10, "counts_by_type": {}}
         store.get_all_metadata.return_value = {
@@ -2002,7 +2013,7 @@ class TestCorpusHintOverMcp:
         assert payload["hits"] == [{"id": "x"}]
 
     async def test_store_lacking_the_method_gives_no_key(self):
-        class _Stub:
+        class _Stub(NoVersion):
             location = "/tmp/hub"
 
             def get_index_stats(self) -> dict[str, Any]:

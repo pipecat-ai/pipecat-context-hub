@@ -11,7 +11,7 @@ Part of the [Pipecat Context Hub documentation](README.md). For terminal usage, 
 | `search_api` | Class definitions, method signatures, frame types, inheritance |
 | `get_code_snippet` | Get targeted code by symbol name, intent, or file path + line range |
 | `check_deprecation` | Verify whether a pipecat import path is deprecated or removed (supports `version` (CLI `--at-version`) for lifecycle at a specific version; a bare member name returns a hint with `candidates`, see below) |
-| `get_hub_status` | Index health, reranker runtime state, record counts, framework version, commit SHAs, repo coverage (`indexed_repos`, `configured_no_records`, `catalog_groups_not_indexed`) |
+| `get_hub_status` | Index health, reranker runtime state, record counts, framework version, commit SHAs, repo coverage (`indexed_repos`, `configured_no_records`, `catalog_groups_not_indexed`), and for a [versioned build](cli.md#versioned-builds) which version it is and when it was last compared with its sources (`index_version`, `index_version_checked_at`) |
 
 `get_example` returns one file, the one of the hit; `metadata.key_files` names others of the
 example, at most 20, as paths from the repo root, like `path` (an index from before this rule can

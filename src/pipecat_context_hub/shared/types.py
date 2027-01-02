@@ -683,6 +683,17 @@ class HubStatusOutput(BaseModel):
         description="Where the index is: its data directory, or the address of its Postgres "
         "database as postgresql://host:port/name.",
     )
+    index_version: str | None = Field(
+        default=None,
+        description="The Pipecat version that this shared index is for, such as '1.19' or "
+        "'head'. None for an index that `refresh` made.",
+    )
+    index_version_checked_at: str | None = Field(
+        default=None,
+        description="ISO timestamp of when index_version was last compared with its sources. "
+        "None if it never was, and its age then counts from when its build went live. None too "
+        "for an index that `refresh` made. For a version, last_refresh_at says only when it was built.",
+    )
     framework_version: str | None = Field(
         default=None,
         description=(
@@ -718,7 +729,8 @@ class HubStatusOutput(BaseModel):
         default_factory=list,
         description="Configured repos that have no indexed records (configured "
         "but not yet refreshed, or empty), spelled as configured (not casefolded, "
-        "unlike indexed_repos). Empty when the counts could not be read. "
+        "unlike indexed_repos). Empty when the counts could not be read, and for a "
+        "versioned build, which the configured repos do not decide. "
         "May name private repos configured locally; leave it out of public issue reports.",
     )
     catalog_groups_not_indexed: list[str] = Field(

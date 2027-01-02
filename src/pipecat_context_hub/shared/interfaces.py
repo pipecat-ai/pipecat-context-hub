@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 from typing import Any, Protocol
 
+from pipecat_context_hub.shared.index_metadata import ServedVersion
 from pipecat_context_hub.shared.types import (
     ChunkedRecord,
     GetCodeSnippetInput,
@@ -70,6 +71,17 @@ class IndexReader(Protocol):
         A reader that never replaces its index returns itself.
         """
         ...
+
+    def served_version(self) -> ServedVersion | None:
+        """The version that the index answers for, or None for the index of ``refresh``."""
+        ...
+
+
+class NoVersion:
+    """The ``served_version`` of every index that is not one of ``builds create``."""
+
+    def served_version(self) -> ServedVersion | None:
+        return None
 
 
 class ServingIndex(IndexReader, Protocol):

@@ -1,10 +1,10 @@
 # Take the Pipecat docs from llms-full.txt only
 
-**Status**: active
+**Status**: superseded
 **Date**: 2026-02-18
 **Applies to**: src/pipecat_context_hub/services/ingest/docs_crawler.py, src/pipecat_context_hub/shared/config.py
 **Supersedes**: none
-**Superseded by**: none
+**Superseded by**: 20270101-versioned-builds.md
 **Source plan**: docs/dev_plans/20260218-design-pipecat-context-hub.md
 
 ## Decision

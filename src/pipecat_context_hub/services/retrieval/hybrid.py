@@ -38,6 +38,7 @@ from pipecat_context_hub.services.retrieval.rerank import rerank
 from pipecat_context_hub.shared.code_chunks import join_chunks
 from pipecat_context_hub.shared.config import ChunkingConfig
 from pipecat_context_hub.shared.index_lock import RefreshInProgressError
+from pipecat_context_hub.shared.index_metadata import rebuild_command
 from pipecat_context_hub.shared.interfaces import IndexReader
 from pipecat_context_hub.shared.markdown import extract_section, heading_titles
 from pipecat_context_hub.shared.types import (
@@ -528,7 +529,7 @@ class HybridRetriever:
         result = results[0]
         records = await _file_records(index, result.chunk)
         # Rebuilding a large file takes up to half a second, which must not stop other calls.
-        return await asyncio.to_thread(_example_answer, input, result, records)
+        return await asyncio.to_thread(_example_answer, input, result, records, self._index)
 
     # -----------------------------------------------------------------
     # get_code_snippet
@@ -821,11 +822,15 @@ def _epoch() -> datetime:
 
 
 def _example_answer(
-    input: GetExampleInput, result: IndexResult, records: list[ChunkedRecord] | None
+    input: GetExampleInput,
+    result: IndexResult,
+    records: list[ChunkedRecord] | None,
+    index: IndexReader,
 ) -> GetExampleOutput:
-    """The answer for *result*, whose file has the chunks *records*. Reads no index."""
+    """The answer for *result*, whose file has the chunks *records*. It reads *index* only to
+    say what would build that again."""
     chunk = result.chunk
-    pieces, matched, problem = _file_pieces(chunk, records)
+    pieces, matched, problem = _file_pieces(chunk, records, index)
     # Postgres holds a space for NUL. SQLite can hold the NUL: in example code that was indexed
     # before `_cut_code` replaced it, and in other records. Such chunks prove their file only
     # as they are stored, so it is replaced here and not before.
@@ -937,7 +942,7 @@ def _stored(record: ChunkedRecord) -> ChunkedRecord:
 
 
 def _file_pieces(
-    chunk: ChunkedRecord, records: list[ChunkedRecord] | None
+    chunk: ChunkedRecord, records: list[ChunkedRecord] | None, index: IndexReader
 ) -> tuple[list[str] | None, int, str]:
     """The file of *chunk* in pieces without overlap, and which of them is *chunk*'s.
 
@@ -965,7 +970,7 @@ def _file_pieces(
             None,
             0,
             "The file could not be rebuilt from its chunks in the index, so only the matched "
-            "chunk is returned. `pipecat-context-hub refresh --force` rebuilds the index.",
+            f"chunk is returned. `{rebuild_command(index)}` rebuilds the index.",
         )
     return pieces, matched, ""
 

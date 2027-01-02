@@ -23,6 +23,8 @@ uv run pipecat-context-hub refresh --framework-version v0.0.96  # index framewor
 uv run pipecat-context-hub refresh --framework-version head     # ...or at its default branch (default: latest release tag)
 uv run pipecat-context-hub serve                    # start MCP server (`start` is an alias)
 uv run pipecat-context-hub serve --transport http   # same over HTTP, http://127.0.0.1:8000/mcp (no auth; docs/cli.md)
+uv run pipecat-context-hub builds create --version 1.19  # shared hubs, Postgres only: build, check and publish one version (or head); `builds show [--json]` lists them (docs/cli.md)
+uv run pipecat-context-hub builds fetch-models      # download the two models, for a machine that only serves versions
 uv run pipecat-context-hub install --print-config   # show MCP client config; change nothing
 uv run pipecat-context-hub repos list [--groups]    # effective repos (default/catalog/unlisted) and the catalog groups
 uv run pipecat-context-hub repos add <slug>         # edit PIPECAT_HUB_EXTRA_REPOS in config.toml, or the file PIPECAT_HUB_CONFIG_FILE names (--unlisted, --group NAME, --config-only); also `remove`
@@ -131,12 +133,11 @@ no longer isolates a `refresh`.
 
 `pipecat_version_pin` says which Pipecat version a chunk is for. Three places decide it:
 
-- `refresh` in `cli.py` decides once, after the fetch, which release the framework commit is, or how
-  many commits it is past one, as a `FrameworkVersion`. The tag that `clone_or_fetch` resolved counts
-  before `describe_framework_checkout`, which finds the nearest tag that names a release. Both
-  ingesters, `indexed_framework_version` and the skip check all use this one `FrameworkVersion`, also
-  if it says that no release is known. The skip check compares it with the label stored under
-  `_repo_version_key`, because a tag can be added to a commit that is indexed already.
+- `framework_release` in `pipecat_versions.py` decides which release the framework commit is, or how
+  many commits it is past one, as a `FrameworkVersion`. `refresh` and `builds create` each ask it once,
+  after the fetch. Both ingesters, `indexed_framework_version` and the skip check all use this one
+  `FrameworkVersion`, also if it says that no release is known. The skip check compares it with the
+  label stored under `repo_version_key`, because a tag can be added to a commit that is indexed already.
 - `PipecatVersions` in `pipecat_versions.py` labels the chunks, for both ingesters. Of a checkout past a
   release, examples get that release and API source gets none. In other repos, a file gets the
   `pipecat-ai` requirement of the nearest dependency file, from its own directory up, and only one
@@ -172,12 +173,32 @@ The one exception: a hub before 0.11.0 that writes to a converted file can leave
 chunk refers to, until the next delete or `convert_readmes`. That method is for indexes that such a
 hub wrote, and `refresh` calls it at every open.
 
+Versioned builds (`builds/`, `services/index/postgres_versions.py`) share the database with the
+`local` index of `refresh`: each version is an address of its own. They never use the live build as a
+start, `_settle_sources` or `SourceConfig.effective_repos`, and any ingest error fails them. What
+decides their content is the lock alone, and `builds/choose.py`'s `choose_lock` alone decides which
+lock: from a file, the stored one, or the sources now. It checks the one it chose, wherever it came
+from. A frozen version follows no branch: it is built from its stored lock, or looked up only as of
+the first later release. If its lock is refused, a version that has ended is frozen all the same.
+`_create` freezes one that has a row before it downloads the models and takes the lock that builds share.
+Only a lock from the newest commits sets `checked_at`. `publish_version` locks the row of the version
+and refuses if its state changed, so a freeze needs no other lock. `VersionIndexStore` and `confirm_up_to_date` take the row
+that the run read, and refuse a version that has changed since. A command that writes reads with
+`read_versions(to_write=True)`, which checks the owners of the tables before it reads them, but
+after it has looked whether they exist. A table that builds share goes into `_SHARED_TABLES`, and is
+created in `_prepare` under the `pipecat_hub:setup` lock, because `refresh` and a versioned build hold
+different write locks. A versioned build drops the unused builds of every version, never those of `local`. The metadata keys that `refresh` and the builder both write
+are in `shared/index_metadata.py`. An answer from a version (`IndexReader.served_version`) must not
+advise `refresh`, which never changes one; for the models, `model_loading.download_command` names
+the command.
+
 Four rules, each enforced in one place:
 
-- What a Postgres build may publish: `cli.py`'s `_settle_sources`, just before `publish()`. Every
+- What a `refresh` with Postgres may publish: `cli.py`'s `_settle_sources`, just before `publish()`
+  (a versioned build is published only by `publish_version`, after its own checks). Every
   source is complete at the revision its marker names, or as it is in the live build, or absent
   with its marker and all other metadata about it (`_FRAMEWORK_PROVENANCE_METADATA_KEYS` and
-  `_repo_version_key` are the framework's), and none is excluded. An interrupted refresh is dropped,
+  `repo_version_key` are the framework's), and none is excluded. An interrupted refresh is dropped,
   never continued. An error, not a count, says that an ingest failed, so an ingester reports every
   file that it cannot read and every directory that it cannot list, and the docs crawler a text
   without a page. An empty build goes live too, unless `_keep_live_index`, right after it, finds
@@ -254,6 +275,9 @@ src/pipecat_context_hub/
 ├── cli_install.py            # `install` — register the MCP server with a coding agent
 ├── cli_audit.py              # `audit extract|repack|gist|discard|ingest` — review how agents used Context Hub in real sessions (participant side is the CLI alone; the skill adds organizer judgment)
 ├── cli_repos.py              # `repos list|add|remove` — edit PIPECAT_HUB_EXTRA_REPOS in config.toml (check order, shadow refusal, hand-edit advice naming the resolved config path, `parseable = false` add warning)
+├── cli_builds.py             # `builds create|show|fetch-models` — versioned builds for shared hubs (hidden group; exit codes)
+├── builds/                   # lock.py (one commit per source, its digest and strict parser), sources.py (data/hosted_sources.toml), resolve.py (version to lock: release tags from `ls-remote`, listed before and after the branches), choose.py (`choose_lock`: which lock a run builds, and the one check of it), builder.py (fills, checks and publishes one build), checks.py (the checks, and `Report` with its one reader), versions.py (the public versions.json)
+├── data/hosted_sources.toml  # what every versioned build is made from: the docs repo with its branches, the repos, the check searches; the only list of them
 ├── data/repo_catalog.toml    # curated public repos by vendor/topic; source for generated .env.example / docs sections
 ├── plugin.py                 # Typer bridge: mounts this CLI as `pipecat context-hub`
 ├── shared/                   # Pydantic data contracts, interfaces, config
@@ -270,7 +294,8 @@ src/pipecat_context_hub/
 │   ├── interfaces.py         # IndexWriter/Reader (a search reads through `IndexReader.snapshot()`), ServingIndex (`one_state()` for several synchronous reads whose results are combined), Retriever, Ingester; FatalIndexError (ingesters re-raise: stops refresh), IndexUnavailableError (message for the caller)
 │   ├── tracking.py           # Runtime helpers (IdleTracker)
 │   ├── reranker.py           # probe_reranker — shared serve/CLI reranker startup decision
-│   ├── model_loading.py      # quiet_model_loading — offline-first HF env defaults (serve + CLI)
+│   ├── index_metadata.py     # the metadata keys that refresh and builds create both write (run_metadata, repo_sha_key, ...), ServedVersion, rebuild_command
+│   ├── model_loading.py      # download_command (which command that downloads the models to advise here); quiet_model_loading — offline-first HF env defaults (serve + CLI)
 │   ├── paths.py              # redact_home / redact_home_in_text (log redaction), shown_path (the one rule for naming a configured path: redact_home + shown) + same_dir / is_inside / resolution_chain / lookup_target (filesystem-identity predicates shared by every deletion, trust and write guard; lookup_target is the config writer's target, walked as the kernel does)
 │   ├── terminal.py           # the output boundary, one enforcement point per kind (leaf, stdlib only at import): echo (human text: escape_controls, every non-printable char but newline/tab) and echo_json (JSON stdout: escape_json, \uXXXX inside strings, value-preserving) are the only click.echo in src/ (pinned by test_terminal); escaped_click_errors behind cli.TerminalSafeGroup (click's own ClickException rendering); install_output_escaping (record class escaping message/exc_text/stack_info on read, a foreign factory's records re-classed; default sys.excepthook wrapped; load_env_layers installs it first); shown flags one configured slug/path as repr + [invalid]
 │   ├── index_lock.py         # clones.lock (exclusive for every refresh) / refresh.lock (exclusive for a refresh that writes the index in the data dir; readers hold it shared while opening: refresh_excluded) / serve.lock (shared) advisory flocks; serve_is_running
@@ -281,13 +306,13 @@ src/pipecat_context_hub/
 │   ├── support_links.py      # RETRIEVAL_QUALITY_ISSUE_URL / BUG_REPORT_ISSUE_URL — single source for MCP + CLI report-hint URLs
 │   ├── code_chunks.py        # chunk_code (how ingest cuts example code) and join_chunks, its inverse, which get_example uses to rebuild the file; change them together, and a changed cut makes files of older indexes come back as a chunk until a `refresh --force`
 │   ├── markdown.py           # fence-aware heading utils (fenced_ranges: the one rule for what is a code block; inside_fence, iter_headings, extract_section, heading_titles) — shared by docs ingest + retrieval
-│   └── versioning.py         # LATEST_SENTINEL / HEAD_SENTINEL / DEFAULT_FRAMEWORK_PIN / is_latest_sentinel / is_head_sentinel / canonicalize_framework_pin / parse_release_version / exact_release_version — shared tag/version helpers for `--framework-version` (pin, the `latest`/`head` sentinels, the default pin, and provenance stamping)
+│   └── versioning.py         # LATEST_SENTINEL / HEAD_SENTINEL / DEFAULT_FRAMEWORK_PIN / is_latest_sentinel / is_head_sentinel / canonicalize_framework_pin / parse_release_version / exact_release_version — shared tag/version helpers for `--framework-version` (pin, the `latest`/`head` sentinels, the default pin, and provenance stamping); LOCAL_INDEX / is_version_name / version_name / version_order — the names of versioned builds
 ├── audit/                    # extract.py (Claude Code/Codex/pi adapters, heuristic flags, scrubbed share/ bundle + deterministic tarball, repack), shell.py (leaf: which commands a shell line runs, quote/comment/substitution-aware tokenizer for hub CLI calls that fails closed on any construct it does not model, with a per-launcher option grammar (`env -u`, `sudo -u`, `timeout -s`; `command -v` runs nothing; an unknown launcher option fails closed); also the one hub tool/subcommand vocabulary and its search/fetch/versioned groups), bundle.py (leaf: THE bundle contract: SCHEMA_VERSION, BUNDLE_FILES, size limits, required row/manifest keys and types incl. `ANALYSIS_SHAPE`, one JSON decoder refusing repeated keys, `decode_manifest` (the one manifest decoder), `load_files` (the one whole-bundle validator extract/repack/gist/ingest all run), row counts and the `is_empty` (the one empty-file rule: omission, digest, rows) / `has_content` / `missing_file_allowed` / `omitted_when_posting` predicates), sharedir.py (share/ on disk: `read_share` / `SafeDir.read_bundle`, the one reader gist/repack/ingest use; `SafeDir.write`, the one no-follow writer (O_NOFOLLOW directory, O_EXCL temp file renamed over the target; path checks on Windows) extract/repack/discard/ingest output use; `check_share`, the one send-side verdict (leak check + `load_files` + report.md re-rendered byte for byte, so an edit without `repack` is refused) run before anything is written or posted; `expected_report`, the one recipe for the report.md a bundle's rows render to (extract, repack and check_share); the output lifecycle (`refuse_extract_target`: --out never is, contains or sits inside an input, decided by `shared.paths.is_inside` (filesystem identity: device, inode) so a case-flipped or symlinked spelling is the same directory, and holds only extract's files; `generated_paths` / `discard`); `gist_plan`; deterministic in-memory `tar_bytes` / `write_tarball`; the private `staged` copy gh posts from; every path spelled through `SHARE_DIR` / `LOCAL_OUTPUTS`), flags.py (leaf: every heuristic flag declared once: outcome class, owner, severity weight, glossary; the outcome classes with their descriptions (`OUTCOMES`) and the heuristic thresholds the glossaries quote), analysis.py (the four audit questions as coded signals: no_use_signals, improvement backlog; `triage_order` and `latency_stats` (median, nearest-rank p90), the one ordering and latency formula), egress.py (the one place text becomes safe to share: `sanitize` over every string and dict key of every share file, one credential-label model (segment recogniser `is_credential_name`; the grammar as a list of syntactic forms, `LABEL_FORMS`, from which the tests are generated: a new form is one row there plus its helper, used by both locators; context-aware value extent; placeholder rule `is_placeholder`; `names_credential_pair`, the one name/value-pair rule of sanitize's structured walk and the tripwire's decoded walk; also the one harness tool vocabulary, `STANDARD_TOOLS` with the shell, read-only and JS-batch groups) for dict keys, flags and labels in text, located by sanitize and the tripwire with independent code, `verify_files` tripwire over the bytes about to be written or posted that checks JSON decoded (every string, key and repeated key), `report.md` one table cell at a time (`report_units`) and `SCHEMA.md` whole, and fails the build, `gist` and `repack` closed; a new sink must go through it), report.py (renderer only, no redaction: the one `report.md`, the answers section included; `repack` regenerates from calls.jsonl, never patches), ingest.py (validate/merge untrusted bundles: streamed tar read with constant limits on archive size, members, member size and decompressed bytes (the last two are bundle.py's, read at call time), rows namespaced by source bundle digest, collisions reported)
 ├── services/
-│   ├── embedding.py          # EmbeddingService
+│   ├── embedding.py          # EmbeddingService; download_models (both models, for refresh, builds create and builds fetch-models)
 │   ├── onnx_backend.py       # ONNX Runtime inference (bi-encoder + cross-encoder); repo-id resolution, cache probe
 │   ├── ingest/               # Docs crawler, GitHub ingester, Python AST, TS tree-sitter, taxonomy, pipecat_versions (which Pipecat version the code of a repo is for: the one rule of both ingesters, and the release that `refresh` stamps), deprecation map
-│   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, readmes (split_readme / different_readmes / restore_readme: the one key and stored form of a README, for both storages), postgres (both halves in Postgres, imported only when `PIPECAT_HUB_DATABASE_URL` is set: PostgresIndexStore writes a separate build and `publish()` makes it live, PostgresServingIndex reads the live build, one for each tool call; the build's metadata names its deprecation map, `StorageConfig.deprecation_map_for`), reopening (open_serving_index / open_index_for_reading: pick the storage for serve / for the CLI and dashboard scripts; open_ready_index_store: the one reader open for serve + CLI; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
+│   ├── index/                # ChromaDB vector, SQLite FTS5, IndexStore, readmes (split_readme / different_readmes / restore_readme: the one key and stored form of a README, for both storages), postgres (both halves in Postgres, imported only when `PIPECAT_HUB_DATABASE_URL` is set: PostgresIndexStore writes a separate build and `publish()` makes it live, PostgresServingIndex reads the live build, one for each tool call; the build's metadata names its deprecation map, `StorageConfig.deprecation_map_for`), postgres_versions (the versions beside `local`: read_versions, freeze, VersionIndexStore with publish_version), reopening (open_serving_index / open_index_for_reading: pick the storage for serve / for the CLI and dashboard scripts; open_ready_index_store: the one reader open for serve + CLI; ReopeningIndexStore: serve's drop-and-reopen handle; its snapshot() is the reader for one search, whose reads all come from one index that no refresh has begun to change, or fail with a retry message: the refresh generation is compared after every read; one_state() does the same for the combined reads of get_hub_status and check_deprecation; close() never closes an index that a call still uses), hnsw_validation (open-time + post-write runaway link_lists.bin guard), chroma_schema (query_chroma_sqlite, the one raw read of Chroma's schema; chromadb_format_verified), errors (FatalIndexError subclasses incl. CompactionSwapError / CompactionRestoreError; InterruptedCompactionError, IndexNotBuiltError / MissingVectorCollectionError / MissingKeywordIndexError: readers never create the index, and IndexStore refuses a missing or empty vector half beside keyword records unless `refresh --force`; LostKeywordIndexError: IndexStore refuses a keyword half with no records beside vector records on every open, exit 2 with the reset remedy; CorruptKeywordIndexError: an unreadable keyword database, exit 2 with the reset remedy)
 │   └── retrieval/            # HybridRetriever, decompose, rerank, rerank_window (best_window: the one choice of the text that the cross-encoder scores), example_file (what get_example returns of a file: the lines around the match, and the one size limit of its answer), evidence
 └── server/
     ├── main.py               # MCP server setup (_SERVER_VERSION here; INSTRUCTIONS_CLIENT_WINDOW / INSTRUCTIONS_TRUST_PHRASES guard the 4096-char instructions window)

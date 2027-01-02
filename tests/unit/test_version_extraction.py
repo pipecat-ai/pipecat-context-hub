@@ -496,6 +496,28 @@ class TestDescribeFrameworkCheckout:
         assert caplog.records == []
         assert describe_framework_checkout(tmp_path) == ("3.0.0", 0)
 
+    def test_only_the_wanted_tags_count(self, tmp_path: Path, monkeypatch) -> None:
+        """A tag that is added later does not change what a commit was said to be, and a tag that
+        only this clone still has is none."""
+        monkeypatch.setenv("GIT_COMMITTER_NAME", "test")  # CI has no identity for a tag
+        monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+        with GitRepo.init(tmp_path) as repo:
+            for number, tag in enumerate(("v1.5.0", "v1.6.0", "")):
+                made = f"2027-01-0{number + 1}T00:00:00 +0000"
+                repo.index.commit(str(number), author_date=made, commit_date=made)
+                if tag:
+                    monkeypatch.setenv("GIT_COMMITTER_DATE", made)
+                    repo.git.tag("--no-sign", *(("-a", "-m", "x") if number else ()), tag)
+        assert describe_framework_checkout(tmp_path) == ("1.6.0", 1)
+        assert describe_framework_checkout(tmp_path, "HEAD", "1.5.0") == ("1.5.0", 2)
+        assert describe_framework_checkout(tmp_path, "HEAD", "1.7.0") == (None, None)
+        assert describe_framework_checkout(tmp_path, tags={"v1.5.0", "v1.6.0", "v1.7.0"}) == (
+            "1.6.0",
+            1,
+        )
+        assert describe_framework_checkout(tmp_path, tags=["v1.5.0"]) == ("1.5.0", 2)
+        assert describe_framework_checkout(tmp_path, tags=()) == (None, None)
+
     def test_a_failure_of_git_is_logged(self, tmp_path: Path, caplog) -> None:
         """No release is known then either, but that must not look like a repo without tags."""
         with GitRepo.init(tmp_path) as repo:

@@ -1233,6 +1233,30 @@ class TestLoadGlobalConfigDiagnostics:
         assert "date" in caplog.text
         assert "(table)" not in caplog.text
 
+    @pytest.mark.parametrize(
+        "value, loaded",
+        [
+            ('"1.20"', "1.20"),
+            ('"head"', "head"),
+            ("1.20", None),
+            ("1.19", None),
+            ("2", None),
+            ("true", None),
+            ('["1.20"]', None),
+        ],
+    )
+    def test_an_index_version_needs_quotes(
+        self, tmp_path: Path, monkeypatch, caplog, value: str, loaded: str | None
+    ):
+        """TOML reads 1.20 as the number 1.2, so the hub answered from version 1.2."""
+        config_file = tmp_path / "config.toml"
+        config_file.write_text(f"PIPECAT_HUB_INDEX_VERSION = {value}\n")
+        _use_config_file(monkeypatch, config_file)
+        monkeypatch.delenv("PIPECAT_HUB_INDEX_VERSION", raising=False)
+        load_global_config()
+        assert os.environ.get("PIPECAT_HUB_INDEX_VERSION") == loaded
+        assert ("needs quotes" in caplog.text) == (loaded is None)
+
     def test_nested_table_warning_names_the_discarded_keys(
         self, tmp_path: Path, monkeypatch, caplog
     ):

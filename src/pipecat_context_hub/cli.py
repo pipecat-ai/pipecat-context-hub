@@ -26,11 +26,14 @@ from typing import TYPE_CHECKING, Any, cast
 import click
 
 from pipecat_context_hub.cli_audit import audit_group, register_audit_commands
+from pipecat_context_hub.cli_builds import register_builds_commands
 from pipecat_context_hub.cli_install import register_install_command
 from pipecat_context_hub.cli_query import register_query_commands
 from pipecat_context_hub.cli_repos import register_repos_commands, repos_group
 from pipecat_context_hub.shared import env_loading
+from pipecat_context_hub.shared.model_loading import download_command
 from pipecat_context_hub.shared.config import HubConfig, ServerConfig
+from pipecat_context_hub.shared.env_keys import INDEX_VERSION_ENV
 from pipecat_context_hub.shared.exit_codes import EXIT_INDEX_UNREADY, EXIT_REFRESH_IN_PROGRESS
 from pipecat_context_hub.shared.repo_access import clone_failure_message
 from pipecat_context_hub.shared.index_lock import (
@@ -42,6 +45,16 @@ from pipecat_context_hub.shared.index_lock import (
     RefreshInProgressError,
     refresh_in_progress,
     serve_is_running,
+)
+from pipecat_context_hub.shared.index_metadata import (
+    DEPRECATION_COMMIT_KEY,
+    DOCS_HASH_KEY,
+    FRAMEWORK_PIN_KEY,
+    indexed_version_metadata,
+    repo_sha_key,
+    repo_version_key,
+    run_metadata,
+    version_label,
 )
 from pipecat_context_hub.shared.interfaces import (
     DOCS_COUNT_KEY,
@@ -58,8 +71,8 @@ from pipecat_context_hub.shared.paths import (
 from pipecat_context_hub.shared.support_links import bug_report_hint
 from pipecat_context_hub.shared.terminal import echo, escaped_click_errors, shown
 from pipecat_context_hub.shared.versioning import (
+    LOCAL_INDEX,
     canonicalize_framework_pin,
-    exact_release_version,
     is_head_sentinel,
     is_sentinel_pin,
 )
@@ -83,12 +96,12 @@ _MISSING_SENTINEL = "\u2014"
 # together whenever those records are purged, replaced, or fail to re-ingest
 # \u2014 centralised so the call sites that clear them (`_delete_repo_index_data`,
 # `_settle_sources` and two branches in `refresh`) can't drift. What the records themselves
-# say of their version is `_repo_version_key`.
+# say of their version is `repo_version_key`.
 _FRAMEWORK_PROVENANCE_METADATA_KEYS: tuple[str, ...] = (
-    "framework_version",
+    FRAMEWORK_PIN_KEY,
     "indexed_framework_version",
     "indexed_framework_commits_ahead",
-    "deprecation_map_commit_sha",
+    DEPRECATION_COMMIT_KEY,
 )
 
 
@@ -155,15 +168,10 @@ def _open_index_store_or_exit(
 
 
 # Per-source skip markers: `refresh` skips a source whose marker matches what
-# it fetched. Built and parsed only through these, so the skip shortcut, the
-# stale-repo cleanup and `_distrust_skip_markers` agree on their shape.
-_DOCS_HASH_KEY = "docs:content_hash"
+# it fetched. Built and parsed only through these and `shared/index_metadata.py`, so the
+# skip shortcut, the stale-repo cleanup and `_distrust_skip_markers` agree on their shape.
 # Says for the docs what `_repo_vector_empty_key` says for a repo.
 _DOCS_REINGEST_KEY = "docs:reingest"
-
-
-def _repo_sha_key(slug: str) -> str:
-    return f"repo:{slug}:commit_sha"
 
 
 def _repo_slug_of_key(key: str) -> str | None:
@@ -174,9 +182,9 @@ def _repo_slug_of_key(key: str) -> str | None:
 
 
 def _repo_slug_of_sha_key(key: str) -> str | None:
-    """The repo a :func:`_repo_sha_key` key names, or None for any other key."""
+    """The repo a :func:`repo_sha_key` key names, or None for any other key."""
     slug = _repo_slug_of_key(key)
-    return slug if slug is not None and key == _repo_sha_key(slug) else None
+    return slug if slug is not None and key == repo_sha_key(slug) else None
 
 
 def _repo_delete_pending_key(slug: str) -> str:
@@ -196,24 +204,6 @@ def _repo_vector_empty_key(slug: str) -> str:
     vector half opened empty, and when an ingest failed and the live records were put
     back (`_settle_sources`)."""
     return f"repo:{slug}:vector_empty"
-
-
-def _repo_version_key(slug: str) -> str:
-    """The Pipecat version that the indexed records of the framework repo are labelled with,
-    as `_version_label` writes it. No key: none was known, or a version of the hub that did
-    not label source wrote them.
-
-    The commit marker does not say it, because a release tag can be added to a commit that
-    is indexed already. Nor does `indexed_framework_version`, which can be missing while
-    the records are there.
-    """
-    return f"repo:{slug}:pipecat_version"
-
-
-def _version_label(decided: FrameworkVersion | None) -> str | None:
-    if decided is None or decided.version is None:
-        return None
-    return f"{decided.version}+{decided.commits_ahead}"
 
 
 def _repo_reingest_flag_keys(slug: str) -> tuple[str, str]:
@@ -264,7 +254,7 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
     repos = {slug for slug in map(_repo_slug_of_key, metadata) if slug is not None}
     for source in sorted({DOCS_COUNT_KEY, *repos, *counts}):
         docs = source == DOCS_COUNT_KEY
-        marker = _DOCS_HASH_KEY if docs else _repo_sha_key(source)
+        marker = DOCS_HASH_KEY if docs else repo_sha_key(source)
         complete = marker in metadata and _repo_delete_pending_key(source) not in metadata
         if complete and not _is_excluded(config, source, metadata[marker]):
             continue
@@ -289,7 +279,7 @@ def _settle_sources(config: HubConfig, store: PostgresIndexStore) -> None:
         flags = (_DOCS_REINGEST_KEY,) if docs else _repo_reingest_flag_keys(source)
         keys = [marker, *flags]
         if source == _FRAMEWORK_REPO:
-            keys += [_repo_version_key(source), *_FRAMEWORK_PROVENANCE_METADATA_KEYS]
+            keys += [repo_version_key(source), *_FRAMEWORK_PROVENANCE_METADATA_KEYS]
         store.restore(None if docs else source, keys, from_live=from_live)
         if from_live:
             store.set_metadata(flags[-1], "1")
@@ -315,7 +305,7 @@ def _keep_live_index(config: HubConfig, store: PostgresIndexStore) -> bool:
     metadata = store.get_all_metadata()
     for source in counts:
         docs = source == DOCS_COUNT_KEY
-        marker = _DOCS_HASH_KEY if docs else _repo_sha_key(source)
+        marker = DOCS_HASH_KEY if docs else repo_sha_key(source)
         wanted = docs or source in config.sources.effective_repos
         # Settled, so each marker that is there vouches for a complete source.
         failed = wanted and marker in live and marker not in metadata
@@ -341,7 +331,7 @@ def _distrust_skip_markers(index_store: IndexStore | PostgresIndexStore) -> None
         for slug in map(_repo_slug_of_sha_key, metadata)
         if slug is not None
     }
-    drop = [_DOCS_HASH_KEY] if _DOCS_HASH_KEY in metadata else []
+    drop = [DOCS_HASH_KEY] if DOCS_HASH_KEY in metadata else []
     if flags or drop:
         index_store.set_metadata_batch(flags, delete_keys=drop)
 
@@ -371,8 +361,10 @@ def _min_free_bytes(env: dict[str, str] | None = None) -> int:
         return default
 
 
-def _require_free_disk(data_dir: Path, *, min_free: int | None = None) -> None:
-    """Abort `refresh` before it writes anything if the volume is nearly full."""
+def _require_free_disk(
+    data_dir: Path, *, min_free: int | None = None, command: str = "refresh"
+) -> None:
+    """Abort *command* before it writes anything if the volume is nearly full."""
     required = _min_free_bytes() if min_free is None else min_free
     if required <= 0:
         return
@@ -385,8 +377,8 @@ def _require_free_disk(data_dir: Path, *, min_free: int | None = None) -> None:
         return  # can't tell; never block a refresh on a failed probe
     if free < required:
         raise click.ClickException(
-            f"Refusing to refresh: only {free / 1024**3:.1f} GB free on the volume holding "
-            f"{shown_path(data_dir)} (need {required / 1024**3:.1f} GB). Free up space, or set "
+            f"Refusing to run `{command}`: only {free / 1024**3:.1f} GB free on the volume "
+            f"holding {shown_path(data_dir)} (need {required / 1024**3:.1f} GB). Free up space, or set "
             f"{_MIN_FREE_GB_ENV}=0 to skip this check."
         )
 
@@ -416,9 +408,9 @@ def _acquire_refresh_lock_or_exit(
 ) -> None:
     """Take the exclusive locks of a refresh, released when the click command ends.
 
-    Every refresh on a data dir works in the same repo clones, so each takes the
-    clones lock. One that also rewrites the index there takes the refresh lock,
-    which makes its readers wait: two of them would interleave writes to the same
+    Every refresh on a data dir works in the same repo clones, and so does `builds
+    create`, so each takes the clones lock. One that also rewrites the index there
+    takes the refresh lock, which makes its readers wait: two of them would interleave writes to the same
     Chroma HNSW files. *index_in_data_dir* is False with Postgres storage: such a
     refresh leaves an index in the data dir alone, and must not stop its readers.
     A live `serve` is only warned about, never refused: it is a
@@ -429,7 +421,7 @@ def _acquire_refresh_lock_or_exit(
         clones.acquire()
     except IndexLockedError as exc:
         raise _RefreshLockBusy(
-            f"Another `refresh` is already running on {shown_path(data_dir)}. "
+            f"Another `refresh` or `builds create` is already running on {shown_path(data_dir)}. "
             "Wait for it to finish; both would work in the same repo clones."
         ) from exc
     click.get_current_context().call_on_close(clones.release)
@@ -767,7 +759,7 @@ async def _delete_repo_index_data(
         # No framework records left for the pin or provenance to describe.
         # The re-ingest flags too: with the commit marker gone, cleanup never
         # finds this repo again to clear them.
-        repo_keys = [meta_key, _repo_version_key(slug), *_repo_reingest_flag_keys(slug)]
+        repo_keys = [meta_key, repo_version_key(slug), *_repo_reingest_flag_keys(slug)]
         delete_keys = (
             [*_FRAMEWORK_PROVENANCE_METADATA_KEYS, *repo_keys]
             if slug == _FRAMEWORK_REPO
@@ -1248,7 +1240,10 @@ def serve(
                 "Could not take the serve lock; refresh won't see this server", exc_info=True
             )
 
-    from pipecat_context_hub.services.index.reopening import open_serving_index
+    from pipecat_context_hub.services.index.reopening import (
+        load_deprecation_map,
+        open_serving_index,
+    )
 
     # Every open, this one included, runs under a shared hold on the refresh
     # lock: a running refresh is rewriting the index files and opening them
@@ -1340,7 +1335,7 @@ def serve(
                 probed = shown_path(CrossEncoderReranker.resolve_hf_cache_dir())
                 hint = (
                     f"model not downloaded (checked HF cache: {probed}). "
-                    "Run 'pipecat-context-hub refresh' to pre-download, or set "
+                    f"Run '{download_command()}' to pre-download, or set "
                     "PIPECAT_HUB_RERANKER_MODEL to a smaller cached model "
                     "(e.g. cross-encoder/ms-marco-TinyBERT-L-2-v2). "
                     "If this path is unexpected, check HF_HOME / HUGGINGFACE_HUB_CACHE. "
@@ -1383,17 +1378,17 @@ def serve(
         from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
 
         def _read_deprecation_map() -> DeprecationMap:
-            path = config.storage.deprecation_map_for(index_store.get_all_metadata)
-            return DeprecationMap.load(path)
+            return load_deprecation_map(config.storage, index_store)
 
         def _load_deprecation_map() -> None:
             retriever.deprecation_map = _read_deprecation_map()
             if retriever.deprecation_map.load_error:
                 logger.warning(
                     "Deprecation map %s (%s); check_deprecation cannot report "
-                    "deprecations until `refresh` rebuilds it",
+                    "deprecations until `%s` rebuilds it",
                     retriever.deprecation_map.load_error,
-                    shown_path(config.storage.deprecation_map_for(index_store.get_all_metadata)),
+                    retriever.deprecation_map.source,
+                    retriever.deprecation_map.rebuilt_by,
                 )
             if retriever.deprecation_map.entries:
                 logger.info(
@@ -1552,8 +1547,8 @@ def refresh(
     from pipecat_context_hub.services.embedding import (
         EmbeddingIndexWriter,
         EmbeddingService,
+        download_models,
     )
-    from pipecat_context_hub.services.index.fts import METADATA_CONTRACT_VERSION
     from pipecat_context_hub.services.ingest.docs_crawler import DocsCrawler
     from pipecat_context_hub.services.ingest.github_ingest import (
         CloneResult,
@@ -1563,13 +1558,19 @@ def refresh(
     )
     from pipecat_context_hub.services.ingest.pipecat_versions import (
         _FRAMEWORK_REPO,
-        FrameworkVersion,
-        describe_framework_checkout,
+        framework_release,
     )
     from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
 
     logger = logging.getLogger(__name__)
     config: HubConfig = ctx.obj["config"]
+
+    if config.storage.index_version != LOCAL_INDEX:
+        raise click.ClickException(
+            f"{INDEX_VERSION_ENV} is {shown(config.storage.index_version)}, and `refresh` writes "
+            f"only the {LOCAL_INDEX!r} index. Unset it to refresh that one. Versions are built "
+            "with `pipecat-context-hub builds create`."
+        )
 
     # Propagate --framework-version CLI flag into config (CLI > env var).
     if framework_version is not None:
@@ -1712,22 +1713,10 @@ def refresh(
     embedding_svc = EmbeddingService(config.embedding)
     writer = EmbeddingIndexWriter(index_store, embedding_svc)
 
-    # Pre-download the embedding model. refresh is the only code path allowed
-    # to reach the network (serve and the one-shot CLI both set
-    # HF_HUB_OFFLINE=1), so fetching here turns a missing or newly-required
-    # model file into a clear failure now rather than an opaque one on the
-    # first query. Cheap when already cached.
-    embedding_svc.ensure_model()
-
-    # Pre-download cross-encoder model if enabled (env var or config)
-    if config.reranker.effective_enabled:
-        from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
-
-        ce = CrossEncoderReranker(
-            model_name=config.reranker.effective_model,
-            enabled=True,
-        )
-        ce.ensure_model()
+    # serve and the one-shot CLI both set HF_HUB_OFFLINE=1, so fetching here turns
+    # a missing or newly-required model file into a clear failure now rather than
+    # an opaque one on the first query. Cheap when already cached.
+    download_models(config)
 
     total_upserted = 0
     all_errors: list[str] = []
@@ -1827,7 +1816,7 @@ def refresh(
 
         if raw_text is not None:
             content_hash = hashlib.sha256(raw_text.encode()).hexdigest()
-            stored_hash = index_store.get_metadata(_DOCS_HASH_KEY)
+            stored_hash = index_store.get_metadata(DOCS_HASH_KEY)
             reingest = index_store.get_metadata(_DOCS_REINGEST_KEY) is not None
             if not force and not reingest and stored_hash == content_hash:
                 logger.info("Docs unchanged (hash=%s…), skipping", content_hash[:8])
@@ -1843,7 +1832,7 @@ def refresh(
                 # leave `docs:content_hash` vouching for records that are gone.
                 # If the marker cannot be dropped, leave the records intact.
                 try:
-                    index_store.delete_metadata(_DOCS_HASH_KEY)
+                    index_store.delete_metadata(DOCS_HASH_KEY)
                     # Docs-site records only: README-fallback chunks are also
                     # content_type="doc" but carry a repo and belong to that
                     # repo's ingest, which this pass does not re-run.
@@ -1868,7 +1857,7 @@ def refresh(
                         len(docs_result.errors),
                     )
                     if not docs_result.errors:
-                        index_store.set_metadata(_DOCS_HASH_KEY, content_hash)
+                        index_store.set_metadata(DOCS_HASH_KEY, content_hash)
                         if reingest:
                             index_store.delete_metadata(_DOCS_REINGEST_KEY)
                     source_status[docs_key] = {
@@ -1957,7 +1946,7 @@ def refresh(
 
         framework_slug = _FRAMEWORK_REPO
         for repo_slug in config.sources.effective_repos:
-            stored_sha_key = _repo_sha_key(repo_slug)
+            stored_sha_key = repo_sha_key(repo_slug)
             # Pin the framework repo to the resolved tag. `head` asks for the
             # default branch, which `clone_or_fetch` expresses as no tag at all.
             repo_tag = fw_version if repo_slug == framework_slug and not fw_at_head else None
@@ -1976,16 +1965,7 @@ def refresh(
                     )
                 repo_path, commit_sha = clone.path, clone.commit_sha
                 if repo_slug == framework_slug:
-                    # The tag that `clone_or_fetch` resolved and verified counts, if it
-                    # names a release: the commit can have the tag of another one too. A
-                    # `head` refresh has no tag, and git accepts tags that name no
-                    # release; the nearest release tag is then only a floor.
-                    exact = exact_release_version(clone.resolved_tag)
-                    fw_state.release = (
-                        FrameworkVersion(exact, 0)
-                        if exact is not None
-                        else describe_framework_checkout(repo_path, commit_sha)
-                    )
+                    fw_state.release = framework_release(repo_path, commit_sha, clone.resolved_tag)
                 repo_shas[repo_slug] = commit_sha
                 prefetched[repo_slug] = (repo_path, commit_sha)
             except Exception as exc:
@@ -2077,8 +2057,8 @@ def refresh(
             # The records of another repo take their version from its files, so the commit
             # says it all.
             mislabelled = repo_slug == framework_slug and index_store.get_metadata(
-                _repo_version_key(repo_slug)
-            ) != _version_label(fw_state.release)
+                repo_version_key(repo_slug)
+            ) != version_label(fw_state.release)
             if (
                 not force
                 and stored_sha == commit_sha
@@ -2264,8 +2244,8 @@ def refresh(
                 if repo_slug == framework_slug:
                     # Before the flags go: a refresh that is interrupted after that must
                     # not leave the label of the old records.
-                    version_key = _repo_version_key(repo_slug)
-                    label = _version_label(fw_state.release)
+                    version_key = repo_version_key(repo_slug)
+                    label = version_label(fw_state.release)
                     if label is not None:
                         index_store.set_metadata(version_key, label)
                     elif index_store.get_metadata(version_key) is not None:
@@ -2319,7 +2299,7 @@ def refresh(
         for repo_slug, sha in repo_shas.items():
             if repo_slug in frozen_sha_repos:
                 continue
-            sha_key = _repo_sha_key(repo_slug)
+            sha_key = repo_sha_key(repo_slug)
             if repo_slug not in changed_repos or repo_slug in ingested_repos:
                 index_store.set_metadata(sha_key, sha)
             else:
@@ -2361,9 +2341,7 @@ def refresh(
                 # Merge removed symbols (no-op until pipecat ships removals.json).
                 add_removals_from_registry(dep_map, fw_path / REMOVALS_RELATIVE_PATH)
                 dep_map.save(
-                    config.storage.deprecation_map_for(
-                        lambda: {"deprecation_map_commit_sha": fw_sha}
-                    )
+                    config.storage.deprecation_map_for(lambda: {DEPRECATION_COMMIT_KEY: fw_sha})
                 )
             except Exception as exc:
                 # Either the registry was present-but-unreadable/malformed
@@ -2426,16 +2404,14 @@ def refresh(
         # set (e.g. a new indexed_framework_version paired with a stale
         # indexed_framework_commits_ahead).
         now = datetime.now(UTC).isoformat()
-        metadata_to_set: dict[str, str] = {
-            "metadata_contract_version": str(METADATA_CONTRACT_VERSION),
-            "last_refresh_duration_seconds": str(duration),
-            "last_refresh_records_upserted": str(total_upserted),
-            "last_refresh_error_count": str(len(all_errors)),
-        }
+        metadata_to_set = run_metadata(
+            at=now,
+            seconds=duration,
+            records=total_upserted,
+            errors=len(all_errors),
+            counts_by_type=index_store.get_index_stats()["counts_by_type"],
+        )
         metadata_to_delete: list[str] = []
-
-        stats = index_store.get_index_stats()
-        metadata_to_set["content_type_counts"] = json.dumps(stats["counts_by_type"])
 
         # Persist the framework pin for get_hub_status. Written only when the
         # pin describes what the index holds; a clone failure or a tainted ref
@@ -2449,7 +2425,7 @@ def refresh(
         if fw_state.ready and (
             fw_state.deprecation_map_published or not fw_state.records_replaced_this_run
         ):
-            metadata_to_set["framework_version"] = canonicalize_framework_pin(fw_version)
+            metadata_to_set[FRAMEWORK_PIN_KEY] = canonicalize_framework_pin(fw_version)
         elif fw_state.records_purged_this_run:
             # The framework records this key described were deleted this run
             # and their replacement never landed. Leaving the old pin in place
@@ -2499,13 +2475,10 @@ def refresh(
             # docstring above). AssertionError would mean a caller-contract
             # bug, not untrusted input.
             assert fw_state.dep_map_commit_sha is not None  # nosec B101
-            metadata_to_set["deprecation_map_commit_sha"] = fw_state.dep_map_commit_sha
+            metadata_to_set[DEPRECATION_COMMIT_KEY] = fw_state.dep_map_commit_sha
 
-            if fw_state.release is not None and fw_state.release.version is not None:
-                metadata_to_set["indexed_framework_version"] = fw_state.release.version
-                metadata_to_set["indexed_framework_commits_ahead"] = str(
-                    fw_state.release.commits_ahead
-                )
+            if version_metadata := indexed_version_metadata(fw_state.release):
+                metadata_to_set |= version_metadata
             else:
                 metadata_to_delete.append("indexed_framework_version")
                 metadata_to_delete.append("indexed_framework_commits_ahead")
@@ -2523,7 +2496,6 @@ def refresh(
             # it with the preserved map from the old records.
             metadata_to_delete.extend(_FRAMEWORK_PROVENANCE_METADATA_KEYS)
 
-        metadata_to_set["last_refresh_at"] = now
         if all_errors:
             metadata_to_set["last_refresh_errored_at"] = now
 
@@ -2696,6 +2668,7 @@ register_query_commands(main)
 register_install_command(main)
 register_repos_commands(main)
 register_audit_commands(main)
+register_builds_commands(main)
 
 
 if __name__ == "__main__":

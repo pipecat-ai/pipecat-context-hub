@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from pipecat_context_hub.shared.interfaces import NoVersion
 from pipecat_context_hub.server.search_limit import SearchBusyError, SearchLimit
 from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
@@ -470,7 +471,7 @@ class TestRerankCap:
         assert scores.peak == 1
 
     async def test_limits_hold_with_five_concept_searches(self) -> None:
-        class Reader:
+        class Reader(NoVersion):
             def snapshot(self) -> Any:
                 return self
 
@@ -527,7 +528,7 @@ async def _assert_waits_then_raises(search: Awaitable[Any], release: Callable[[]
         await asyncio.wait_for(task, WAIT)
 
 
-class _FailingReader:
+class _FailingReader(NoVersion):
     """Fails one read at once and holds the others until released."""
 
     def __init__(self, fails: Callable[[str, IndexQuery], bool]) -> None:
@@ -580,7 +581,7 @@ class TestEveryChildFinishes:
                 gate.block()
                 return [0.0]
 
-        class Reader:
+        class Reader(NoVersion):
             def snapshot(self) -> Any:
                 return self
 

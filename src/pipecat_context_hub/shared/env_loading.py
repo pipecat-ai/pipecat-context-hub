@@ -29,6 +29,7 @@ from typing import Final, Literal
 from pipecat_context_hub.shared.env_keys import (
     DATABASE_URL_ENV,
     EXTRA_REPOS_ENV,
+    INDEX_VERSION_ENV,
     TAINTED_REFS_ENV,
     TAINTED_REPOS_ENV,
     split_csv,
@@ -43,6 +44,7 @@ from pipecat_context_hub.shared.paths import (
     shown_path,
 )
 from pipecat_context_hub.shared.terminal import install_output_escaping, shown
+from pipecat_context_hub.shared.versioning import LOCAL_INDEX
 
 _module_logger = logging.getLogger(__name__)
 
@@ -145,6 +147,7 @@ _KNOWN_KEYS = frozenset(
         EXTRA_REPOS_ENV,
         "PIPECAT_HUB_FRAMEWORK_VERSION",
         "PIPECAT_HUB_IDLE_TIMEOUT_SECS",
+        INDEX_VERSION_ENV,
         "PIPECAT_HUB_MAX_CONCURRENT_SEARCHES",
         "PIPECAT_HUB_PARENT_WATCH_INTERVAL",
         "PIPECAT_HUB_RERANKER_ENABLED",
@@ -337,6 +340,7 @@ def scratch_env(data_dir: Path) -> dict[str, str]:
         **os.environ,
         _DATA_DIR_ENV_VAR: str(data_dir),
         DATABASE_URL_ENV: "",
+        INDEX_VERSION_ENV: LOCAL_INDEX,  # a version needs that database
         _CONFIG_FILE_ENV_VAR: "",
     }
 
@@ -625,9 +629,18 @@ def _coerce_config_value(key: str, value: object, *, warn: bool) -> str | None:
     """The string ``load_global_config`` sets for a raw config.toml value, or ``None`` (skipped).
 
     The one coercion rule: a scalar via ``str()``, a homogeneous scalar array
-    joined with commas (no element may contain one); anything else is skipped.
+    joined with commas (no element may contain one); anything else is skipped. So
+    is a version of the index that is not a string.
     ``warn`` is False for read-only callers that report the skip themselves.
     """
+    if _environment_key(key) == INDEX_VERSION_ENV and not isinstance(value, str):
+        if warn:
+            _module_logger.warning(
+                'config.toml key %r needs quotes, such as "1.20": without them TOML reads the '
+                "number 1.2, which is another version; skipping",
+                key,
+            )
+        return None
     if isinstance(value, list):
         if not _is_homogeneous_scalar_array(value):
             if warn:

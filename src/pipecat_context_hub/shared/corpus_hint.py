@@ -26,6 +26,7 @@ from collections.abc import Iterable, Mapping, Set
 from typing import Any, Protocol
 
 from pipecat_context_hub.shared.exclusion_folds import taint_matcher
+from pipecat_context_hub.shared.index_metadata import ServedVersion
 from pipecat_context_hub.shared.interfaces import DOCS_COUNT_KEY, IndexUnavailableError
 from pipecat_context_hub.shared.repo_catalog import (
     Catalog,
@@ -43,6 +44,10 @@ class _CountsSource(Protocol):
     """The one capability :func:`indexed_repos` needs from a serving index."""
 
     def get_counts_by_repo(self) -> dict[str, int]: ...
+
+
+class _HintSource(_CountsSource, Protocol):
+    def served_version(self) -> ServedVersion | None: ...
 
 
 def indexed_repos(index_store: _CountsSource) -> frozenset[str] | None:
@@ -183,7 +188,7 @@ def _alias_matches(alias: str, forms: tuple[str, ...]) -> bool:
 
 
 def corpus_hint(
-    index_store: _CountsSource,
+    index_store: _HintSource,
     *,
     tool: str,
     args: Mapping[str, Any],
@@ -205,7 +210,7 @@ def corpus_hint(
     failed clone), so the two never overlap. Both spell slugs as the catalog
     does (unlike ``get_hub_status``'s casefolded ``indexed_repos``).
     ``add_command`` covers only groups with a repo that is neither configured
-    nor tainted.
+    nor tainted. An index of a version gets no command.
     """
     try:
         text = _query_text(tool, args)
@@ -221,9 +226,12 @@ def corpus_hint(
         indexed = indexed_repos(index_store)
         if indexed is None:
             return None
+        # What a version holds does not depend on this machine's settings, so neither
+        # command below would add to it.
+        versioned = index_store.served_version() is not None
         # Tainted repos never reach ``missing`` (``missing_repos`` drops them),
         # so ``configured`` needs no tainted subtraction of its own.
-        configured = _fold(configured_repos)
+        configured = frozenset[str]() if versioned else _fold(configured_repos)
 
         groups: list[str] = []
         not_indexed: list[str] = []
@@ -237,7 +245,7 @@ def corpus_hint(
             fresh = [s for s in missing if slug_key(s) not in configured]
             not_indexed.extend(fresh)
             no_records.extend(s for s in missing if slug_key(s) in configured)
-            if fresh:
+            if fresh and not versioned:
                 add_commands.append(_ADD_COMMAND.format(group=group.name))
         if not groups:
             return None

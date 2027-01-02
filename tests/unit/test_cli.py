@@ -36,10 +36,11 @@ from pipecat_context_hub.cli import (
     _write_serve_debug_probe,
     main,
 )
-from pipecat_context_hub.services.index.fts import METADATA_CONTRACT_VERSION
+from pipecat_context_hub.shared.index_metadata import METADATA_CONTRACT_VERSION
 from pipecat_context_hub.services.ingest.github_ingest import CloneResult, TagNotFoundError
 from pipecat_context_hub.services.ingest.pipecat_versions import FrameworkVersion
 from pipecat_context_hub.shared import env_loading
+from pipecat_context_hub.shared.index_metadata import DOCS_HASH_KEY, repo_sha_key
 from pipecat_context_hub.shared.config import HubConfig
 from pipecat_context_hub.shared.env_loading import load_global_config
 from pipecat_context_hub.shared.paths import redact_home as _redact_home
@@ -4642,11 +4643,11 @@ class TestFinding1StaleStampClearedAfterFailedMapPublish(TestRefreshRecordReplac
 class TestRepoMetadataKeys:
     def test_each_key_names_its_repo(self) -> None:
         slug = "Org/repo.name_1"
-        marker = cli_module._repo_sha_key(slug)
+        marker = repo_sha_key(slug)
         for key in (marker, *cli_module._repo_reingest_flag_keys(slug)):
             assert cli_module._repo_slug_of_key(key) == slug
             assert cli_module._repo_slug_of_sha_key(key) == (slug if key == marker else None)
-        for key in (cli_module._DOCS_HASH_KEY, "framework_version", "repo:", "repo:x", ""):
+        for key in (DOCS_HASH_KEY, "framework_version", "repo:", "repo:x", ""):
             assert cli_module._repo_slug_of_key(key) is None
             assert cli_module._repo_slug_of_sha_key(key) is None
 
@@ -6362,6 +6363,28 @@ class TestServeRerankerTelemetry:
             )
         )
         return captured_kwargs
+
+    @pytest.mark.parametrize("version", ["local", "1.19"])
+    def test_not_cached_names_a_command_that_runs_here(
+        self, tmp_path, monkeypatch, caplog, version
+    ):
+        import contextlib
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PIPECAT_HUB_INDEX_VERSION", version)
+        reopening = "pipecat_context_hub.services.index.reopening"
+        monkeypatch.setattr(f"{reopening}._require_database_for_version", lambda _storage: None)
+        with contextlib.ExitStack() as stack:
+            self._patch_common(stack, self._mock_store())
+            stack.enter_context(
+                patch(
+                    "pipecat_context_hub.shared.reranker.probe_reranker",
+                    return_value=("cross-encoder/ms-marco-MiniLM-L-6-v2", None, "not_cached"),
+                )
+            )
+            CliRunner().invoke(main, ["serve"])
+        assert ("hub refresh'" in caplog.text) == (version == "local")
+        assert ("hub builds fetch-models'" in caplog.text) == (version != "local")
 
     def test_not_cached_includes_bug_report_url(self, tmp_path, monkeypatch, caplog):
         import contextlib

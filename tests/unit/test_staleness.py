@@ -17,7 +17,8 @@ from mcp import types
 from pipecat_context_hub.cli import main
 from pipecat_context_hub.server.main import create_server
 from pipecat_context_hub.services.ingest.deprecation_map import DeprecationMap
-from pipecat_context_hub.shared.interfaces import IndexUnavailableError
+from pipecat_context_hub.shared.index_metadata import ServedVersion
+from pipecat_context_hub.shared.interfaces import IndexUnavailableError, NoVersion
 from pipecat_context_hub.shared.staleness import annotate_response, staleness_info
 
 runner = CliRunner()
@@ -25,6 +26,7 @@ runner = CliRunner()
 
 def _store_refreshed_days_ago(days: float) -> MagicMock:
     store = MagicMock()
+    store.served_version.return_value = None
     refreshed = datetime.now(timezone.utc) - timedelta(days=days)
     store.get_all_metadata.return_value = {"last_refresh_at": refreshed.isoformat()}
     store.get_index_stats.return_value = {"total": 10, "counts_by_type": {"doc": 10}}
@@ -58,12 +60,12 @@ class TestStalenessInfo:
         assert "refresh" in info["hint"]
 
     def test_missing_timestamp_returns_none(self):
-        store = MagicMock()
+        store = MagicMock(served_version=lambda: None)
         store.get_all_metadata.return_value = {}
         assert staleness_info(store) is None
 
     def test_unparseable_timestamp_returns_none(self):
-        store = MagicMock()
+        store = MagicMock(served_version=lambda: None)
         store.get_all_metadata.return_value = {"last_refresh_at": "not-a-date"}
         assert staleness_info(store) is None
 
@@ -77,14 +79,14 @@ class TestStalenessInfo:
         ],
     )
     def test_the_timestamp_of_a_refresh_is_returned_as_it_is(self, written: datetime):
-        store = MagicMock()
+        store = MagicMock(served_version=lambda: None)
         store.get_all_metadata.return_value = {"last_refresh_at": written.isoformat()}
         info = staleness_info(store)
         assert info is not None and info["last_refresh_at"] == written.isoformat()
 
     def test_a_long_timestamp_is_returned_short(self):
         """The parser accepts any number of zeros, and `get_example` leaves room for a short note."""
-        store = MagicMock()
+        store = MagicMock(served_version=lambda: None)
         long = "2020-01-01T00:00:00." + "0" * 6000 + "+00:00"
         store.get_all_metadata.return_value = {"last_refresh_at": long}
         info = staleness_info(store)
@@ -124,15 +126,37 @@ class TestStalenessInfo:
         assert staleness_info(_store_refreshed_days_ago(1)) is None
         assert staleness_info(_store_refreshed_days_ago(365)) is not None
 
+    @pytest.mark.parametrize("frozen", [False, True])
+    @pytest.mark.parametrize("published", [1, 30])
+    @pytest.mark.parametrize("checked", [None, 1, 21])
+    def test_a_version_counts_from_its_last_check(
+        self, checked: int | None, published: int, frozen: bool
+    ):
+        """Its build can be old without being outdated, and `refresh` never changes it. One that
+        was never compared counts from its build. Only a frozen one is never stale."""
+        store = _store_refreshed_days_ago(365)
+        now = datetime.now(timezone.utc)
+        when = None if checked is None else now - timedelta(days=checked)
+        live_since = now - timedelta(days=published)
+        store.served_version.return_value = ServedVersion("1.19", frozen, when, live_since)
+        info = staleness_info(store)
+        age = published if checked is None else checked
+        assert (info is not None) == (age > 7 and not frozen)
+        if info is not None:
+            assert info["last_checked_at"] == (when.isoformat() if when else None)
+            assert info["age_days"] == age
+            assert ("never been compared" in info["hint"]) == (checked is None)
+            assert "builds create --version 1.19" in info["hint"] and "refresh" not in str(info)
+
     def test_store_errors_mean_unknown(self):
-        store = MagicMock()
+        store = MagicMock(served_version=lambda: None)
         store.get_all_metadata.side_effect = RuntimeError("boom")
         assert staleness_info(store) is None
 
     def test_index_unavailable_is_skipped_quietly(self, caplog):
         """A refresh starting just before the read is an expected race: nothing
         is logged as an error."""
-        store = MagicMock()
+        store = MagicMock(served_version=lambda: None)
         store.get_all_metadata.side_effect = IndexUnavailableError("retry in 60-120 seconds")
         with caplog.at_level("WARNING", logger="pipecat_context_hub.shared.staleness"):
             assert staleness_info(store) is None
@@ -206,7 +230,7 @@ class TestBothFrontDoors:
         assert "refresh" in payload["index_staleness"]["hint"]
 
 
-class _Index:
+class _Index(NoVersion):
     """An index that a refresh can replace: 21 days old, then new."""
 
     location = "/tmp/hub"

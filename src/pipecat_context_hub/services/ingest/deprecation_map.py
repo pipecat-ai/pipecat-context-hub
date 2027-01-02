@@ -77,6 +77,10 @@ class DeprecationMap:
     load_error: Literal["missing", "unreadable"] | None = field(default=None, compare=False)
     """Set by :meth:`load` when the file could not be read, so callers can tell an
     unloadable map from a genuinely empty one. Never serialized."""
+    source: str = field(default="", compare=False)
+    """Where the map was looked for, to show to people. Never serialized."""
+    rebuilt_by: str = field(default="refresh", compare=False)
+    """The command that makes the map again. Never serialized."""
 
     def check(self, symbol: str) -> DeprecationEntry | None:
         """Look up whether a symbol is deprecated.
@@ -201,6 +205,19 @@ class DeprecationMap:
         file — closing the same failure mode round 9's registry-read guard
         covers, reached here via a write failure instead of a read failure.
         """
+        text = self.to_json()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+        try:
+            tmp_path.write_text(text, encoding="utf-8")
+            tmp_path.replace(path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        logger.info("Deprecation map saved to %s (%d entries)", path, len(self.entries))
+
+    def to_json(self) -> str:
+        """What :meth:`from_json` reads back. Raises ``ValueError`` if it could not."""
         # The writer enforces what the reader requires: a map that `load` would
         # reject as unreadable is never published, so `save` succeeding implies
         # `load` succeeds. The caller keeps the previous map (see refresh).
@@ -209,15 +226,16 @@ class DeprecationMap:
         assert isinstance(entries, dict)  # nosec B101 - to_dict's own shape
         for key, val in entries.items():
             _validate_serialized_entry(key, val)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-        try:
-            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            tmp_path.replace(path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
-        logger.info("Deprecation map saved to %s (%d entries)", path, len(self.entries))
+        return json.dumps(payload, indent=2)
+
+    @classmethod
+    def from_json(cls, text: str) -> DeprecationMap:
+        """The map that *text* holds. Raises ``ValueError`` if it is not the shape that
+        :meth:`to_dict` writes."""
+        data = json.loads(text)
+        if not isinstance(data, dict) or "entries" not in data:
+            raise ValueError("not a deprecation map")
+        return cls.from_dict(data, strict=True)
 
     @classmethod
     def load(cls, path: Path) -> DeprecationMap:
@@ -231,10 +249,7 @@ class DeprecationMap:
         ``{}`` entry off as a deprecation of its key.
         """
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or "entries" not in data:
-                raise ValueError("not a deprecation map")
-            return cls.from_dict(data, strict=True)
+            return cls.from_json(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             logger.debug("Deprecation map not found at %s", path)
             return cls(load_error="missing")

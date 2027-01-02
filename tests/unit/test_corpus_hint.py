@@ -29,14 +29,15 @@ from pipecat_context_hub.shared.corpus_hint import (
     indexed_repos,
     missing_repos,
 )
-from pipecat_context_hub.shared.interfaces import DOCS_COUNT_KEY, IndexUnavailableError
+from pipecat_context_hub.shared.interfaces import DOCS_COUNT_KEY, IndexUnavailableError, NoVersion
 from pipecat_context_hub.shared.repo_catalog import Catalog, CatalogGroup, CatalogRepo
+from pipecat_context_hub.shared.index_metadata import ServedVersion
 from pipecat_context_hub.shared.response_finish import finish_response, read_index_notes
 from pipecat_context_hub.shared.support_links import RETRIEVAL_QUALITY_ISSUE_URL
 from pipecat_context_hub.shared.types import ChunkedRecord, SearchDocsInput
 
 
-class _CountsIndex:
+class _CountsIndex(NoVersion):
     """Fake serving index exposing only ``get_counts_by_repo``."""
 
     def __init__(self, counts: Any) -> None:
@@ -46,7 +47,7 @@ class _CountsIndex:
         return self._counts
 
 
-class _RaisingIndex:
+class _RaisingIndex(NoVersion):
     def __init__(self, exc: Exception) -> None:
         self._exc = exc
 
@@ -54,7 +55,7 @@ class _RaisingIndex:
         raise self._exc
 
 
-class _NoMethodIndex:
+class _NoMethodIndex(NoVersion):
     """A fake lacking ``get_counts_by_repo`` entirely."""
 
 
@@ -475,6 +476,28 @@ class TestCorpusHint:
         assert hint["report_issue_url"] == RETRIEVAL_QUALITY_ISSUE_URL
         assert set(hint) <= _REPORT_KEYS
 
+    def test_a_version_gets_no_command(self) -> None:
+        """Neither this machine's settings nor a `refresh` change what a version holds."""
+
+        class _Version:
+            def get_counts_by_repo(self) -> dict[str, int]:
+                return {"a/b": 1}
+
+            def served_version(self) -> ServedVersion:
+                return ServedVersion("1.19", False, None, datetime.now(UTC))
+
+        for configured in (frozenset[str](), frozenset({"nv/one"})):
+            hint = corpus_hint(
+                _Version(),
+                tool="search_docs",
+                args={"query": "nvidia voice agent"},
+                configured_repos=configured,
+                tainted_repos=frozenset(),
+            )
+            assert hint is not None and hint["repos_not_indexed"] == ["nv/one"]
+            assert hint["repos_configured_no_records"] == []
+            assert not hint.keys() & {"add_command", "refresh_command"}
+
     def test_fully_indexed_group_gives_no_hint(self) -> None:
         assert _hint("nvidia voice agent", {"nv/one": 4}) is None
 
@@ -774,8 +797,9 @@ class TestCorpusHintCatalogLoadFailure:
 
 class TestCorpusHintNeverTouchesNetworkOrEmbeddings:
     @pytest.mark.usefixtures("hint_catalog")
-    def test_only_the_counts_method_is_called(self) -> None:
-        store = MagicMock(spec=["get_counts_by_repo"])
+    def test_only_the_counts_and_the_version_are_read(self) -> None:
+        store = MagicMock(spec=["get_counts_by_repo", "served_version"])
+        store.served_version.return_value = None
         store.get_counts_by_repo.return_value = {}
         assert _hint("nvidia", index=store) is not None
         store.get_counts_by_repo.assert_called_once_with()
@@ -1038,6 +1062,7 @@ class TestFinishResponse:
             return '{"hits": []}'
 
         index = MagicMock()
+        index.served_version.return_value = None
         index.get_index_stats.return_value = {"total": 1, "counts_by_type": {}}
         index.get_all_metadata.return_value = {}
         monkeypatch.setattr(module, "_matchable", spy)

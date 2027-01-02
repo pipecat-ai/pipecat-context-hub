@@ -14,6 +14,7 @@ import re
 import shutil
 import stat
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -239,6 +240,15 @@ def _force_rmtree(path: Path) -> None:
     shutil.rmtree(path)
 
 
+def commit_is_tainted(commit_sha: str, tainted_refs: Iterable[str]) -> bool:
+    """Whether one of *tainted_refs* is a prefix of *commit_sha*. Needs no clone."""
+    sha = commit_sha.lower()
+    return any(
+        _HEX_SHA_RE.fullmatch(ref.strip()) and sha.startswith(ref.strip().lower())
+        for ref in tainted_refs
+    )
+
+
 def repo_ref_is_tainted(repo_path: Path, commit_sha: str, tainted_refs: set[str]) -> bool:
     """Return True when *commit_sha* matches a tainted commit-ish or tag name.
 
@@ -249,10 +259,8 @@ def repo_ref_is_tainted(repo_path: Path, commit_sha: str, tainted_refs: set[str]
         return False
 
     sha = commit_sha.lower()
-    for ref in tainted_refs:
-        normalized = ref.strip()
-        if normalized and _HEX_SHA_RE.fullmatch(normalized) and sha.startswith(normalized.lower()):
-            return True
+    if commit_is_tainted(sha, tainted_refs):
+        return True
 
     named_refs = [
         ref.strip()
@@ -293,6 +301,18 @@ def repo_ref_is_tainted(repo_path: Path, commit_sha: str, tainted_refs: set[str]
             return True
 
     return False
+
+
+#: Where a fetch puts the commit that the default branch has on GitHub.
+_FETCHED_HEAD = "refs/hub/HEAD"
+
+
+def _ref_commit(git_repo: GitRepo, ref: str) -> str | None:
+    """The commit of *ref*. None if there is no such ref, or it names a branch that is gone."""
+    try:
+        return str(git_repo.git.rev_parse("--verify", "--quiet", ref))
+    except GitCommandError:
+        return None
 
 
 def _resolve_origin_head_commit(git_repo: GitRepo) -> str:
@@ -1252,7 +1272,9 @@ class GitHubRepoIngester:
 
     @staticmethod
     def _fetch_origin_tags(git_repo: GitRepo, *, prune_tags: bool) -> None:
-        """Mirror origin's tags, optionally pruning releases deleted upstream.
+        """Mirror origin's branches and tags, and follow it to another default branch.
+
+        Optionally prunes releases deleted upstream.
 
         ``--prune`` alone does not remove ordinary local tags. ``--prune-tags``
         makes the local ``refs/tags`` namespace follow origin, so ``latest``
@@ -1265,7 +1287,13 @@ class GitHubRepoIngester:
         args = ["origin", "--tags", "--prune"]
         if prune_tags:
             args.append("--prune-tags")
-        git_repo.git.fetch(*args)
+        # Git moves origin/HEAD only when it clones. So the same fetch also gets the commit of
+        # GitHub's default branch, and only if that is another one does it ask for the name.
+        # As a pattern, because a repo without a default branch is then no error.
+        git_repo.git(c=f"remote.origin.fetch=+HEAD*:{_FETCHED_HEAD}*").fetch(*args)
+        fetched = _ref_commit(git_repo, _FETCHED_HEAD)
+        if fetched is not None and fetched != _ref_commit(git_repo, "refs/remotes/origin/HEAD"):
+            git_repo.git.remote("set-head", "origin", "--auto")
 
     @staticmethod
     def _origin_tag_commit(git_repo: GitRepo, tag: str) -> str | None:
@@ -1354,6 +1382,15 @@ class GitHubRepoIngester:
         raise TagNotFoundError(
             f"Tag '{tag}' not found in repository. Available tags (latest 5): {newest}"
         )
+
+    def ensure_commit(self, repo_path: Path, commit_sha: str) -> None:
+        """Fetch *commit_sha* by its name unless the clone has it. Branches leave a commit
+        behind when they are rewritten or deleted."""
+        git = GitRepo(str(repo_path)).git
+        try:
+            git.cat_file("-e", f"{commit_sha}^{{commit}}")
+        except GitCommandError:
+            git.fetch("origin", commit_sha)
 
     def checkout_commit(self, repo_path: Path, commit_sha: str) -> None:
         """Reset the local working tree to a specific commit."""

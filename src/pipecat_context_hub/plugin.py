@@ -116,6 +116,7 @@ def _build(name: str, *, hidden: bool) -> typer.Typer:
             # shows in full.
             short_help=command.get_short_help_str(limit=_SHORT_HELP_LIMIT),
             context_settings=_PASSTHROUGH,
+            hidden=command.hidden,
         )(_passthrough(command_name, prog_name))
 
     @built.callback(invoke_without_command=True)

@@ -760,7 +760,6 @@ the indexed pipecat version; re-verify against the current registry if they drif
     `search-examples` does not return chunks for a README that has "storage". Unit-side
     counterparts: `test_get_example_answers_as_frozen`,
     `test_a_tag_that_only_the_readme_names_is_not_found`.
-
 77. **Examples with code only in subfolders.** After a `refresh --force`, run
     `uv run pipecat-context-hub search-examples "twilio inbound call" --repo pipecat-ai/pipecat-examples`
     and `search-examples "simple chatbot client and server" --repo pipecat-ai/pipecat-examples`.
@@ -773,6 +772,17 @@ the indexed pipecat version; re-verify against the current registry if they drif
     find examples under `open-telemetry/`, and `p2p-webrtc/voice-agent/bot.py` must be indexed.
     Offline counterparts: `assert_no_example_dir_missed` in `tests/smoke/invariants.py` and
     `TestRootLevelLayouts` in `tests/unit/test_github_ingest.py`.
+78. **Versioned builds (when `builds/`, `postgres_versions.py` or `cli_builds.py` change).**
+    Against a scratch database, as in item 70, run `builds create --version 1.19`, then
+    `builds create --version 1.18 --docs-commit 238861c6356aa26f90afc36f733edf6a191278a9`
+    (about 20 minutes each). `builds show` lists 1.18 as `frozen by 1.19.0`. Running the second
+    command again without `--docs-commit` says that 1.18 is up to date. With
+    `PIPECAT_HUB_INDEX_VERSION=1.19`, `search-api "S3RecordingStorage"` finds
+    `pipecat.audio.recording.s3`; with `1.18`, no hit names it, and `status` reports
+    `indexed_framework_version` 1.18.0. `builds show 1.19 --lock > FILE`, then
+    `builds create --lock FILE --force`: `record_digest` in `builds show 1.19 --report` stays the same.
+    With an empty `HF_HOME`, `builds fetch-models` exits 0, and a search of 1.19 then works there.
+    Unit-side counterpart: `tests/integration/test_builds_create.py`.
 
 If any of these fail, investigate before merging — the unit test suite will
 not catch the regression.

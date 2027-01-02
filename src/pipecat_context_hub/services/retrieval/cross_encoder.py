@@ -19,6 +19,7 @@ from typing import Protocol, cast
 
 from pipecat_context_hub.services.retrieval.rerank_window import best_window
 from pipecat_context_hub.shared.config import _ALLOWED_RERANKER_MODELS
+from pipecat_context_hub.shared.model_loading import download_command
 from pipecat_context_hub.shared.types import IndexResult
 
 logger = logging.getLogger(__name__)
@@ -89,9 +90,9 @@ class CrossEncoderReranker:
                 logger.info("Cross-encoder loaded: %s", self._model_name)
             except Exception:
                 logger.warning(
-                    "Cross-encoder model '%s' not available — disabling. "
-                    "Run 'pipecat-context-hub refresh' to pre-download.",
+                    "Cross-encoder model '%s' not available — disabling. Run '%s' to pre-download.",
                     self._model_name,
+                    download_command(),
                 )
                 self._available = False
 
@@ -137,7 +138,7 @@ class CrossEncoderReranker:
         )
 
     def ensure_model(self) -> None:
-        """Pre-download the model (called during ``refresh`` CLI command).
+        """Pre-download the model (called by ``services.embedding.download_models``).
 
         Safe to call even if the model is already cached — ``CrossEncoder``
         will use the cached version. Runs synchronously.

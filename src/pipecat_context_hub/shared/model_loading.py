@@ -1,14 +1,23 @@
-"""Environment defaults for quiet, offline-first model loading.
+"""Which command downloads the models, and environment defaults for loading them quietly offline.
 
-Shared by the CLI query commands and ``serve`` — the two places that *load*
-already-downloaded models. ``refresh`` must never call this: it is the one
-code path that downloads models, and offline mode would break first-time
-setup.
+``refresh``, ``builds create`` and ``builds fetch-models`` download them
+(``services.embedding.download_models``). The CLI query commands and ``serve`` only *load* what
+is there, and only those two call :func:`quiet_model_loading`: offline mode would break a download.
 """
 
 from __future__ import annotations
 
 import os
+
+from pipecat_context_hub.shared.config import configured_index_version
+from pipecat_context_hub.shared.versioning import LOCAL_INDEX
+
+
+def download_command() -> str:
+    """The command that downloads the models on this machine. ``refresh`` refuses to run where
+    ``PIPECAT_HUB_INDEX_VERSION`` names a version, and would build an index that nobody reads."""
+    command = "refresh" if configured_index_version() == LOCAL_INDEX else "builds fetch-models"
+    return f"pipecat-context-hub {command}"
 
 
 def quiet_model_loading() -> None:
@@ -20,12 +29,10 @@ def quiet_model_loading() -> None:
 
     - ``HF_HUB_OFFLINE=1`` skips huggingface_hub's ~20 HEAD revalidation
       requests per model load — seconds of latency and a network dependency
-      that loading a *cached* model shouldn't have. Safe for callers that
-      only load: a non-empty index implies ``refresh`` already downloaded
-      the models on this machine (``serve`` refuses to start otherwise, and
-      it probes rather than downloads the reranker). In the rare
-      cache-wiped-but-index-survived case, the loader's error names the
-      offline mode; set ``HF_HUB_OFFLINE=0`` and re-run.
+      that loading a *cached* model shouldn't have. An index in the data dir
+      implies that ``refresh`` downloaded the models on this machine. One in
+      Postgres doesn't: another machine may have built it. Then, and if the
+      cache was wiped, the message names :func:`download_command`.
     - Progress bars are an interactive affordance; in captured CLI output
       they are agent-context noise, and in ``serve``'s MCP logs they bury the
       one-line telemetry operators grep for.

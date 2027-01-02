@@ -21,6 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from pipecat_context_hub.shared.interfaces import NoVersion
 from pipecat_context_hub.server.main import _SERVER_VERSION
 from pipecat_context_hub.services.index.fts import FTSIndex
 from pipecat_context_hub.services.index.reopening import (
@@ -210,6 +211,7 @@ class TestHandleGetHubStatus:
         data_dir: Path | None = None,
     ) -> MagicMock:
         store = MagicMock()
+        store.served_version.return_value = None
         store.get_index_stats.return_value = stats or {
             "total": 0,
             "counts_by_type": {},
@@ -389,6 +391,7 @@ class TestHubStatusReadsOffTheLoop:
             return run
 
         store = MagicMock()
+        store.served_version.return_value = None
         store.get_index_stats.side_effect = read(
             {"total": 0, "counts_by_type": {}, "commit_shas": []}, block=True
         )
@@ -447,7 +450,7 @@ repos = [{ slug = "gamma/one" }]
 """
 
 
-class _StatusStore:
+class _StatusStore(NoVersion):
     """Fake serving index for status: counts, stats, metadata, location only."""
 
     location = "/tmp/hub"
@@ -469,7 +472,7 @@ class _StatusStore:
         return self._counts
 
 
-class _NoCountsStore:
+class _NoCountsStore(NoVersion):
     """Like ``_StatusStore`` but lacking ``get_counts_by_repo`` entirely."""
 
     location = "/tmp/hub"
@@ -688,6 +691,7 @@ class TestHubStatusUnreadableCounts:
 
     async def test_bare_magicmock_store(self, catalog_text):
         store = MagicMock()
+        store.served_version.return_value = None
         store.get_index_stats.return_value = {"total": 0, "counts_by_type": {}, "commit_shas": []}
         store.get_all_metadata.return_value = {}
         store.location = "/tmp/hub"

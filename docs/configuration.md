@@ -8,11 +8,12 @@ Part of the [Pipecat Context Hub README](README.md). This file owns the `PIPECAT
 |----------|---------|-------------|
 | `PIPECAT_HUB_DATA_DIR` | `~/.pipecat-context-hub` | Location of the index, its metadata and the repo clones. With `PIPECAT_HUB_DATABASE_URL`, only of the clones and the list of deprecated APIs. Consumers of the metadata contract must honour it |
 | `PIPECAT_HUB_DATABASE_URL` | *(unset)* | Keep the index in this Postgres database instead of in Chroma and SQLite files. See [Keeping the index in Postgres](#keeping-the-index-in-postgres) |
+| `PIPECAT_HUB_INDEX_VERSION` | `local` | Which index of that database to read: a version that `builds create` made (`1.19`, `head`, or `latest` for the newest release), or `local`, the one that `refresh` writes. Another value than `local` needs `PIPECAT_HUB_DATABASE_URL`: without it, `serve` and the query commands stop with exit code 2. `refresh` refuses to run with another value. See [Versioned builds](cli.md#versioned-builds) |
 | `PIPECAT_HUB_EXTRA_REPOS` | *(empty)* | Comma-separated repo slugs to ingest alongside defaults (case-insensitive: a case variant of a slug already listed is ignored, the first spelling wins) |
 | `PIPECAT_HUB_FRAMEWORK_VERSION` | `latest` | Pin the framework repo to a specific git tag (e.g. `v0.0.96`), `latest` for its newest release tag, or `head` (or `main`) for its default branch |
 | `PIPECAT_HUB_TAINTED_REPOS` | *(empty)* | Comma-separated repo slugs to skip entirely (matched case-insensitively) |
-| `PIPECAT_HUB_TAINTED_REFS` | *(empty)* | Comma-separated `org/repo@ref` entries to skip (matched exactly) |
-| `PIPECAT_HUB_STALE_AFTER_DAYS` | `7` | Index age (days) after which tool responses carry an `index_staleness` field with a refresh hint. `0` disables |
+| `PIPECAT_HUB_TAINTED_REFS` | *(empty)* | Comma-separated `org/repo@ref` entries to skip (matched exactly; `builds create` ignores the case of the repo) |
+| `PIPECAT_HUB_STALE_AFTER_DAYS` | `7` | Index age (days) after which tool responses carry an `index_staleness` field. Its hint names `refresh` for the local index and `builds create` for a version, whose age counts from when it was last compared with its sources. `0` disables |
 | `PIPECAT_HUB_RERANKER_ENABLED` | `1` | Set to `0` to disable cross-encoder reranking |
 | `PIPECAT_HUB_RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Swap reranker model. Allowed: `cross-encoder/ms-marco-MiniLM-L-6-v2` (~91 MB), `cross-encoder/ms-marco-MiniLM-L-12-v2` (~134 MB), `cross-encoder/ms-marco-TinyBERT-L-2-v2` (~18 MB) |
 | `PIPECAT_HUB_IDLE_TIMEOUT_SECS` | `1800` | stdio only. Idle backstop: exit `serve` if no MCP request arrives for this many seconds. **Auto-disabled** when `serve` has reliable client-death detection (direct-parent launch, or `uv run` with a resolvable grandparent) — it would otherwise reap a warm hub mid-session. Stays armed when detection is unavailable (Windows, parent-watch disabled, unresolved grandparent). Set an explicit value (incl. `0`) to override the auto-decision. |
@@ -97,13 +98,17 @@ are left as they were. The two are separate: a `refresh` updates only the one in
   (`ALTER SCHEMA <schema> OWNER TO <user>`). The owner of an extension cannot be changed: it has to
   be dropped and created again as a trusted user. `DROP EXTENSION vector CASCADE` also deletes
   every column of vectors in the database, those of other programs too, so run
-  `refresh --reset-index` afterwards.
+  `refresh --reset-index` afterwards, and `builds create --version <version> --force` for each
+  [version](cli.md#versioned-builds).
 - **`refresh` writes only to a schema of its own user.** The owner of the schema `pipecat_hub`, or
   of the tables `build`, `metadata` and `live` in it, could make a write run their code with the
   rights of the hub's user. So `refresh` stops with exit code 2, before it writes to them, unless
   each of them belongs to its user or to a superuser. This happens when you change the user that
   runs `refresh`, or when another user of a shared database made the schema first. Run `refresh`
   as the owner, or drop the schema (`DROP SCHEMA pipecat_hub CASCADE`) and build the index anew.
+  Dropping it also deletes every [version](cli.md#versioned-builds), with its lock, and each has to
+  be built again. So if they are yours, save the locks first (`builds show <version> --lock`), for
+  `builds create --lock`.
 - **Readers trust the owner of the index.** `serve` and the query commands may run as another user
   than `refresh`, so they do not check who made the schema. Whoever owns it decides what they
   answer, and can make a read run code with the rights of the reading user. If others can create
@@ -159,9 +164,10 @@ are left as they were. The two are separate: a `refresh` updates only the one in
 - **Results** are the same as with the files for keyword search. For meaning-based search,
   Postgres compares every record and Chroma uses an approximation, so Postgres can find a
   close match that Chroma misses.
-- **The data directory is still used**, for the clones of the repos and for the list of
-  deprecated APIs. So run `refresh` on each machine that runs `serve`: another machine's
-  `serve` finds the index, but `check_deprecation` reports that its data is missing until
+- **The data directory is still used**, for the clones of the repos and, with the `local` index,
+  for the list of deprecated APIs. (A version has that list in its build. A machine that serves
+  one runs `builds fetch-models`, not `refresh`.) So run `refresh` on each machine that runs
+  `serve` for the `local` index: another machine's `serve` finds the index, but `check_deprecation` reports that its data is missing until
   that machine has run `refresh` for the same Pipecat commit. There is one such file for each
   indexed Pipecat commit, `deprecation_map_pg_<commit>.json`, of about 0.6 MB. Old ones are not deleted, because
   another database may use them; you can delete them yourself.

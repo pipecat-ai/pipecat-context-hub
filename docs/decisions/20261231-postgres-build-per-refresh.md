@@ -26,7 +26,7 @@ A `refresh` copies the live build into tables of its own, changes the copy, and 
 
 ## Consequences
 
-- One function, `_settle_sources` in `cli.py`, makes the rule true for every source just before `publish()`. No other code decides what goes live.
+- One function, `_settle_sources` in `cli.py`, makes the rule true for every source just before `publish()`. No other code decides what a `refresh` makes live. The versions of `builds create` are not made by a refresh: see `20270101-versioned-builds.md`.
 - An error says that an ingest failed, never a count. So an ingester must report every file that it cannot read and every directory that it cannot list.
 - An error handler around an index write must let `FatalIndexError` through.
 - The build before the live one is kept for searches that still run, so the database holds up to three builds during a refresh.

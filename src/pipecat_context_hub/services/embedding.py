@@ -2,6 +2,7 @@
 
 Provides ``EmbeddingService`` (lazy-loaded ONNX Runtime encoder) and
 ``EmbeddingIndexWriter`` (decorator that auto-computes embeddings before upsert).
+``download_models`` fetches this model and the reranking one.
 """
 
 from __future__ import annotations
@@ -11,7 +12,9 @@ import logging
 import threading
 from typing import TYPE_CHECKING, Any
 
-from pipecat_context_hub.shared.config import EmbeddingConfig
+from pipecat_context_hub.services.retrieval.cross_encoder import CrossEncoderReranker
+from pipecat_context_hub.shared.config import EmbeddingConfig, HubConfig
+from pipecat_context_hub.shared.model_loading import download_command
 from pipecat_context_hub.shared.types import ChunkedRecord
 
 if TYPE_CHECKING:
@@ -40,14 +43,21 @@ class EmbeddingService:
                 from pipecat_context_hub.services.onnx_backend import OnnxTextEncoder
 
                 logger.info("Loading embedding model %s", self._model_name)
-                self._model = OnnxTextEncoder(self._model_name)
+                try:
+                    self._model = OnnxTextEncoder(self._model_name)
+                except Exception:
+                    logger.error(
+                        "The embedding model cannot be loaded. If it is not on this machine, "
+                        "run '%s'",
+                        download_command(),
+                    )
+                    raise
             return self._model
 
     def ensure_model(self) -> None:
-        """Pre-download the model weights (called during ``refresh``).
+        """Pre-download the model weights (called by :func:`download_models`).
 
-        ``refresh`` is the only code path permitted to reach the network, so
-        downloading here turns a missing model into a clear failure there
+        A missing model is then a clear failure of the command that downloads
         rather than an opaque one on the first query, where ``HF_HUB_OFFLINE``
         forbids the fetch.
         """
@@ -106,3 +116,17 @@ class EmbeddingIndexWriter:
     async def delete_by_source(self, source_url: str) -> int:
         """Delegate to the inner writer."""
         return await self._inner.delete_by_source(source_url)  # type: ignore[no-any-return]
+
+
+def download_models(config: HubConfig) -> bool:
+    """Download the models that searches need, unless they are cached.
+
+    Raises if the embedding model cannot be had. Without the reranker searches still work, so a
+    failure there is only logged. Gives whether everything that the settings ask for is ready.
+    """
+    EmbeddingService(config.embedding).ensure_model()
+    if not config.reranker.effective_enabled:
+        return True
+    reranker = CrossEncoderReranker(model_name=config.reranker.effective_model, enabled=True)
+    reranker.ensure_model()
+    return reranker.enabled

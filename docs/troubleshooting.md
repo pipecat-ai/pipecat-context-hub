@@ -27,8 +27,8 @@ Part of the [Pipecat Context Hub README](README.md).
   Variables table above. Tainted repos
   (`PIPECAT_HUB_TAINTED_REPOS`) are unaffected — they are always cleaned up,
   with or without `--prune`.
-- **`refresh` refuses to start: low disk, or another `refresh` running** —
-  `refresh` first checks free space on the data-dir volume (default 5 GB;
+- **`refresh` refuses to start: low disk, or another `refresh` or `builds create` running** —
+  `refresh` (like `builds create`) first checks free space on the data-dir volume (default 5 GB;
   `PIPECAT_HUB_MIN_FREE_GB=0` disables, other non-negative numbers set the
   threshold in GB, and an unparsable, negative, or non-finite value, or one
   too large to convert to bytes (e.g. `1e300`), silently falls back to the
@@ -181,9 +181,10 @@ Setup is in [the configuration guide](configuration.md#keeping-the-index-in-post
   client, because it can name the user and the server. A running `serve` recovers by itself once
   the database is back.
 - **`does not write to the database at …`** — the schema `pipecat_hub`, or a table in
-  it, belongs to another database user. If that user is yours, run `refresh` as that user. If not,
-  have an administrator look at who made it, and drop the schema; the next `refresh` builds the
-  index anew. The reason is in [the configuration guide](configuration.md#keeping-the-index-in-postgres).
+  it, belongs to another database user. If that user is yours, run the same command as that user. If
+  not, have an administrator look at who made it, and drop the schema. That also deletes every
+  version that `builds create` made, and the next run builds only its own index. The reason is in
+  [the configuration guide](configuration.md#keeping-the-index-in-postgres).
 - **`does not use pgvector in the database at …`** — the pgvector extension, or the schema that
   holds it, belongs to a user that the hub does not trust. Its log names that user. What to do is in
   [the configuration guide](configuration.md#keeping-the-index-in-postgres), under "pgvector has to

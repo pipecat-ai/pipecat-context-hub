@@ -22,12 +22,13 @@ from pipecat_context_hub.services.index.errors import (
 from pipecat_context_hub.services.index.fts import FTSIndex, is_transient_open_error
 from pipecat_context_hub.services.index.vector import VectorIndex
 from pipecat_context_hub.shared.config import StorageConfig
+from pipecat_context_hub.shared.interfaces import NoVersion
 from pipecat_context_hub.shared.types import ChunkedRecord, IndexQuery, IndexResult
 
 logger = logging.getLogger(__name__)
 
 
-class IndexStore:
+class IndexStore(NoVersion):
     """Unified index store satisfying both IndexWriter and IndexReader.
 
     Writes go to both ChromaDB (vector) and SQLite FTS5 (keyword) backends.

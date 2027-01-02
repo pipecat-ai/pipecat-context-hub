@@ -26,6 +26,7 @@ import random
 import re
 import shutil
 import sys
+import threading
 import time
 import uuid
 import zlib
@@ -60,6 +61,7 @@ from pipecat_context_hub.services.ingest.github_ingest import CloneResult, GitHu
 from pipecat_context_hub.services.ingest.source_ingest import SourceIngester
 from pipecat_context_hub.services.retrieval.hybrid import HybridRetriever
 from pipecat_context_hub.server.tools.get_hub_status import handle_get_hub_status
+from pipecat_context_hub.shared.index_metadata import repo_version_key
 from pipecat_context_hub.shared.config import HubConfig, StorageConfig
 from pipecat_context_hub.shared.corpus_hint import corpus_hint
 from pipecat_context_hub.shared.env_loading import load_env_layers
@@ -1458,9 +1460,7 @@ class TestBuilds:
                 conn.execute(sql.SQL("DROP ROLE {}").format(name))
 
     @pytest.mark.parametrize("owner", ["other", "writer", "superuser"])
-    @pytest.mark.parametrize(
-        "made", ["schema", "build", "metadata", "live", "all of them", "a view"]
-    )
+    @pytest.mark.parametrize("made", ["schema", *pg._SHARED_TABLES, "all of them", "a view"])
     def test_refresh_writes_only_to_what_is_safe(
         self, storage: StorageConfig, database: str, made: str, owner: str
     ) -> None:
@@ -1468,7 +1468,7 @@ class TestBuilds:
         rights of the hub's user. A superuser has those rights anyway."""
         end = uuid.uuid4().hex[:12]
         roles = {name: sql.Identifier(f"{name}_{end}") for name in ("writer", "other")}
-        tables = [name for name in ("build", "metadata", "live") if made in (name, "all of them")]
+        tables = [name for name in pg._SHARED_TABLES if made in (name, "all of them")]
 
         def url(user: str) -> str:
             if user == "superuser":
@@ -1478,10 +1478,10 @@ class TestBuilds:
         with psycopg.connect(database, autocommit=True) as conn:
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             # As the hub makes them, but for the reference to a table that need not exist.
-            reference = re.compile(r" REFERENCES pipecat_hub\.build( ON DELETE CASCADE)?")
+            reference = re.compile(r" REFERENCES pipecat_hub\.\w+( ON DELETE CASCADE)?")
             columns = {
                 name: reference.sub("", statement.split("(", 1)[1])
-                for name, statement in zip(("build", "metadata", "live"), pg._SETUP, strict=True)
+                for name, statement in zip(pg._SHARED_TABLES, pg._SETUP, strict=True)
             }
             try:
                 for role in roles.values():
@@ -1540,13 +1540,13 @@ class TestBuilds:
         """Between the check of the schema and the creation of the tables."""
         other = f"other_{uuid.uuid4().hex[:12]}"
         role = sql.Identifier(other)
-        refuse = pg.PostgresIndexStore._refuse_unsafe_objects
+        refuse = pg._refuse_unsafe_objects
 
         with psycopg.connect(database, autocommit=True) as conn:
 
-            def then_plant(store: Any) -> None:
-                refuse(store)
-                monkeypatch.setattr(pg.PostgresIndexStore, "_refuse_unsafe_objects", refuse)
+            def then_plant(writer: Any, location: str, *, command: str) -> None:
+                refuse(writer, location, command=command)
+                monkeypatch.setattr(pg, "_refuse_unsafe_objects", refuse)
                 conn.execute(sql.SQL("GRANT ALL ON SCHEMA pipecat_hub TO {}").format(role))
                 conn.execute(sql.SQL("SET ROLE {}").format(role))
                 conn.execute("CREATE TABLE pipecat_hub.live (address text, build int)")
@@ -1554,13 +1554,46 @@ class TestBuilds:
 
             conn.execute(sql.SQL("CREATE ROLE {}").format(role))
             try:
-                monkeypatch.setattr(pg.PostgresIndexStore, "_refuse_unsafe_objects", then_plant)
+                monkeypatch.setattr(pg, "_refuse_unsafe_objects", then_plant)
                 with pytest.raises(IndexUnavailableError, match=rf"hub\.live belongs .*{other}"):
                     pg.PostgresIndexStore(storage)
             finally:
                 conn.execute("RESET ROLE")
                 conn.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(role))
                 conn.execute(sql.SQL("DROP ROLE {}").format(role))
+
+    @pytest.mark.parametrize("found", ["nothing", "the tables of hub 0.11.0"])
+    def test_a_refresh_and_a_version_that_start_together(
+        self, storage: StorageConfig, database: str, found: str
+    ) -> None:
+        """They hold different locks, and even IF NOT EXISTS fails if another session makes the
+        same object meanwhile. Without a common lock, one of the two failed in every round."""
+        from pipecat_context_hub.services.index.postgres_versions import VersionIndexStore
+
+        def version() -> pg.PostgresIndexStore:
+            return VersionIndexStore(storage, "head", "1.19.0", None, None, compared=True)
+
+        def start(make: Callable[[], pg.PostgresIndexStore]) -> None:
+            together.wait(timeout=30)
+            make().close()
+
+        pg.PostgresIndexStore(storage).close()
+        for _ in range(5):
+            with psycopg.connect(database, autocommit=True) as conn:
+                if found == "nothing":
+                    conn.execute("DROP SCHEMA pipecat_hub CASCADE")
+                else:
+                    conn.execute(
+                        "DROP TABLE pipecat_hub.locked_build, pipecat_hub.latest,"
+                        " pipecat_hub.version"
+                    )
+            together = threading.Barrier(2)
+            with ThreadPoolExecutor(2) as pool:
+                for started in [
+                    pool.submit(start, lambda: pg.PostgresIndexStore(storage)),
+                    pool.submit(start, version),
+                ]:
+                    started.result(timeout=60)
 
     def test_connections_notice_a_dead_peer(self, storage: StorageConfig, serving: Any) -> None:
         """Otherwise a call hangs for minutes, and a refresh that vanished keeps its lock."""
@@ -2357,7 +2390,7 @@ class _World:
         patch.setattr(
             pipecat_versions,
             "describe_framework_checkout",
-            lambda path, commit: pipecat_versions.FrameworkVersion(_VERSIONS[commit], 0),
+            lambda path, commit, *_: pipecat_versions.FrameworkVersion(_VERSIONS[commit], 0),
         )
         patch.setattr(EmbeddingService, "ensure_model", lambda self: None)
         patch.setattr(EmbeddingService, "embed_records", lambda self, records: records)
@@ -3672,7 +3705,7 @@ class TestIndexesThatShareADataDir:
         for stop in itertools.count(1):
             ended, metadata, pins = run(after, *options, stop=stop)
             if not metadata.keys() & set(cli._repo_reingest_flag_keys(_FRAMEWORK)):
-                label = metadata.get(cli._repo_version_key(_FRAMEWORK))
+                label = metadata.get(repo_version_key(_FRAMEWORK))
                 assert pins == {label and label.removesuffix("+0")}, stop
             if ended:
                 assert pins == {after[1].version}
@@ -3909,7 +3942,7 @@ class TestAddress:
         monkeypatch.setenv("PIPECAT_HUB_DATA_DIR", str(tmp_path))
         monkeypatch.setenv("PIPECAT_HUB_MIN_FREE_GB", str(10**9))
         result = CliRunner().invoke(cli.main, ["refresh", "--reset-index"])
-        assert result.exit_code == 1 and "Refusing to refresh" in result.output
+        assert result.exit_code == 1 and "Refusing to run `refresh`" in result.output
 
     def test_smoke_script_leaves_the_database_alone(self, tmp_path: Path, monkeypatch: Any) -> None:
         """Its refreshes taint and purge repos, which must never reach the operator's index."""
@@ -3919,17 +3952,21 @@ class TestAddress:
         config_file.chmod(0o600)
         monkeypatch.setenv("PIPECAT_HUB_CONFIG_FILE", str(config_file))
         monkeypatch.setenv("PIPECAT_HUB_DATABASE_URL", "postgresql://db/from-env")
+        monkeypatch.setenv("PIPECAT_HUB_INDEX_VERSION", "1.19")
         env = script._scratch_env(tmp_path / "scratch", tainted_repos="a/b")
         for key in [key for key in os.environ if key.startswith("PIPECAT_HUB_")]:
             monkeypatch.delenv(key)
         for key, value in env.items():
             monkeypatch.setenv(key, value)
-        (tmp_path / ".env").write_text("PIPECAT_HUB_DATABASE_URL=postgresql://db/from-dotenv\n")
+        (tmp_path / ".env").write_text(
+            "PIPECAT_HUB_DATABASE_URL=postgresql://db/from-dotenv\nPIPECAT_HUB_INDEX_VERSION=1.18\n"
+        )
         monkeypatch.chdir(tmp_path)
         load_env_layers()
         storage = StorageConfig()
         assert storage.database_url is None
         assert storage.data_dir == tmp_path / "scratch"
+        assert storage.index_version == "local"  # `refresh` refuses any other
 
     def test_every_script_that_refreshes_stays_off_the_database(self) -> None:
         """A data dir of its own does not isolate a `refresh` any more."""
@@ -3939,7 +3976,8 @@ class TestAddress:
         }
         isolated = {
             ".py": "env = scratch_env(|env=scratch_env(",
-            ".sh": 'export PIPECAT_HUB_DATABASE_URL="" PIPECAT_HUB_CONFIG_FILE=""',
+            ".sh": 'export PIPECAT_HUB_DATABASE_URL="" PIPECAT_HUB_CONFIG_FILE=""'
+            ' PIPECAT_HUB_INDEX_VERSION="local"',
         }
         found = set()
         for folder in ("scripts", "dashboard", "tests/integration", "tests/benchmarks"):

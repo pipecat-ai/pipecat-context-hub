@@ -12,6 +12,16 @@ This changelog retains repository and Context Hub package history.
 
 ## [Unreleased]
 
+### Added
+- **Several Pipecat versions in one Postgres database**, for shared hubs. `builds create --version
+  1.19` (or `head`) makes an index from one recorded commit of the docs and of each repo, checks it
+  and publishes it. A version that a newer release has ended is frozen: it keeps what it was built
+  from. `builds show` lists the versions, and `PIPECAT_HUB_INDEX_VERSION` chooses the one that a hub
+  answers from. Existing indexes work as before, and so does `refresh`, but it refuses to run while
+  `PIPECAT_HUB_INDEX_VERSION` names a version: unset it to refresh the local index. On a machine that only serves
+  versions, `builds fetch-models` downloads the models, and `install` does so instead of a `refresh`. `get_hub_status` has two new fields,
+  `index_version` and `index_version_checked_at`. See "Versioned builds" in `docs/cli.md`.
+
 ### Changed
 - **Lockfiles are no longer indexed as examples** (`package-lock`, `npm-shrinkwrap`, `shrinkwrap`,
   `pnpm-lock`, `pnpm-lock.<branch>`, `packages.lock`, `packages.<project>.lock`, `conda-lock`,
@@ -53,6 +63,8 @@ This changelog retains repository and Context Hub package history.
   paths and links of its files had the wrong case. It is now a folder like any other, as on Linux.
 - **Config and nested files beside the scripts of a flat `examples/foundational/` have an
   `execution_mode`, tags and `key_files`.** Only the scripts had them.
+- **`refresh` follows a repo to another default branch.** The branch was read only when the repo was
+  cloned, so a clone stayed on the old one, or took any branch once the old one was deleted.
 
 ## [0.11.0] - 2026-12-31
 

@@ -705,6 +705,42 @@ class TestInstallCommand:
         refresh.assert_not_called()
 
 
+class TestInstallWhereAVersionIsChosen:
+    """`refresh` refuses to run there, so `install` failed after it had registered the client."""
+
+    @pytest.fixture(autouse=True)
+    def _version(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PIPECAT_HUB_INDEX_VERSION", "1.19")
+
+    @pytest.mark.parametrize("add_exit_code", [0, 1])
+    def test_it_downloads_the_models(self, add_exit_code: int) -> None:
+        with (
+            patch("pipecat_context_hub.cli_install.shutil.which", return_value="/usr/bin/claude"),
+            patch(
+                "pipecat_context_hub.cli_install.subprocess.run",
+                side_effect=_absent_then_add(returncode=add_exit_code, stderr="rejected"),
+            ),
+            patch(
+                "pipecat_context_hub.services.embedding.download_models", return_value=True
+            ) as download,
+        ):
+            result = runner.invoke(main, ["install", "--client", "claude-code"])
+        download.assert_called_once()
+        assert result.exit_code == add_exit_code, result.output
+        assert "Building the index" not in result.output
+        # The download must not hide that a client was not registered.
+        assert ("Failed to register with: claude-code" in result.output) == bool(add_exit_code)
+
+    def test_without_it_the_advice_is_a_command_that_runs_here(self) -> None:
+        with patch("pipecat_context_hub.services.embedding.download_models") as download:
+            result = runner.invoke(main, ["install", "--client", "cursor", "--no-refresh"])
+        assert result.exit_code == _EXIT_MANUAL_SETUP
+        download.assert_not_called()
+        assert "`pipecat-context-hub builds fetch-models`" in result.output
+        assert "`refresh`" not in result.output
+
+
 class TestPrintConfigStaysJson:
     def test_hostile_command_prints_valid_json(self) -> None:
         """The block must parse to exactly the command with nothing raw.
