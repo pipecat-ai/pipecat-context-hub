@@ -342,14 +342,13 @@ _NON_EXAMPLE_ROOT_DIRS: frozenset[str] = frozenset(
     }
 )
 
+# Names that only a part of an application has, with indexable code in it or not
+# (``client/index.html``).
+_APP_PART_DIRS: frozenset[str] = frozenset({"client", "server", "frontend", "backend"})
+
 # Names of folders that are parts of one project, so their parent is the example. At the root
 # of a repo, where the parent is the repo, such a folder is one example.
-_PROJECT_PART_DIRS: frozenset[str] = _NON_EXAMPLE_ROOT_DIRS | {
-    "client",
-    "server",
-    "frontend",
-    "backend",
-}
+_PROJECT_PART_DIRS: frozenset[str] = _NON_EXAMPLE_ROOT_DIRS | _APP_PART_DIRS
 
 # Top-level directories to skip when the repo root IS the single example.
 # Only checked against the FIRST path component relative to the scan root —
@@ -484,16 +483,20 @@ def _discover_root_level_examples(repo_root: Path, unlisted: Unlisted | None = N
             continue
         code_files = _iter_code_files(child, unlisted)
         if any(f.suffix in _SOURCE_EXTENSIONS for f in code_files):
-            result.extend(_split_group(child, code_files))
+            result.extend(_split_group(child, code_files, unlisted))
     return result
 
 
-def _split_group(folder: Path, code_files: list[Path]) -> list[Path]:
+def _split_group(
+    folder: Path, code_files: list[Path], unlisted: Unlisted | None = None
+) -> list[Path]:
     """The examples in *folder*, whose *code_files* are all in its subfolders.
 
     Each subfolder with code is an example (``twilio-chatbot/inbound``), unless one
     has the name of a part of a project (``simple-chatbot/server``): then *folder* is
-    one example. So it is if it has such a name itself (``server/app``), or a
+    one example. ``client``, ``server``, ``frontend`` and ``backend`` say so even without
+    code; a group can have ``docs`` or ``assets`` too, so those need code in them.
+    *folder* is also one example if it has such a name itself (``server/app``), or a
     ``requirements.txt`` of its own: that says the same as a ``pyproject.toml``, which
     is a code file and keeps a folder whole. Hidden subfolders count as neither. If only
     they hold source code, *folder* is one example. A subfolder with only config counts,
@@ -512,6 +515,7 @@ def _split_group(folder: Path, code_files: list[Path]) -> list[Path]:
     is_one_project = (
         folder.name in _PROJECT_PART_DIRS
         or not _PROJECT_PART_DIRS.isdisjoint(names)
+        or any(p.name in _APP_PART_DIRS and is_plain_dir(p) for p in list_dir(folder, unlisted))
         or is_plain_file(folder / "requirements.txt")
     )
     if is_one_project or not has_source:

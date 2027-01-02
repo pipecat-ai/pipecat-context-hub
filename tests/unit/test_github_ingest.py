@@ -1730,6 +1730,26 @@ class TestRootLevelLayouts:
         ),
         "part with only config": (["client/package.json", "bot/bot.py"], ["x"]),
         "part without code": (["docs/a.md", "one/bot.py"], ["x/one"]),
+        **{
+            f"part {part} without code": (
+                [f"{part}/index.html", "bot/main.py", "web/app.ts"],
+                ["x"],
+            )
+            for part in ("client", "server", "frontend", "backend")
+        },
+        **{
+            f"{name} without code": (
+                [f"{name}/a.md", "one/bot.py", "two/bot.py"],
+                ["x/one", "x/two"],
+            )
+            for name in ("docs", "tests", "assets", "src", ".client", "node_modules", "clients")
+        },
+        "part that is a file": (["client", "one/bot.py"], ["x/one"]),
+        "part without code beside config only": (["client/index.html", "one/a.yaml"], []),
+        "part without code one level further down": (
+            ["one/client/index.html", "one/bot.py", "two/bot.py"],
+            ["x/one", "x/two"],
+        ),
         "part one level further down": (["one/server/bot.py"], ["x/one"]),
         "hidden only": ([".claude/h.py"], ["x"]),
         "hidden source and a config-only child": ([".claude/h.py", "one/a.yaml"], ["x"]),
@@ -1764,6 +1784,16 @@ class TestRootLevelLayouts:
         assert [e.path for e in entries] == [path for path in expected if path != "."]
         assert len({e.example_id for e in entries}) == len(entries)
         assert_no_example_dir_missed(tmp_path)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_a_symlinked_part_does_not_count(self, tmp_path: Path):
+        (tmp_path / "outside").mkdir()
+        repo = tmp_path / "repo"
+        _lay_out(repo, ["bot/bot.py", "x/one/bot.py", "x/two/bot.py"])
+        (repo / "x/client").symlink_to(tmp_path / "outside")
+
+        found = [d.relative_to(repo).as_posix() for d in _find_example_dirs(repo)]
+        assert found == ["bot", "x/one", "x/two"]
 
     @pytest.mark.parametrize("part", ["client", "server", "frontend", "backend"])
     def test_a_part_of_a_project_at_the_root_is_one_example(self, tmp_path: Path, part: str):
