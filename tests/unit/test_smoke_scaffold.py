@@ -259,6 +259,65 @@ def test_copy_filtered_refuses_symlinks(tmp_path: Path) -> None:
     assert not (dst / "sub").exists(), "symlinked directory was followed"
 
 
+# The files of "kit" beside an example, and the placeholders in the snapshot.
+@pytest.mark.parametrize(
+    ("paths", "placeholders"),
+    [
+        *(
+            ([f"{part}/index.html", "bot/main.py", "web/app.ts"], [f"{part}/.gitkeep"])
+            for part in ("client", "server", "frontend", "backend")
+        ),
+        (["client/public/img/a.png", "bot/main.py"], ["client/public/img/.gitkeep"]),
+        (["client/a.png", "client/src/app.ts", "bot/main.py"], []),
+        (["client/a.png", "client/README.md", "bot/main.py"], []),
+        (["client/a.png", "client/src/", "bot/main.py"], ["client/src/.gitkeep"]),
+        (["client/", "bot/main.py"], ["client/.gitkeep"]),
+        (["client", "bot/main.py"], []),
+        (["images/a.png", "one/bot.py", "two/bot.py"], ["images/.gitkeep"]),
+    ],
+)
+def test_a_snapshot_has_the_examples_of_its_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str], placeholders: list[str]
+) -> None:
+    """Discovery decides by the name of ``client``, and a snapshot has no HTML or images."""
+    clone = tmp_path / "clone"
+    _write_bot(clone, "solo/bot.py")
+    for path in paths:
+        if path.endswith("/"):
+            (clone / "kit" / path).mkdir(parents=True)
+        else:
+            _write_bot(clone, f"kit/{path}")
+    monkeypatch.setattr(refresh_fixtures, "_FIXTURES_ROOT", tmp_path / "fixtures")
+    refresh_fixtures._rebuild_fixture("o/r", "snapshot", clone)
+    snapshot = tmp_path / "fixtures" / "snapshot"
+
+    def examples(root: Path) -> dict[str, list[str]]:
+        found = _find_example_dirs(root)
+        return {
+            d.relative_to(root).as_posix(): [
+                f.relative_to(root).as_posix() for f in _example_code_files(d, root, found)
+            ]
+            for d in found
+        }
+
+    assert examples(snapshot) == examples(clone)
+    kept = sorted(p.relative_to(snapshot / "kit").as_posix() for p in snapshot.rglob(".gitkeep"))
+    assert kept == placeholders
+
+
+@pytestmark_symlinks
+def test_a_folder_with_only_links_is_kept_without_them(tmp_path: Path) -> None:
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside/a.py").write_text("x = 1\n")
+    (tmp_path / "clone/client").mkdir(parents=True)
+    (tmp_path / "clone/client/linked").symlink_to(tmp_path / "outside", target_is_directory=True)
+    (tmp_path / "clone/client/a.py").symlink_to(tmp_path / "outside/a.py")
+
+    refresh_fixtures._copy_filtered(tmp_path / "clone", tmp_path / "snapshot")
+    found = [p.relative_to(tmp_path / "snapshot") for p in (tmp_path / "snapshot").rglob("*")]
+    assert sorted(p.as_posix() for p in found) == ["client", "client/.gitkeep"]
+
+
 @pytestmark_symlinks
 def test_the_taxonomy_skips_symlinked_example_dirs(tmp_path: Path) -> None:
     repo = tmp_path / "repo"

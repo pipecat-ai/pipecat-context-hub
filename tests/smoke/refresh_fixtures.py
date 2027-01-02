@@ -19,7 +19,8 @@ For each repo in the vendored ``FIXTURE_PINS.json``:
 2. Copy over ``examples/`` (if present), ``pyproject.toml``, and ``README.md``
    into the vendored fixture root.
 3. Strip ``.git/``, binaries (anything not matching the allowed suffix list),
-   and any stray build artefacts.
+   and any stray build artefacts. A folder that loses all its files keeps a
+   ``.gitkeep``.
 4. Update ``FIXTURE_PINS.json`` with the new SHA + capture date.
 
 The vendored fixture tree is tree-only: no ``.git`` directory and no history.
@@ -123,6 +124,9 @@ def _copy_filtered(src: Path, dst: Path) -> None:
     Symlinks in upstream clones are never followed — a malicious (or just
     buggy) example directory containing ``link -> /etc`` could otherwise
     cause the copy to escape the clone root.
+
+    A folder without a copied file below it gets a ``.gitkeep``: discovery decides
+    by the name of a folder such as ``client/``, whether it holds code or not.
     """
     if not src.exists():
         return
@@ -137,6 +141,9 @@ def _copy_filtered(src: Path, dst: Path) -> None:
         if entry.name == ".git":
             continue
         _copy_filtered(entry, dst / entry.name)
+    if not dst.exists():
+        dst.mkdir(parents=True)
+        (dst / ".gitkeep").touch()
 
 
 # Top-level dirs that are never vendored from a root-layout repo, so the fixture

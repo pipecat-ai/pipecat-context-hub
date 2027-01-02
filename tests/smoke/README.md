@@ -57,7 +57,8 @@ uv run python tests/smoke/refresh_fixtures.py
 The script performs a shallow clone of each repo in `FIXTURE_PINS.json` at
 `main`, copies `examples/` + `pyproject.toml` + `README.md` into the vendored
 tree, strips `.git/` and binaries, and rewrites `FIXTURE_PINS.json` with the
-new SHA + date.
+new SHA + date. A folder that loses all its files keeps a `.gitkeep`, because
+discovery looks at the names of folders too.
 
 Flags:
 
