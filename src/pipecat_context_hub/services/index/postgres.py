@@ -1002,6 +1002,10 @@ class PostgresIndexStore(NoVersion):
         for name in ("keepalives_idle", "keepalives_interval", "keepalives_count"):
             conn.execute(f"SET tcp_{name} = {_KEEPALIVE[name]:d}")
         _take_write_lock(conn, self.location, versions=self._address != LOCAL_INDEX)
+        # A `refresh` and a build of a version hold different locks, so both can get here at
+        # once, and even IF NOT EXISTS fails if another session makes the same object meanwhile.
+        # If a statement in between fails, the connection is closed, which releases this too.
+        conn.execute("SELECT pg_advisory_lock(hashtextextended('pipecat_hub:setup', 0))")
         pgvector = self._find_pgvector()
         # Also looked up first: even with IF NOT EXISTS it needs CREATE on the database.
         if not conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'pipecat_hub'").fetchone():
@@ -1012,6 +1016,7 @@ class PostgresIndexStore(NoVersion):
         # Again, because IF NOT EXISTS also accepts what someone else made until then. From
         # here on only the owners just checked can replace a table.
         _refuse_unsafe_objects(conn, self.location, command=self._command)
+        conn.execute("SELECT pg_advisory_unlock(hashtextextended('pipecat_hub:setup', 0))")
 
         # Before the copy, which needs the space.
         self._drop_old_builds()

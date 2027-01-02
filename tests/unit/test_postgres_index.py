@@ -26,6 +26,7 @@ import random
 import re
 import shutil
 import sys
+import threading
 import time
 import uuid
 import zlib
@@ -1560,6 +1561,39 @@ class TestBuilds:
                 conn.execute("RESET ROLE")
                 conn.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(role))
                 conn.execute(sql.SQL("DROP ROLE {}").format(role))
+
+    @pytest.mark.parametrize("found", ["nothing", "the tables of hub 0.11.0"])
+    def test_a_refresh_and_a_version_that_start_together(
+        self, storage: StorageConfig, database: str, found: str
+    ) -> None:
+        """They hold different locks, and even IF NOT EXISTS fails if another session makes the
+        same object meanwhile. Without a common lock, one of the two failed in every round."""
+        from pipecat_context_hub.services.index.postgres_versions import VersionIndexStore
+
+        def version() -> pg.PostgresIndexStore:
+            return VersionIndexStore(storage, "head", "1.19.0", None, None, compared=True)
+
+        def start(make: Callable[[], pg.PostgresIndexStore]) -> None:
+            together.wait(timeout=30)
+            make().close()
+
+        pg.PostgresIndexStore(storage).close()
+        for _ in range(5):
+            with psycopg.connect(database, autocommit=True) as conn:
+                if found == "nothing":
+                    conn.execute("DROP SCHEMA pipecat_hub CASCADE")
+                else:
+                    conn.execute(
+                        "DROP TABLE pipecat_hub.locked_build, pipecat_hub.latest,"
+                        " pipecat_hub.version"
+                    )
+            together = threading.Barrier(2)
+            with ThreadPoolExecutor(2) as pool:
+                for started in [
+                    pool.submit(start, lambda: pg.PostgresIndexStore(storage)),
+                    pool.submit(start, version),
+                ]:
+                    started.result(timeout=60)
 
     def test_connections_notice_a_dead_peer(self, storage: StorageConfig, serving: Any) -> None:
         """Otherwise a call hangs for minutes, and a refresh that vanished keeps its lock."""
