@@ -23,7 +23,9 @@ from typing import Any, Literal
 
 import click
 
+from pipecat_context_hub.shared.model_loading import download_command
 from pipecat_context_hub.shared.terminal import echo, echo_json
+from pipecat_context_hub.shared.versioning import LOCAL_INDEX
 
 # MCP server name registered with the client. Matches the command name, and the
 # name the agent guides tell coding agents to look for.
@@ -392,8 +394,9 @@ def install_command(
 
     \b
     Configures every detected client CLI (Claude Code, Codex) unless --client
-    is given, then runs the first refresh. MCP servers are read at session
-    start, so restart your agent afterwards.
+    is given, then runs the first refresh. Where PIPECAT_HUB_INDEX_VERSION
+    names a version, it downloads the models instead. MCP servers are read at
+    session start, so restart your agent afterwards.
 
     \b
     A fresh Claude Code entry is registered at Claude's `user` scope, so it
@@ -410,6 +413,7 @@ def install_command(
     3 path, as does a machine with no client CLI installed.
     """
     from pipecat_context_hub.cli import refresh
+    from pipecat_context_hub.cli_builds import fetch_models_command
 
     command = _server_command()
 
@@ -452,8 +456,15 @@ def install_command(
                 echo(f"  registration failed for {client}.", err=True)
                 failures.append(client)
 
-    if no_refresh:
+    # `refresh` refuses to run where a version is chosen. Its index is in the database already.
+    serves_version = ctx.obj["config"].storage.index_version != LOCAL_INDEX
+    if no_refresh and serves_version:
+        echo(f"\nSkipped the models. Run `{download_command()}` before the first query.")
+    elif no_refresh:
         echo("\nSkipped index build. Run `refresh` before the first query.")
+    elif serves_version:
+        echo("\nDownloading the models that searches need...")
+        ctx.invoke(fetch_models_command)
     else:
         echo("\nBuilding the index (first run downloads models; allow several minutes)...")
         ctx.invoke(refresh)

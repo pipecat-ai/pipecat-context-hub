@@ -274,6 +274,7 @@ PIPECAT_HUB_INDEX_VERSION=1.19 pipecat-context-hub serve   # answer from that ve
 - **A machine that only serves versions needs the models.** `serve` and the queries download
   nothing, and `refresh` refuses to run where `PIPECAT_HUB_INDEX_VERSION` names a version.
   `builds fetch-models` downloads the two models if they are missing. It needs no database.
+  `install` does the same there, instead of a `refresh`.
 - **A build that fails is not published**, and the one that was live stays live. Any file that
   cannot be read fails it, and so does a check: a repo without records (unless
   `data/hosted_sources.toml` marks it `may_be_empty`), a search that finds nothing, or less than
