@@ -10,6 +10,7 @@
 ## Completed Tasks
 | Date | Type | Name | Status | Assignee | Branch | Plan |
 |---|---|---|---|---|---|---|
+| 2027-01-01 | fix | Index the example folders whose code is only in subfolders, in repos without `examples/` | Complete (PR #188) | vr000m | `claude/project-thread-fmj6qx` | _(no plan file)_ |
 | 2026-12-30 | refactor | Store each example README once instead of in every chunk, in SQLite and Postgres | Completed | vr000m | `refactor/readme-stored-once` | `20261230-refactor-readme-stored-once.md` |
 | 2026-12-30 | fix | `get_example` returned one chunk as the file; rebuild the whole file from the index, say what an answer holds (`scope`), read long files with `line_start` | Completed | vr000m | `fix/get-example-full-file` | `20261230-fix-get-example-full-file.md` |
 | 2026-12-31 | chore | Release 0.11.0: Postgres storage, HTTP transport, reranking of the best window, whole files from `get_example` | Complete (v0.11.0) | vr000m | `release/0.11.0` | _(no plan file)_ |

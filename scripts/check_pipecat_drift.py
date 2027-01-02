@@ -70,6 +70,7 @@ from tests.smoke.invariants import (  # noqa: E402
     assert_capability_tags_non_empty,
     assert_discovery_yields_code_files,
     assert_every_discovered_dir_has_taxonomy_entry,
+    assert_no_example_dir_missed,
     assert_no_junk_entries,
 )
 
@@ -175,10 +176,10 @@ def _clone_repo(slug: str, ref: str, dest: Path) -> None:
 
 
 def _check_capability_tags(repo_root: Path) -> None:
-    """Populate a fresh builder then assert tags are non-empty."""
+    """Populate a fresh builder, then assert tags are non-empty."""
     builder = TaxonomyBuilder()
     builder.build_from_directory(repo_root, repo="drift-check", commit_sha=None)
-    assert_capability_tags_non_empty(builder)
+    assert_capability_tags_non_empty(repo_root, builder)
 
 
 def _run_checks(repo_root: Path, result: RepoResult) -> None:
@@ -193,6 +194,10 @@ def _run_checks(repo_root: Path, result: RepoResult) -> None:
         (
             "assert_discovery_yields_code_files",
             lambda: assert_discovery_yields_code_files(repo_root),
+        ),
+        (
+            "assert_no_example_dir_missed",
+            lambda: assert_no_example_dir_missed(repo_root),
         ),
         (
             "assert_every_discovered_dir_has_taxonomy_entry",

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 from collections.abc import Callable
 from pathlib import Path
@@ -182,6 +183,32 @@ def is_storybook_file(path: Path) -> bool:
     return path.name.endswith(_STORYBOOK_SUFFIXES)
 
 
+# The suffixes of config and data, which hold no program.
+DATA_SUFFIXES: frozenset[str] = frozenset({".json", ".yaml", ".yml", ".toml"})
+
+# By form, not by exact name: a tool can put a branch, project, platform or environment into the
+# name, and write another suffix (``conda-lock --lockfile``). Another ``*.lock.*`` can be config.
+# ``uv.lock`` or ``yarn.lock`` is never a candidate: its suffix does not count as code.
+_LOCKFILE_RE = re.compile(
+    rf"""
+    (?: package-lock | npm-shrinkwrap
+      | shrinkwrap                      # pnpm before version 3
+      | pnpm-lock (?: \..+ )?           # one for each git branch: gitBranchLockfile
+      | packages (?: \..+ )? \.lock     # NuGet, also one for each project
+      | (?: .+\. )? conda-lock
+      | conda-[^.]+ \.lock              # conda-lock, rendered for one platform
+    ) (?: {"|".join(re.escape(suffix) for suffix in sorted(DATA_SUFFIXES))} )
+    | pylock (?: \.[^.]+ )? \.toml      # PEP 751: a name without a dot
+    """,
+    re.VERBOSE,
+)
+
+
+def is_lockfile(path: Path) -> bool:
+    """True for a dependency lockfile: generated, and as long as hundreds of chunks."""
+    return _LOCKFILE_RE.fullmatch(path.name) is not None
+
+
 def hash_source(text: str) -> str:
     """Content hash used to detect byte-identical files vendored at multiple
     paths within the same repo (e.g. a shadcn-style registry component also
@@ -191,5 +218,9 @@ def hash_source(text: str) -> str:
     ``content`` typically embeds the file's own path (e.g. a "Module: <path>"
     header), so it differs even between byte-identical files and can't be
     used for this comparison.
+
+    ``github_ingest.py`` compares the suffix too, because it takes the language and the
+    tags of an example from it. ``source_ingest.py`` need not: it keeps the symbols of a
+    file, and equal text declares the same ones.
     """
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

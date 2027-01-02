@@ -22,7 +22,47 @@ This changelog retains repository and Context Hub package history.
   versions, `builds fetch-models` downloads the models, and `install` does so instead of a `refresh`. `get_hub_status` has two new fields,
   `index_version` and `index_version_checked_at`. See "Versioned builds" in `docs/cli.md`.
 
+### Changed
+- **Lockfiles are no longer indexed as examples** (`package-lock`, `npm-shrinkwrap`, `shrinkwrap`,
+  `pnpm-lock`, `pnpm-lock.<branch>`, `packages.lock`, `packages.<project>.lock`, `conda-lock`,
+  `<name>.conda-lock` and `conda-<platform>.lock` with the suffix `.json`, `.yaml`, `.yml` or
+  `.toml`, and `pylock.toml`, `pylock.<name>.toml`). They are generated, and with the folders below
+  they would have been more than half of the chunks of `pipecat-examples`. A lockfile alone does not
+  make its folder an example.
+- **`key_files` holds paths from the repo root**, like `path` (`simple-chatbot/server/bot.py`), no
+  longer bare names such as `bot.py`. If an example has no Python file directly in its folder, files
+  in its subfolders are named; an example that is the repo root names only files directly in it.
+  At most 20 files are named, at least one of them a Python file if there is one to name. Before,
+  there was no limit: `examples/voice` of `pipecat` named 90. An index keeps the old lists until a
+  `refresh --force`.
+- **A Python file gives tags and an `execution_mode` only to the example it is indexed with.** One
+  in `venv` or `node_modules`, or over 500 KB, gives none. Files directly in the root of a repo or
+  in `examples/` no longer take those of the examples beside them.
+- **A README gives no tags if it describes several examples**: if two or more examples with source
+  code are in its folder. They still have it as their README. A folder with only config, such as
+  `k8s/` beside `main.py`, does not count.
+- **Equal files with different suffixes in one example are both indexed.** The second one was left
+  out as a copy, so a Python file could be missing and still give the example its tags.
+- **Of equal files with the same suffix directly in the root of a repo, one is indexed**, as in
+  every other example. Beside other examples, all of them were.
+
 ### Fixed
+- **Most of `pipecat-examples` was never indexed.** In a repo without an `examples/` folder, only
+  the folders with a code file directly in them counted as examples. 26 of the 41 folders of
+  `pipecat-ai/pipecat-examples` keep their code in subfolders, so `simple-chatbot`,
+  `twilio-chatbot`, `phone-chatbot` and others were missing from `search_examples`. They are indexed
+  now. A folder that only groups examples is split, so each of them has its own tags and
+  `execution_mode`, and the README of the folder if it has none of its own: `twilio-chatbot/inbound`
+  is one example, and `simple-chatbot`, with its `client` and `server`, is one too. **Run
+  `pipecat-context-hub refresh --force` once after upgrading**: without it, a repo with no new
+  commits is skipped and its missing folders stay missing.
+- **With a data directory below a folder named `build`, `dist`, `venv` or the like, the examples in
+  folders were not indexed.** Those names were looked for in the whole path of a file, not only
+  inside the repo, and the refresh reported no error.
+- **On macOS and Windows, a folder `Examples/` at the root of a repo was read as `examples/`.** The
+  paths and links of its files had the wrong case. It is now a folder like any other, as on Linux.
+- **Config and nested files beside the scripts of a flat `examples/foundational/` have an
+  `execution_mode`, tags and `key_files`.** Only the scripts had them.
 - **`refresh` follows a repo to another default branch.** The branch was read only when the repo was
   cloned, so a clone stayed on the old one, or took any branch once the old one was deleted.
 

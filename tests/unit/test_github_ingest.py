@@ -6,31 +6,33 @@ import hashlib
 import os
 import stat
 import sys
+from collections.abc import Callable
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from pipecat_context_hub.services.index.errors import IncompatibleIndexFormatError
+from pipecat_context_hub.services.ingest import github_ingest, taxonomy
 from pipecat_context_hub.services.ingest.github_ingest import (
-    _ROOT_FALLBACK_SKIP_ROOT_DIRS,
     CloneResult,
     GitHubRepoIngester,
     TagNotFoundError,
     _cut_code,
     _discover_root_level_examples,
+    _example_code_files,
     _find_example_dirs,
     _force_rmtree,
     _infer_domain,
     _is_valid_clone,
-    _iter_code_files,
-    _iter_root_level_code_files,
     _make_chunk_id,
     _resolve_origin_head_commit,
     repo_ref_is_tainted,
 )
 from pipecat_context_hub.services.ingest.pipecat_versions import _FRAMEWORK_REPO, FrameworkVersion
+from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 from pipecat_context_hub.shared.code_chunks import (
     _chunk_by_boundaries,
     _chunk_by_lines,
@@ -39,6 +41,7 @@ from pipecat_context_hub.shared.code_chunks import (
 )
 from pipecat_context_hub.shared.config import ChunkingConfig, HubConfig, StorageConfig
 from pipecat_context_hub.shared.types import ChunkedRecord
+from tests.smoke.invariants import assert_no_example_dir_missed
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -688,11 +691,11 @@ class TestFindExampleDirs:
 
 
 # ---------------------------------------------------------------------------
-# _iter_code_files tests
+# _example_code_files tests
 # ---------------------------------------------------------------------------
 
 
-class TestIterCodeFiles:
+class TestExampleCodeFiles:
     """Tests for code file iteration."""
 
     def test_finds_python_files(self, tmp_path: Path):
@@ -700,7 +703,7 @@ class TestIterCodeFiles:
         (tmp_path / "config.yaml").write_text("key: val")
         (tmp_path / "readme.md").write_text("# Hi")  # not a code extension
 
-        result = _iter_code_files(tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         extensions = {p.suffix for p in result}
         assert ".py" in extensions
         assert ".yaml" in extensions
@@ -711,14 +714,14 @@ class TestIterCodeFiles:
         cache.mkdir()
         (cache / "mod.cpython-312.pyc").write_text("...")
 
-        result = _iter_code_files(tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         assert len(result) == 0
 
     def test_skips_large_files(self, tmp_path: Path):
         big = tmp_path / "big.py"
         big.write_text("x" * 600_000)
 
-        result = _iter_code_files(tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         assert len(result) == 0
 
     def test_skips_storybook_files(self, tmp_path: Path):
@@ -733,14 +736,27 @@ class TestIterCodeFiles:
         )
         (tmp_path / "index.stories.ts").write_text("export const meta = {};")
 
-        result = _iter_code_files(tmp_path)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         names = {p.name for p in result}
         assert "button.tsx" in names
         assert "button.stories.tsx" not in names
         assert "index.stories.ts" not in names
 
-    def test_skip_root_dirs_excludes_top_level_tests_and_docs(self, tmp_path: Path):
-        """With skip_root_dirs, top-level tests/ and docs/ are excluded."""
+    @pytest.mark.parametrize(
+        "lockfile",
+        ["conda-lock.yaml", "pylock.toml", "packages.lock.json"]
+        + ["pnpm-lock.feature-x.yaml", "packages.My.App.lock.json"]
+        + ["superlock.conda-lock.yml", "conda-linux-64.lock.yml"],
+    )
+    def test_a_lockfile_does_not_displace_the_source_code(self, tmp_path: Path, lockfile: str):
+        for path in (f"env/{lockfile}", "src/pkg/bot.py"):
+            (tmp_path / path).parent.mkdir(parents=True)
+            (tmp_path / path).write_text("{}")
+
+        assert _find_example_dirs(tmp_path) == [tmp_path]
+
+    def test_repo_root_excludes_top_level_tests_and_docs(self, tmp_path: Path):
+        """If the repo root is the example, top-level tests/ and docs/ are excluded."""
         (tmp_path / "src" / "pkg").mkdir(parents=True)
         (tmp_path / "src" / "pkg" / "server.py").write_text("pass")
         (tmp_path / "tests").mkdir()
@@ -750,33 +766,33 @@ class TestIterCodeFiles:
         (tmp_path / ".github" / "workflows").mkdir(parents=True)
         (tmp_path / ".github" / "workflows" / "ci.yml").write_text("on: push")
 
-        result = _iter_code_files(tmp_path, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         paths = {p.relative_to(tmp_path).as_posix() for p in result}
         assert "src/pkg/server.py" in paths
         assert "tests/test_server.py" not in paths
         assert "docs/conf.py" not in paths
         assert ".github/workflows/ci.yml" not in paths
 
-    def test_skip_root_dirs_keeps_src_and_lib(self, tmp_path: Path):
+    def test_repo_root_keeps_src_and_lib(self, tmp_path: Path):
         """Root fallback intentionally keeps src/ and lib/ (source code)."""
         (tmp_path / "src").mkdir()
         (tmp_path / "src" / "mod.py").write_text("pass")
         (tmp_path / "lib").mkdir()
         (tmp_path / "lib" / "util.py").write_text("pass")
 
-        result = _iter_code_files(tmp_path, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         names = {p.name for p in result}
         assert "mod.py" in names
         assert "util.py" in names
 
-    def test_skip_root_dirs_keeps_nested_config_module(self, tmp_path: Path):
+    def test_repo_root_keeps_nested_config_module(self, tmp_path: Path):
         """Nested config/ module is NOT excluded — only top-level config/ is."""
         (tmp_path / "src" / "pkg" / "config").mkdir(parents=True)
         (tmp_path / "src" / "pkg" / "config" / "settings.py").write_text("DB='postgres'")
         (tmp_path / "config").mkdir()
         (tmp_path / "config" / "deploy.yaml").write_text("env: prod")
 
-        result = _iter_code_files(tmp_path, skip_root_dirs=_ROOT_FALLBACK_SKIP_ROOT_DIRS)
+        result = _example_code_files(tmp_path, tmp_path, [tmp_path])
         paths = {p.relative_to(tmp_path).as_posix() for p in result}
         assert "src/pkg/config/settings.py" in paths
         assert "config/deploy.yaml" not in paths
@@ -1528,6 +1544,75 @@ class TestGitHubRepoIngester:
         assert any("chatbot" in p for p in paths)
         assert any("storytelling" in p for p in paths)
 
+    async def _records_of(self, tmp_path: Path, files: dict[str, str]) -> dict[str, ChunkedRecord]:
+        """The record of each path, of files that are one chunk each."""
+        repo_dir = _create_fake_repo(
+            tmp_path / "data" / "repos",
+            "test-org_test-examples",
+            {"solo/bot.py": "x = 1\n", **files},
+        )
+        writer = _make_mock_writer()
+        config = self._make_config(tmp_path, repos=["test-org/test-examples"])
+        ingester = GitHubRepoIngester(config, writer)
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo_dir, "a" * 40, None)
+        ):
+            result = await ingester.ingest()
+        assert result.errors == []
+        return {r.path: r for r in writer.upsert.call_args[0][0]}
+
+    async def test_an_example_in_a_group_has_metadata_of_its_own(self, tmp_path: Path):
+        """Frozen from pipecat-examples: as one example, all of open-telemetry was "cloud",
+        because one of its seven bots imports google."""
+        records = await self._records_of(
+            tmp_path,
+            {
+                "twilio-chatbot/README.md": "# Twilio\n\nA phone bot with Daily.\n",
+                "twilio-chatbot/inbound/bot.py": "def inbound(): pass\n",
+                "twilio-chatbot/outbound/bot.py": "def outbound(): pass\n",
+                "twilio-chatbot/outbound/README.md": "# Outbound\n\nIt calls you.\n",
+                "open-telemetry/arize/bot.py": "from pipecat.services.google import G\n",
+                "open-telemetry/jaeger/bot.py": "from pipecat.services.openai import O\n",
+            },
+        )
+
+        inbound = records["twilio-chatbot/inbound/bot.py"].metadata
+        outbound = records["twilio-chatbot/outbound/bot.py"].metadata
+        assert "twilio" in inbound["capability_tags"] and "twilio" in outbound["capability_tags"]
+        assert "daily" not in inbound["capability_tags"]  # The README of the group says it.
+        assert inbound["readme_content"].startswith("# Twilio")
+        assert outbound["readme_content"].startswith("# Outbound")
+        assert inbound["key_files"] == ["twilio-chatbot/inbound/bot.py"]
+        assert records["open-telemetry/arize/bot.py"].metadata["execution_mode"] == "cloud"
+        assert records["open-telemetry/jaeger/bot.py"].metadata["execution_mode"] == "local"
+
+    async def test_equal_files_of_two_examples_in_a_group_are_both_indexed(self, tmp_path: Path):
+        """Frozen from pipecat-examples: p2p-webrtc/voice-agent had no code in the index."""
+        records = await self._records_of(
+            tmp_path,
+            {
+                "p2p-webrtc/docker/bot.py": "def run(): pass\n",
+                "p2p-webrtc/voice-agent/bot.py": "def run(): pass\n",
+            },
+        )
+
+        assert {"p2p-webrtc/docker/bot.py", "p2p-webrtc/voice-agent/bot.py"} <= set(records)
+
+    async def test_one_example_in_the_folders_of_its_parts(self, tmp_path: Path):
+        records = await self._records_of(
+            tmp_path,
+            {
+                "simple-chatbot/README.md": "# Simple\n\nA bot and its client.\n",
+                "simple-chatbot/server/bot.py": "from pipecat.services.openai import O\n",
+                "simple-chatbot/client/src/app.ts": "export const x = 1;\n",
+            },
+        )
+
+        client = records["simple-chatbot/client/src/app.ts"].metadata
+        assert "openai" in client["capability_tags"]
+        assert client["readme_content"].startswith("# Simple")
+        assert client["key_files"] == ["simple-chatbot/README.md", "simple-chatbot/server/bot.py"]
+
     async def test_a_nul_is_a_space_before_the_code_is_cut(self, tmp_path: Path):
         """Postgres stores a space for it. "def" and a space start a function, "def" and NUL
         do not, so cutting first would give the two storages texts that are cut differently."""
@@ -1596,7 +1681,7 @@ class TestDiscoverRootLevelExamples:
         assert result == [tmp_path]
 
     def test_no_fallback_when_code_dirs_found(self, tmp_path: Path):
-        """Root is NOT included when qualifying subdirs are found."""
+        """Root is NOT included when qualifying subdirs are found and it has no code files."""
         bot = tmp_path / "bot"
         bot.mkdir()
         (bot / "main.py").write_text("pass")
@@ -1606,49 +1691,425 @@ class TestDiscoverRootLevelExamples:
         assert tmp_path not in result
 
 
-# ---------------------------------------------------------------------------
-# _iter_root_level_code_files tests
-# ---------------------------------------------------------------------------
+def _lay_out(root: Path, paths: list[str]) -> None:
+    for path in paths:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("{}")
 
 
-class TestIterRootLevelCodeFiles:
-    """Tests for _iter_root_level_code_files (non-recursive)."""
+class TestRootLevelLayouts:
+    """Every layout of a folder at the root of a repo without ``examples/``."""
 
-    def test_finds_root_level_code_files(self, tmp_path: Path):
-        """Returns code files directly in the directory."""
-        (tmp_path / "app.py").write_text("pass")
-        (tmp_path / "config.yaml").write_text("key: val")
-        (tmp_path / "README.md").write_text("# Hi")
+    # The paths in the folder "x", and the examples they make beside another example.
+    LAYOUTS: dict[str, tuple[list[str], list[str]]] = {
+        "direct code": (["bot.py"], ["x"]),
+        "direct config": (["pyproject.toml"], ["x"]),
+        "direct code and nested": (["bot.py", "one/bot.py", "two/bot.py"], ["x"]),
+        "group": (["README.md", "one/bot.py", "two/deep/app.ts"], ["x/one", "x/two"]),
+        "group of one": (["one/bot.py"], ["x/one"]),
+        "group with a config-only child": (["one/bot.py", "two/a.yaml"], ["x/one", "x/two"]),
+        "group with a child without code": (["one/bot.py", "images/a.png"], ["x/one"]),
+        "group with a lockfile": (["package-lock.json", "one/bot.py"], ["x/one"]),
+        "group with a skipped child": (["one/bot.py", "node_modules/p/i.js"], ["x/one"]),
+        "group with a hidden child": (["one/bot.py", ".claude/h.py"], ["x/one"]),
+        **{
+            f"part {part}": ([f"{part}/main.py", "other/main.py"], ["x"])
+            for part in ("client", "server", "frontend", "backend")
+            + ("src", "lib", "tests", "docs", "scripts")
+        },
+        "project with a requirements.txt": (["requirements.txt", "app/a.py", "tts/b.py"], ["x"]),
+        "group whose children have a requirements.txt": (
+            ["one/requirements.txt", "one/bot.py", "two/requirements.txt", "two/bot.py"],
+            ["x/one", "x/two"],
+        ),
+        "part with only config": (["client/package.json", "bot/bot.py"], ["x"]),
+        "part without code": (["docs/a.md", "one/bot.py"], ["x/one"]),
+        **{
+            f"part {part} without code": (
+                [f"{part}/index.html", "bot/main.py", "web/app.ts"],
+                ["x"],
+            )
+            for part in ("client", "server", "frontend", "backend")
+        },
+        **{
+            f"{name} without code": (
+                [f"{name}/a.md", "one/bot.py", "two/bot.py"],
+                ["x/one", "x/two"],
+            )
+            for name in ("docs", "tests", "assets", "src", ".client", "node_modules", "clients")
+        },
+        "part that is a file": (["client", "one/bot.py"], ["x/one"]),
+        "part without code beside config only": (["client/index.html", "one/a.yaml"], []),
+        "part without code one level further down": (
+            ["one/client/index.html", "one/bot.py", "two/bot.py"],
+            ["x/one", "x/two"],
+        ),
+        "part one level further down": (["one/server/bot.py"], ["x/one"]),
+        "hidden only": ([".claude/h.py"], ["x"]),
+        "hidden source and a config-only child": ([".claude/h.py", "one/a.yaml"], ["x"]),
+        "nested config only": (["spec/2.5.0/a.json", "prompts/a.yaml"], []),
+        "lockfile only": (["package-lock.json"], []),
+        "nested lockfile only": (["one/pnpm-lock.yaml"], []),
+        "storybook only": (["a.stories.ts"], []),
+        "too large only": (["large.js"], []),
+        "skipped folders only": (["node_modules/p/i.js", "dist/i.js"], []),
+        "no code": (["README.md", "images/a.png"], []),
+    }
 
-        result = _iter_root_level_code_files(tmp_path)
-        names = {p.name for p in result}
-        assert "app.py" in names
-        assert "config.yaml" in names
-        assert "README.md" not in names
+    @pytest.mark.parametrize("code_in_the_root", [True, False])
+    @pytest.mark.parametrize("beside_an_example", [True, False])
+    @pytest.mark.parametrize("layout", LAYOUTS)
+    def test_discovery_and_taxonomy(
+        self, tmp_path: Path, layout: str, beside_an_example: bool, code_in_the_root: bool
+    ):
+        paths, examples = self.LAYOUTS[layout]
+        junk = ["src/p/m.py", "tests/t.py", "docs/conf.py", "scripts/s.py", ".github/w.yml"]
+        _lay_out(tmp_path, [f"x/{path}" for path in paths] + junk)
+        if "large.js" in paths:
+            (tmp_path / "x/large.js").write_text("x" * 512_001)
+        if beside_an_example:
+            _lay_out(tmp_path, ["bot/bot.py"])
+            expected = ["bot", *examples]
+        else:
+            # Only a folder with direct code ends the fallback to the repo root.
+            expected = ["x"] if layout.startswith("direct") else ["."]
+        if code_in_the_root:
+            _lay_out(tmp_path, ["main.py"])
+            expected = [*(path for path in expected if path != "."), "."]
 
-    def test_does_not_recurse(self, tmp_path: Path):
-        """Does NOT return files in subdirectories."""
-        sub = tmp_path / "subdir"
-        sub.mkdir()
-        (sub / "nested.py").write_text("pass")
-        (tmp_path / "root.py").write_text("pass")
+        found = [d.relative_to(tmp_path).as_posix() for d in _find_example_dirs(tmp_path)]
+        entries = TaxonomyBuilder().build_from_directory(tmp_path)
 
-        result = _iter_root_level_code_files(tmp_path)
-        names = {p.name for p in result}
-        assert "root.py" in names
-        assert "nested.py" not in names
+        assert found == expected
+        assert [e.path for e in entries] == expected
+        assert len({e.example_id for e in entries}) == len(entries)
+        assert_no_example_dir_missed(tmp_path)
 
-    def test_skips_large_files(self, tmp_path: Path):
-        """Skips files exceeding the size limit."""
-        big = tmp_path / "big.py"
-        big.write_text("x" * 600_000)
+    def test_folders_that_differ_only_in_case_on_windows(self, monkeypatch: pytest.MonkeyPatch):
+        """``kit`` has direct code, and equals ``Kit`` as a Windows path. ``Kit`` is a group."""
+        root = PureWindowsPath("C:/clone")
+        files = [root / p for p in ("kit/bot.py", "Kit/inbound/bot.py", "Kit/outbound/bot.py")]
 
-        result = _iter_root_level_code_files(tmp_path)
-        assert len(result) == 0
+        def below(folder: PureWindowsPath) -> list[PureWindowsPath]:
+            return [f for f in files if f.parts[: len(folder.parts)] == folder.parts]
 
-    def test_empty_dir(self, tmp_path: Path):
-        result = _iter_root_level_code_files(tmp_path)
-        assert result == []
+        def list_dir(folder: PureWindowsPath, unlisted: object = None) -> list[PureWindowsPath]:
+            names = dict.fromkeys(f.parts[len(folder.parts)] for f in below(folder))
+            return [folder / name for name in names]
+
+        monkeypatch.setattr(github_ingest, "list_dir", list_dir)
+        monkeypatch.setattr(github_ingest, "walk", lambda folder, *_, **__: below(folder))
+        monkeypatch.setattr(github_ingest, "is_plain_dir", lambda p: not p.suffix)
+        monkeypatch.setattr(github_ingest, "is_plain_file", lambda p: str(p) in map(str, files))
+        monkeypatch.setattr(github_ingest, "_is_code_file", lambda p: p.suffix == ".py")
+
+        found = _discover_root_level_examples(root)  # type: ignore[arg-type]
+        assert [d.relative_to(root).as_posix() for d in found] == [
+            "kit",
+            "Kit/inbound",
+            "Kit/outbound",
+        ]
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("kit/requirements.txt", ["kit", "solo"]),
+            ("kit/Requirements.txt", ["kit/one", "kit/two", "solo"]),
+            ("kit/requirements.txt/a.md", ["kit/one", "kit/two", "solo"]),
+            ("kit/client/index.html", ["kit", "solo"]),
+            ("kit/Client/index.html", ["kit/one", "kit/two", "solo"]),
+            ("kit/client", ["kit/one", "kit/two", "solo"]),
+            ("examples/voice/bot.py", ["examples/voice"]),
+            ("Examples/voice/bot.py", ["Examples/voice", "kit/one", "kit/two", "solo"]),
+            ("examples", ["kit/one", "kit/two", "solo"]),
+        ],
+    )
+    def test_the_case_of_a_name_counts_on_every_filesystem(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, expected: list[str]
+    ):
+        """Else one commit gives other examples on macOS and Windows than on Linux."""
+        _lay_out(tmp_path, ["solo/bot.py", "kit/one/bot.py", "kit/two/bot.py", path])
+
+        def ignoring_case(check: Callable[[Path], bool]) -> Callable[[Path], bool]:
+            return lambda p: any(
+                check(entry) for entry in p.parent.iterdir() if entry.name.lower() == p.name.lower()
+            )
+
+        for name in ("is_plain_file", "is_plain_dir"):
+            monkeypatch.setattr(github_ingest, name, ignoring_case(getattr(github_ingest, name)))
+
+        found = [d.relative_to(tmp_path).as_posix() for d in _find_example_dirs(tmp_path)]
+        assert sorted(found) == expected
+        assert_no_example_dir_missed(tmp_path)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+    def test_a_symlinked_part_does_not_count(self, tmp_path: Path):
+        (tmp_path / "outside").mkdir()
+        repo = tmp_path / "repo"
+        _lay_out(repo, ["bot/bot.py", "x/one/bot.py", "x/two/bot.py"])
+        (repo / "x/client").symlink_to(tmp_path / "outside")
+
+        found = [d.relative_to(repo).as_posix() for d in _find_example_dirs(repo)]
+        assert found == ["bot", "x/one", "x/two"]
+
+    @pytest.mark.parametrize("part", ["client", "server", "frontend", "backend"])
+    def test_a_part_of_a_project_at_the_root_is_one_example(self, tmp_path: Path, part: str):
+        """Its packages are no examples: ``app`` alone would not have the tags of ``services``."""
+        _lay_out(tmp_path, ["bot/bot.py", f"{part}/app/main.py", f"{part}/services/tts.py"])
+
+        assert _find_example_dirs(tmp_path) == sorted([tmp_path / "bot", tmp_path / part])
+        entries = TaxonomyBuilder().build_from_directory(tmp_path)
+        assert {e.path: e.key_files for e in entries} == {
+            "bot": ["bot/bot.py"],
+            part: [f"{part}/app/main.py", f"{part}/services/tts.py"],
+        }
+        assert_no_example_dir_missed(tmp_path)
+
+    @pytest.mark.parametrize("name", ["package-lock.json", "a.stories.ts", "large.js"])
+    def test_a_file_that_is_never_indexed_makes_no_example_under_examples(
+        self, tmp_path: Path, name: str
+    ):
+        _lay_out(tmp_path, [f"examples/{name}", f"examples/topic/{name}", "examples/topic/a/b.py"])
+        for path in tmp_path.rglob("large.js"):
+            path.write_text("x" * 512_001)
+
+        assert _find_example_dirs(tmp_path) == [tmp_path / "examples/topic/a"]
+
+
+class TestTaxonomyReadsWhatIsIndexed:
+    """The tags of a chunk come from the Python files that are indexed as its example.
+
+    Each file imports a vendor of its own, so the tags tell which files were read.
+    """
+
+    VENDORS = ("deepgram", "openai", "anthropic", "cartesia", "whisper", "silero", "groq", "lmnt")
+
+    # The Python files of each example, and those that no example has.
+    LAYOUTS: dict[str, tuple[list[list[str]], list[str]]] = {
+        "project at the root": (
+            [["solo/bot.py"], ["kit/server/bot.py", "kit/tests/t.py", "kit/.hidden/h.py"]],
+            ["kit/venv/stubs.py", "kit/server/node_modules/p.py", "kit/large.py"],
+        ),
+        "folder with direct code": (
+            [["kit/bot.py", "kit/sub/deep/a.py"]],
+            ["kit/dist/a.py", "kit/sub/large.py"],
+        ),
+        "group": (
+            [["solo/bot.py"], ["kit/one/bot.py", "kit/one/sub/a.py"], ["kit/two/bot.py"]],
+            ["kit/one/build/a.py", "kit/two/large.py", "kit/.hidden/h.py"],
+        ),
+        "repo root": (
+            [["main.py", "src/pkg/bot.py", "src/pkg/tests/t.py"]],
+            ["tests/t.py", "docs/conf.py", "venv/v.py", "src/large.py"],
+        ),
+        "files in the root beside examples": (
+            [["main.py"], ["kit/bot.py"]],
+            ["large.py", "src/pkg/a.py", "tests/t.py"],
+        ),
+        "topic examples": (
+            [["examples/voice/a/bot.py", "examples/voice/a/sub/b.py"], ["examples/voice/b/bot.py"]],
+            ["examples/voice/a/venv/v.py", "examples/voice/b/large.py"],
+        ),
+        "topic with direct code": (
+            [["examples/voice/bot.py", "examples/voice/sub/b.py"]],
+            ["examples/voice/dist/a.py", "examples/voice/large.py"],
+        ),
+        "files in examples beside examples": (
+            [["examples/solo.py"], ["examples/voice/a/bot.py"]],
+            ["examples/large.py", "examples/venv/v.py"],
+        ),
+        "only files in examples": (
+            [["examples/solo.py", "examples/two.py"]],
+            ["examples/large.py"],
+        ),
+        "foundational folders": (
+            [
+                ["examples/foundational/01-a/bot.py", "examples/foundational/01-a/sub/b.py"],
+                ["examples/voice/bot.py"],
+            ],
+            ["examples/foundational/01-a/venv/v.py", "examples/foundational/01-a/large.py"],
+        ),
+        "foundational files": (
+            [["examples/foundational/01-a.py"], ["examples/foundational/02-b.py"]],
+            ["examples/foundational/large.py"],
+        ),
+        "a flat examples folder beside other folders": (
+            [["examples/bot.py"]],
+            ["solo/bot.py", "demo/cloud/bot.py", "main.py"],
+        ),
+    }
+
+    @staticmethod
+    async def _metadata(repo: Path) -> dict[str, dict[str, Any]]:
+        writer = _make_mock_writer()
+        config = HubConfig(storage=StorageConfig(data_dir=repo.parent))
+        ingester = GitHubRepoIngester(config, writer)
+        with patch.object(
+            ingester, "clone_or_fetch", return_value=CloneResult(repo, "a" * 40, None)
+        ):
+            result = await ingester.ingest(["o/r"])
+        assert result.errors == []
+        return {r.path: r.metadata for r in writer.upsert.call_args[0][0]}
+
+    @pytest.mark.parametrize("parent", ["clones", "build", "venv", "node_modules", "dist"])
+    @pytest.mark.parametrize("layout", LAYOUTS)
+    async def test_tags_and_key_files(self, tmp_path: Path, layout: str, parent: str):
+        """Of the folders above the clone, no name matters: the data dir can be anywhere."""
+        examples, never = self.LAYOUTS[layout]
+        vendor_of = dict(zip([p for e in examples for p in e] + never, self.VENDORS, strict=False))
+        assert len(vendor_of) == sum(map(len, examples)) + len(never)
+        repo = tmp_path / parent / "repo"
+        for path, vendor in vendor_of.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            padding = "#" * 512_001 if path.endswith("large.py") else ""
+            (repo / path).write_text(f"import {vendor}\n{padding}")
+
+        records = await self._metadata(repo)
+        assert set(records) == {path for example in examples for path in example}
+        for example in examples:
+            for path in example:
+                tags = set(records[path]["capability_tags"])
+                assert tags & set(self.VENDORS) == {vendor_of[p] for p in example}
+                assert {p for p in records[path].get("key_files", []) if p in vendor_of} <= set(
+                    example
+                )
+
+    # The README that says "LiveKit", a file of the example beside it, and what else there is:
+    # does that file take the tag? The README is its readme_content in any case.
+    READMES: dict[str, tuple[str, str, list[str], bool]] = {
+        "repo root": ("README.md", "src/bot.py", [], True),
+        "root beside examples": ("README.md", "main.py", ["kit/bot.py"], False),
+        "root beside a group": ("README.md", "main.py", ["solo/a.py", "kit/one/bot.py"], False),
+        "folder": ("kit/README.md", "kit/bot.py", [], True),
+        "project in parts": ("kit/README.md", "kit/server/bot.py", ["solo/bot.py"], True),
+        "group of one": ("kit/README.md", "kit/one/bot.py", ["solo/bot.py"], True),
+        "group of two": ("kit/README.md", "kit/one/bot.py", ["solo/a.py", "kit/two/b.ts"], False),
+        "group with a config-only child": (
+            "kit/README.md",
+            "kit/one/bot.py",
+            ["solo/bot.py", "kit/k8s/deploy.yaml"],
+            True,
+        ),
+        "config-only child of a group of two": (
+            "kit/README.md",
+            "kit/k8s/deploy.yaml",
+            ["solo/bot.py", "kit/one/bot.py", "kit/two/bot.py"],
+            False,
+        ),
+        "root beside config": ("README.md", "main.py", ["k8s/deploy.yaml", "gradle/a.toml"], True),
+        "root with config beside one example": (
+            "README.md",
+            "pyproject.toml",
+            ["kit/bot.py", "k8s/deploy.yaml"],
+            True,
+        ),
+        "root with config beside two examples": (
+            "README.md",
+            "pyproject.toml",
+            ["kit/bot.py", "solo/bot.py"],
+            False,
+        ),
+        # Frozen from pipecat-client-android-transports and pipecat-client-cxx-daily.
+        "root with config beside config": ("README.md", "a.json", ["gradle/libs.toml"], True),
+        "config only": ("examples/c++/README.md", "examples/c++/CMakePresets.json", [], True),
+        "examples beside folders without code": (
+            "examples/README.md",
+            "examples/bot.py",
+            ["examples/assets/img/a.png", "examples/k8s/deploy.yaml"],
+            True,
+        ),
+        "child of a group": ("kit/one/README.md", "kit/one/bot.py", ["solo/bot.py"], True),
+        "only files in examples": ("examples/README.md", "examples/bot.py", [], True),
+        "files in examples beside examples": (
+            "examples/README.md",
+            "examples/bot.py",
+            ["examples/voice/a/bot.py"],
+            False,
+        ),
+        "topic example": ("examples/voice/a/README.md", "examples/voice/a/bot.py", [], True),
+        "flat foundational folder": (
+            "examples/foundational/README.md",
+            "examples/foundational/compose.yaml",
+            ["examples/foundational/01-a.py"],
+            True,
+        ),
+        "foundational folder": (
+            "examples/foundational/01-a/README.md",
+            "examples/foundational/01-a/bot.py",
+            ["examples/voice/bot.py"],
+            True,
+        ),
+    }
+
+    @pytest.mark.parametrize("layout", READMES)
+    async def test_a_readme_gives_no_tags_if_it_describes_several_examples(
+        self, tmp_path: Path, layout: str
+    ):
+        """Frozen from pipecat-examples: its README made the pyproject.toml in the root "cloud"."""
+        readme, path, others, gives_tags = self.READMES[layout]
+        repo = tmp_path / "repo"
+        _lay_out(repo, [readme, path, *others])
+        (repo / readme).write_text("# Bots\n\nThey run on LiveKit.\n")
+
+        metadata = (await self._metadata(repo))[path]
+        assert ("livekit" in metadata.get("capability_tags", [])) is gives_tags
+        assert metadata["execution_mode"] == ("cloud" if gives_tags else "local")
+        assert metadata["readme_content"].startswith("# Bots")
+
+    async def test_a_config_file_beside_foundational_files_has_metadata(self, tmp_path: Path):
+        """The folder is an example that only its Python files had entries for."""
+        repo = tmp_path / "repo"
+        folder = "examples/foundational"
+        _lay_out(repo, [f"{folder}/01-a.py", f"{folder}/compose.yaml"])
+
+        records = await self._metadata(repo)
+        assert records[f"{folder}/compose.yaml"]["execution_mode"] == "local"
+        assert records[f"{folder}/compose.yaml"]["key_files"] == [f"{folder}/01-a.py"]
+        assert records[f"{folder}/01-a.py"]["foundational_class"] == "01-a"
+        assert "foundational_class" not in records[f"{folder}/compose.yaml"]
+
+    @pytest.mark.parametrize("folder", ["", "kit/", "examples/", "examples/voice/"])
+    async def test_of_equal_files_in_one_example_one_is_indexed(self, tmp_path: Path, folder: str):
+        """In the root, beside other examples, both were."""
+        repo = tmp_path / "repo"
+        _lay_out(repo, [f"{folder}a.py", f"{folder}b.py", "solo/c.py"])
+        (repo / "solo/c.py").write_text("x = 1")
+
+        records = await self._metadata(repo)
+        assert f"{folder}a.py" in records and f"{folder}b.py" not in records
+
+    async def test_examples_are_discovered_once(self, tmp_path: Path):
+        repo = tmp_path / "repo"
+        _lay_out(repo, ["main.py", "solo/bot.py", "kit/one/bot.py", "kit/two/bot.py"])
+        with (
+            patch.object(github_ingest, "_find_example_dirs", wraps=_find_example_dirs) as ingest,
+            patch.object(taxonomy, "_find_example_dirs", wraps=_find_example_dirs) as builder,
+        ):
+            await self._metadata(repo)
+        assert (ingest.call_count, builder.call_count) == (1, 0)
+
+    @pytest.mark.parametrize("first", ["a.yaml", "a.json", "a.ts"])
+    async def test_an_equal_file_with_another_suffix_is_no_copy(self, tmp_path: Path, first: str):
+        """The Python file was dropped as a copy, and made the example "cloud" all the same."""
+        repo = tmp_path / "repo"
+        paths = [f"kit/client/{first}", "kit/server/bot.py", "kit/server/local.py"]
+        _lay_out(repo, ["solo/bot.py", *paths, "kit/server/deep/bot.py"])
+        for path in (paths[0], paths[1], "kit/server/deep/bot.py"):
+            (repo / path).write_text("import daily")
+
+        records = await self._metadata(repo)
+        assert set(records) == {"solo/bot.py", *paths}
+        assert records["kit/server/local.py"]["execution_mode"] == "cloud"
+
+    async def test_a_skipped_file_does_not_make_an_example_cloud(self, tmp_path: Path):
+        repo = tmp_path / "repo"
+        _lay_out(repo, ["solo/bot.py", "kit/server/bot.py", "kit/venv/stubs.py"])
+        (repo / "kit/venv/stubs.py").write_text("from pipecat.transports.daily import D\n")
+        (repo / "kit/generated.py").write_text("#" * 512_001)
+
+        records = await self._metadata(repo)
+        assert records["kit/server/bot.py"]["execution_mode"] == "local"
+        assert records["kit/server/bot.py"]["key_files"] == ["kit/server/bot.py"]
 
 
 # ---------------------------------------------------------------------------
@@ -1760,11 +2221,7 @@ class TestRootLevelFileCapture:
             "pipecat-ai_pipecat",
             {
                 "setup.py": "pass\n",
-                # A subdirectory example is required so the Layout-B
-                # root-file-capture branch (is_layout_b and
-                # has_subdir_examples) actually triggers — without it,
-                # setup.py is instead picked up by the unrelated
-                # is_root_fallback path, which already uses chunk_version.
+                # Beside an example, so that the root is no fallback.
                 "processors/video.py": "def process(): pass\n",
             },
         )
@@ -1975,7 +2432,7 @@ class TestSymlinkedExampleDirs:
 
         assert _find_example_dirs(repo) == []
 
-    def test_iter_code_files_skips_links_before_stat(self, tmp_path: Path):
+    def test_example_code_files_skips_links_before_stat(self, tmp_path: Path):
         """A link into an untraversable directory must not abort the walk."""
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             pytest.skip("root can traverse any directory")
@@ -1988,7 +2445,6 @@ class TestSymlinkedExampleDirs:
         (ex / "linked.py").symlink_to(locked / "t.py")
         locked.chmod(0o000)
         try:
-            assert [p.name for p in _iter_code_files(ex)] == ["bot.py"]
-            assert [p.name for p in _iter_root_level_code_files(ex)] == ["bot.py"]
+            assert [p.name for p in _example_code_files(ex, tmp_path, [ex])] == ["bot.py"]
         finally:
             locked.chmod(0o700)

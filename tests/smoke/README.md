@@ -35,10 +35,16 @@ tests/fixtures/smoke/
 ├── pipecat-examples/           # pipecat-ai/pipecat-examples — root-level layout
 │   ├── simple-chatbot/…        # examples live directly at the root
 │   ├── storytelling/…
+│   ├── twilio-chatbot/inbound/…  # a folder that only groups examples
+│   ├── push-to-talk/server/…   # one example whose code is in the folders of its parts
 │   ├── pyproject.toml
 │   └── README.md
 └── FIXTURE_PINS.json           # upstream SHA + capture date per repo
 ```
+
+The `pipecat` and the `pipecat-examples` snapshot were both written by hand in the layout of
+upstream, so `FIXTURE_PINS.json` gives `SYNTHETIC` as the SHA of each repo. The next refresh
+replaces them with real ones.
 
 ## Regenerating the fixtures
 
@@ -49,9 +55,11 @@ uv run python tests/smoke/refresh_fixtures.py
 ```
 
 The script performs a shallow clone of each repo in `FIXTURE_PINS.json` at
-`main`, copies `examples/` + `pyproject.toml` + `README.md` into the vendored
-tree, strips `.git/` and binaries, and rewrites `FIXTURE_PINS.json` with the
-new SHA + date.
+`main`, copies `examples/` (without one, the top-level folders that are not
+hidden or in `_ROOT_LAYOUT_SKIP`) + `pyproject.toml` + `README.md` into the
+vendored tree, strips `.git/` and binaries, and rewrites `FIXTURE_PINS.json`
+with the new SHA + date. A folder that loses all its files keeps a `.gitkeep`,
+because discovery looks at the names of folders too.
 
 Flags:
 

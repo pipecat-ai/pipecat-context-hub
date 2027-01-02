@@ -760,7 +760,19 @@ the indexed pipecat version; re-verify against the current registry if they drif
     `search-examples` does not return chunks for a README that has "storage". Unit-side
     counterparts: `test_get_example_answers_as_frozen`,
     `test_a_tag_that_only_the_readme_names_is_not_found`.
-77. **Versioned builds (when `builds/`, `postgres_versions.py` or `cli_builds.py` change).**
+77. **Examples with code only in subfolders.** After a `refresh --force`, run
+    `uv run pipecat-context-hub search-examples "twilio inbound call" --repo pipecat-ai/pipecat-examples`
+    and `search-examples "simple chatbot client and server" --repo pipecat-ai/pipecat-examples`.
+    Expect hits under `twilio-chatbot/` and `simple-chatbot/`. Both folders were missing from the
+    index, as were 24 others of the 41, because no code file sits directly in them.
+    `twilio-chatbot/inbound` and `twilio-chatbot/outbound` are examples of their own, and
+    `simple-chatbot` is one: `get-example` with the `example_id` of a hit in it gives a
+    `metadata.key_files` with `simple-chatbot/server/` files. Then
+    `search-examples "tracing" --repo pipecat-ai/pipecat-examples --execution-mode local` must
+    find examples under `open-telemetry/`, and `p2p-webrtc/voice-agent/bot.py` must be indexed.
+    Offline counterparts: `assert_no_example_dir_missed` in `tests/smoke/invariants.py` and
+    `TestRootLevelLayouts` in `tests/unit/test_github_ingest.py`.
+78. **Versioned builds (when `builds/`, `postgres_versions.py` or `cli_builds.py` change).**
     Against a scratch database, as in item 70, run `builds create --version 1.19`, then
     `builds create --version 1.18 --docs-commit 238861c6356aa26f90afc36f733edf6a191278a9`
     (about 20 minutes each). `builds show` lists 1.18 as `frozen by 1.19.0`. Running the second

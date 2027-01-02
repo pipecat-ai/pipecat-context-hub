@@ -10,19 +10,27 @@ network:
 * ``_clone_repo`` / ``_shallow_clone`` — SHA refs use init+fetch+checkout;
   named refs use ``git clone --branch``. Mocks ``subprocess.run`` and asserts
   on the captured argv sequences.
-* Symlink handling — ``_copy_filtered`` and ``_scan_topic_tree`` must refuse
+* Symlink handling — ``_copy_filtered`` and ``TaxonomyBuilder`` must refuse
   to follow symlinks inside untrusted upstream clones.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
-from pathlib import Path
+from collections.abc import Callable
+from pathlib import Path, PureWindowsPath
+from unittest.mock import MagicMock
 
 import pytest
 
+from pipecat_context_hub.services.ingest import taxonomy
+from pipecat_context_hub.services.ingest.github_ingest import (
+    _example_code_files,
+    _find_example_dirs,
+)
 from pipecat_context_hub.services.ingest.taxonomy import TaxonomyBuilder
 from tests.smoke import invariants
 
@@ -252,8 +260,123 @@ def test_copy_filtered_refuses_symlinks(tmp_path: Path) -> None:
     assert not (dst / "sub").exists(), "symlinked directory was followed"
 
 
+# The files of "kit" beside an example, and the placeholders in the snapshot.
+@pytest.mark.parametrize(
+    ("paths", "placeholders"),
+    [
+        *(
+            ([f"{part}/index.html", "bot/main.py", "web/app.ts"], [f"{part}/.gitkeep"])
+            for part in ("client", "server", "frontend", "backend")
+        ),
+        (["client/public/img/a.png", "bot/main.py"], ["client/public/img/.gitkeep"]),
+        (["client/a.png", "client/src/app.ts", "bot/main.py"], []),
+        (["client/a.png", "client/README.md", "bot/main.py"], []),
+        (["client/a.png", "client/src/", "bot/main.py"], ["client/src/.gitkeep"]),
+        (["client/", "bot/main.py"], ["client/.gitkeep"]),
+        (["client/dist/index.html", "bot/main.py"], ["client/.gitkeep"]),
+        (["client/build/app.js", "client/a.ts", "bot/main.py"], []),
+        (["client", "bot/main.py"], []),
+        (["images/a.png", "one/bot.py", "two/bot.py"], ["images/.gitkeep"]),
+    ],
+)
+def test_a_snapshot_has_the_examples_of_its_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str], placeholders: list[str]
+) -> None:
+    """Discovery decides by the name of ``client``, and a snapshot has no HTML or images."""
+    clone = tmp_path / "clone"
+    _write_bot(clone, "solo/bot.py")
+    for path in paths:
+        if path.endswith("/"):
+            (clone / "kit" / path).mkdir(parents=True)
+        else:
+            _write_bot(clone, f"kit/{path}")
+    monkeypatch.setattr(refresh_fixtures, "_FIXTURES_ROOT", tmp_path / "fixtures")
+    refresh_fixtures._rebuild_fixture("o/r", "snapshot", clone)
+    snapshot = tmp_path / "fixtures" / "snapshot"
+
+    def examples(root: Path) -> dict[str, list[str]]:
+        found = _find_example_dirs(root)
+        return {
+            d.relative_to(root).as_posix(): [
+                f.relative_to(root).as_posix() for f in _example_code_files(d, root, found)
+            ]
+            for d in found
+        }
+
+    assert examples(snapshot) == examples(clone)
+    kept = sorted(p.relative_to(snapshot / "kit").as_posix() for p in snapshot.rglob(".gitkeep"))
+    assert kept == placeholders
+
+
+class _IgnoringCase(type(Path())):  # type: ignore[misc]
+    """The root of a clone on macOS or Windows: a lookup finds a name in another case too."""
+
+    def __truediv__(self, name: str) -> Path:
+        for entry in os.listdir(self):
+            if entry.lower() == name.lower():
+                return Path(str(self), entry)
+        return Path(str(self), name)
+
+
+# The files of a clone, and those of its snapshot.
+@pytest.mark.parametrize(
+    ("paths", "copied"),
+    [
+        (["examples/bot.py", "solo/bot.py"], ["examples/bot.py"]),
+        (["Examples/bot.py", "solo/bot.py"], ["Examples/bot.py", "solo/bot.py"]),
+        (["EXAMPLES/a/bot.py", "solo/bot.py"], ["EXAMPLES/a/bot.py", "solo/bot.py"]),
+        (["examples", "solo/bot.py"], ["solo/bot.py"]),
+        (["solo/bot.py"], ["solo/bot.py"]),
+        (
+            ["pyproject.toml", "README.md", "solo/a.py"],
+            ["README.md", "pyproject.toml", "solo/a.py"],
+        ),
+        (["PyProject.toml", "Readme.md", "solo/a.py"], ["solo/a.py"]),
+    ],
+)
+def test_a_snapshot_has_the_names_of_its_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paths: list[str], copied: list[str]
+) -> None:
+    """``Examples/`` was copied as ``examples/``, and the folders beside it were not."""
+    for path in paths:
+        _write_bot(tmp_path / "clone", path)
+    monkeypatch.setattr(refresh_fixtures, "_FIXTURES_ROOT", tmp_path / "fixtures")
+    refresh_fixtures._rebuild_fixture("o/r", "snapshot", _IgnoringCase(tmp_path / "clone"))
+
+    snapshot = tmp_path / "fixtures" / "snapshot"
+    found = [p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*") if p.is_file()]
+    assert sorted(found) == copied
+
+
 @pytestmark_symlinks
-def test_scan_topic_tree_skips_symlinked_example_dirs(tmp_path: Path) -> None:
+def test_a_linked_examples_folder_is_not_the_layout_of_a_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Discovery reads the top-level folders then. The snapshot was empty."""
+    _write_bot(tmp_path / "clone", "solo/bot.py")
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "clone/examples").symlink_to(tmp_path / "outside", target_is_directory=True)
+    monkeypatch.setattr(refresh_fixtures, "_FIXTURES_ROOT", tmp_path / "fixtures")
+    refresh_fixtures._rebuild_fixture("o/r", "snapshot", tmp_path / "clone")
+
+    assert [p.name for p in (tmp_path / "fixtures/snapshot").iterdir()] == ["solo"]
+
+
+@pytestmark_symlinks
+def test_a_folder_with_only_links_is_kept_without_them(tmp_path: Path) -> None:
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside/a.py").write_text("x = 1\n")
+    (tmp_path / "clone/client").mkdir(parents=True)
+    (tmp_path / "clone/client/linked").symlink_to(tmp_path / "outside", target_is_directory=True)
+    (tmp_path / "clone/client/a.py").symlink_to(tmp_path / "outside/a.py")
+
+    refresh_fixtures._copy_filtered(tmp_path / "clone", tmp_path / "snapshot")
+    found = [p.relative_to(tmp_path / "snapshot") for p in (tmp_path / "snapshot").rglob("*")]
+    assert sorted(p.as_posix() for p in found) == ["client", "client/.gitkeep"]
+
+
+@pytestmark_symlinks
+def test_the_taxonomy_skips_symlinked_example_dirs(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     examples = repo / "examples"
     (examples / "voice" / "real-example").mkdir(parents=True)
@@ -266,9 +389,7 @@ def test_scan_topic_tree_skips_symlinked_example_dirs(tmp_path: Path) -> None:
     (examples / "hijacked").symlink_to(outside.parent, target_is_directory=True)
 
     builder = TaxonomyBuilder()
-    entries = builder.build_from_topic_dirs(
-        examples, repo="pipecat-ai/pipecat", commit_sha="SYNTHETIC"
-    )
+    entries = builder.build_from_directory(repo, repo="pipecat-ai/pipecat", commit_sha="SYNTHETIC")
 
     paths = {entry.path for entry in entries}
     assert "examples/voice/real-example" in paths
@@ -278,20 +399,19 @@ def test_scan_topic_tree_skips_symlinked_example_dirs(tmp_path: Path) -> None:
 
 
 @pytestmark_symlinks
-def test_dir_contains_code_file_does_not_count_a_symlinked_code_file(tmp_path: Path) -> None:
+def test_discovery_yields_code_files_does_not_count_a_symlink(tmp_path: Path) -> None:
     # The ingesters refuse a symlinked file, so the invariant must not count one
     # as ingestible code or it would pass on a dir a refresh indexes nothing from.
     outside = tmp_path / "outside.py"
     outside.write_text("# outside\n")
-    only_link = tmp_path / "only_link"
-    only_link.mkdir()
-    (only_link / "bot.py").symlink_to(outside)
-    with_real = tmp_path / "with_real"
-    with_real.mkdir()
-    (with_real / "bot.py").write_text("# real\n")
+    example = tmp_path / "repo" / "examples" / "voice" / "one"
+    example.mkdir(parents=True)
+    (example / "linked.py").symlink_to(outside)
+    with pytest.raises(AssertionError, match="has source code to index"):
+        invariants.assert_discovery_yields_code_files(tmp_path / "repo")
 
-    assert not invariants._dir_contains_code_file(only_link)
-    assert invariants._dir_contains_code_file(with_real)
+    (example / "bot.py").write_text("# real\n")
+    invariants.assert_discovery_yields_code_files(tmp_path / "repo")
 
 
 # ---------------------------------------------------------------------------
@@ -310,3 +430,340 @@ def test_check_repo_reports_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert name == "git_clone"
     assert not passed
     assert message is not None and "timed out" in message
+
+
+def test_no_example_dir_missed_leaves_out_what_ingest_never_reads(tmp_path: Path) -> None:
+    """Else the drift check opens an issue for a folder that is left out on purpose."""
+    for path in ("bot/bot.py", "ui/src/a.stories.ts", "data/src/large.js", "group/one/bot.py"):
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_text("x = 1\n")
+    (tmp_path / "data/src/large.js").write_text("x" * 512_001)
+    (tmp_path / "group/.claude").mkdir()
+    (tmp_path / "group/.claude/hook.py").write_text("x = 1\n")
+
+    invariants.assert_no_example_dir_missed(tmp_path)
+
+
+def test_no_example_dir_missed_reports_a_folder_that_discovery_drops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for path in ("bot/bot.py", "group/one/bot.py", "group/two/bot.py"):
+        (tmp_path / path).parent.mkdir(parents=True)
+        (tmp_path / path).write_text("x = 1\n")
+    monkeypatch.setattr(
+        invariants, "_find_example_dirs", lambda root: [root / "bot", root / "group/one"]
+    )
+
+    with pytest.raises(AssertionError, match="group/two/bot.py"):
+        invariants.assert_no_example_dir_missed(tmp_path)
+
+
+# For each layout: its other files, the source files that an example must have, and those that
+# are left out. Each path is tried alone beside the other files.
+_COVERAGE: dict[str, tuple[list[str], list[str], list[str]]] = {
+    "examples folder": (
+        ["examples/voice/one/bot.py", "examples/solo/bot.py"],
+        ["examples/bot.py", "examples/.eslintrc.js"]
+        + ["examples/solo/sub/a.py", "examples/solo/.hidden/a.py", "examples/solo/tests/a.py"]
+        + ["examples/docs/a.py", "examples/src/pkg/a.py", "examples/tests/one/a.py"]
+        + ["examples/.tutorials/bot.py", "examples/.tutorials/two/bot.py"]
+        + ["examples/voice/two/bot.py", "examples/voice/.two/bot.py", "examples/voice/docs/a.py"]
+        + ["examples/voice/one/.hidden/a.py", "examples/voice/one/config/a.py"],
+        ["main.py", "other/bot.py", "src/pkg/a.py", ".claude/h.py", "tests/t.py"]
+        + ["examples/venv/v.py", "examples/voice/venv/v.py", "examples/voice/one/venv/v.py"]
+        + ["examples/solo/venv/v.py", "examples/.tutorials/venv/v.py"]
+        + [".git/a.py", "examples/.git/a.py", "examples/voice/.git/a.py"]
+        + ["examples/voice/one/.git/a.py", "examples/solo/.git/a.py"],
+    ),
+    "examples folder without code": (
+        ["examples/README.md"],
+        ["examples/one/bot.py"],
+        ["main.py", "solo/bot.py", "src/pkg/a.py"],
+    ),
+    "root-level folders": (
+        ["solo/bot.py", "group/one/bot.py"],
+        ["main.py", ".eslintrc.js"]
+        + ["solo/sub/a.py", "solo/.hidden/a.py", "solo/tests/a.py", "solo/src/.hidden/a.py"]
+        + ["group/two/bot.py", "group/two/sub/a.py", "group/bot.py", "group/.eslintrc.js"]
+        + ["group/docs/a.py", "group/one/docs/a.py", "group/one/.hidden/a.py"]
+        + ["other/.hidden/a.py", "other/server/bot.py", "examples.d/one/a.py"],
+        ["group/.hidden/a.py", "group/.hidden/sub/a.py"]
+        + [".claude/h.py", ".claude/sub/h.py", "src/pkg/a.py", "lib/a.py", "tests/t.py"]
+        + ["docs/conf.py", ".github/a.py", "config/a.py"]
+        + ["venv/v.py", "solo/venv/v.py", "solo/sub/venv/v.py"]
+        + ["group/venv/v.py", "group/one/venv/v.py"]
+        + [".git/a.py", "solo/.git/a.py", "group/.git/a.py", "group/one/.git/a.py"],
+    ),
+    "root-level project in parts": (
+        ["solo/bot.py", "kit/client/index.html", "kit/server/bot.py"],
+        ["kit/.hidden/a.py", "kit/docs/a.py", "kit/web/a.ts", "kit/server/.hidden/a.py"],
+        ["kit/venv/v.py", "kit/server/venv/v.py", "kit/.git/a.py"],
+    ),
+    "root-level folder with only config": (
+        ["kit/pyproject.toml"],
+        ["main.py", "kit/sub/a.py", "kit/.hidden/a.py", "group/one/bot.py"],
+        ["src/pkg/a.py", ".claude/h.py", "tests/t.py"],
+    ),
+    "only the root": (
+        ["src/other.py", "tests/conftest.py", ".claude/other.py"],
+        ["main.py", ".eslintrc.js"]
+        + ["src/pkg/a.py", "src/docs/conf.py", "src/.hidden/a.py", "lib/a.py"]
+        + [".claude/h.py", ".claude/sub/h.py", "group/one/bot.py", "group/.hidden/a.py"],
+        ["tests/t.py", "tests/unit/t.py", "docs/conf.py", ".github/a.py", "config/a.py"]
+        + ["venv/v.py", "src/venv/v.py", "group/one/venv/v.py"]
+        + [".git/refs/heads/a.py", "src/.git/a.py", "src/sub/.git/refs/heads/a.py"],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("layout", "path", "is_wanted"),
+    [
+        (layout, path, is_wanted)
+        for layout, (_, wanted, left_out) in _COVERAGE.items()
+        for paths, is_wanted in ((wanted, True), (left_out, False))
+        for path in paths
+    ],
+)
+def test_no_example_dir_missed_in_every_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, path: str, is_wanted: bool
+) -> None:
+    for name in [*_COVERAGE[layout][0], path]:
+        _write_bot(tmp_path, name)
+    discovered = _find_example_dirs(tmp_path)
+    indexed = {f for d in discovered for f in _example_code_files(d, tmp_path, discovered)}
+    assert (tmp_path / path in indexed) is is_wanted
+    invariants.assert_no_example_dir_missed(tmp_path)
+
+    monkeypatch.setattr(
+        invariants,
+        "_example_code_files",
+        lambda *args: [f for f in _example_code_files(*args) if f != tmp_path / path],
+    )
+    if is_wanted:
+        with pytest.raises(AssertionError, match=re.escape(f"has: ['{path}']")):
+            invariants.assert_no_example_dir_missed(tmp_path)
+    else:
+        invariants.assert_no_example_dir_missed(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("paths", "discovered", "missed"),
+    [
+        (
+            ["examples/voice/one/bot.py", "examples/.tutorials/two/bot.py"],
+            ["examples/voice/one"],
+            ["examples/.tutorials/two/bot.py"],
+        ),
+        (["src/pkg/bot.py", "group/one/bot.py"], ["group/one"], ["src/pkg/bot.py"]),
+        (["src/pkg/bot.py"], [], ["src/pkg/bot.py"]),
+        (
+            ["solo/bot.py", "group/one/bot.py", "group/.eslintrc.js"],
+            ["solo", "group/one"],
+            ["group/.eslintrc.js"],
+        ),
+    ],
+)
+def test_no_example_dir_missed_does_not_take_the_layout_from_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    paths: list[str],
+    discovered: list[str],
+    missed: list[str],
+) -> None:
+    for path in paths:
+        _write_bot(tmp_path, path)
+    invariants.assert_no_example_dir_missed(tmp_path)
+
+    monkeypatch.setattr(invariants, "_find_example_dirs", lambda r: [r / d for d in discovered])
+    with pytest.raises(AssertionError, match=re.escape(f"has: {missed!r}")):
+        invariants.assert_no_example_dir_missed(tmp_path)
+
+
+class _WindowsClone(PureWindowsPath):
+    """The root of a clone whose folders differ only in case."""
+
+    FILES = ("solo/bot.py", "Kit/one/bot.py", "kit/one/bot.py", "kit/.hidden/h.py")
+
+    def iterdir(self) -> list[PureWindowsPath]:
+        return [self / "Kit", self / "kit", self / "solo"]
+
+    def rglob(self, pattern: str) -> list[PureWindowsPath]:
+        return [self / name for name in self.FILES]
+
+
+@pytest.mark.parametrize(
+    ("examples", "missed"),
+    [
+        (["solo", "Kit/one", "kit/one"], []),
+        (["solo", "Kit/one"], ["kit/.hidden/h.py", "kit/one/bot.py"]),
+        (["solo", "kit/one"], ["Kit/one/bot.py"]),
+    ],
+)
+def test_no_example_dir_missed_tells_kit_from_Kit_on_windows(
+    monkeypatch: pytest.MonkeyPatch, examples: list[str], missed: list[str]
+) -> None:
+    root = _WindowsClone("C:/clone")
+    monkeypatch.setattr(invariants, "is_plain_dir", lambda path: True)
+    monkeypatch.setattr(invariants, "_is_code_file", lambda path: True)
+    monkeypatch.setattr(invariants, "_find_example_dirs", lambda _: [root / e for e in examples])
+    monkeypatch.setattr(invariants, "_example_code_files", lambda d, *_: [d / "bot.py"])
+
+    if missed:
+        with pytest.raises(AssertionError, match=re.escape(f"has: {missed!r}")):
+            invariants.assert_no_example_dir_missed(root)  # type: ignore[arg-type]
+    else:
+        invariants.assert_no_example_dir_missed(root)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("path", "is_indexed"),
+    [
+        ("tests/unit/test_bot.py", False),
+        ("docs/conf.py", False),
+        ("src/venv/v.py", False),
+        ("src/package-lock.json", False),
+        ("src/pkg/bot.py", True),
+        ("main.py", True),
+        ("kit/bot.py", True),
+        ("examples/voice/one/venv/v.py", False),
+        ("examples/voice/one/bot.py", True),
+    ],
+)
+def test_discovery_yields_code_files_counts_what_is_indexed(
+    tmp_path: Path, path: str, is_indexed: bool
+) -> None:
+    """The one code file of the repo is at *path*. Discovery returns a folder in any case."""
+    _write_bot(tmp_path, path)
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src/README.md").write_text("# Bots\n")
+
+    if is_indexed:
+        invariants.assert_discovery_yields_code_files(tmp_path)
+    else:
+        with pytest.raises(AssertionError, match="has source code to index"):
+            invariants.assert_discovery_yields_code_files(tmp_path)
+
+
+@pytest.mark.parametrize("config", ["compose.yaml", "package.json", "pyproject.toml", "a.yml"])
+@pytest.mark.parametrize("folder", ["examples", "examples/voice", "examples/voice/one", "kit", "."])
+def test_config_alone_is_no_source_code(tmp_path: Path, folder: str, config: str) -> None:
+    """All source code of the examples is gone. No other invariant fails then."""
+    _write_bot(tmp_path, f"{folder}/{config}", "{}")
+    checks: list[Callable[[], None]] = [
+        lambda: invariants.assert_no_example_dir_missed(tmp_path),
+        lambda: invariants.assert_every_discovered_dir_has_taxonomy_entry(
+            tmp_path, TaxonomyBuilder()
+        ),
+        lambda: invariants.assert_no_junk_entries(tmp_path, TaxonomyBuilder()),
+        lambda: check_pipecat_drift._check_capability_tags(tmp_path),
+    ]
+    for check in checks:
+        check()
+    with pytest.raises(AssertionError, match="has source code to index"):
+        invariants.assert_discovery_yields_code_files(tmp_path)
+
+    _write_bot(tmp_path, f"{folder}/app.ts")
+    invariants.assert_discovery_yields_code_files(tmp_path)
+
+
+def _write_bot(root: Path, path: str, code: str = "import openai\n") -> None:
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(code)
+
+
+@pytest.mark.parametrize("path", ["chatbot/server/bot.py", "src/pkg/bot.py", "kit/bot.py"])
+def test_capability_tags_of_every_layout(tmp_path: Path, path: str) -> None:
+    """The first two repos are one example, their root."""
+    _write_bot(tmp_path, path)
+    check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+@pytest.mark.parametrize("path", ["kit/bot.py", "examples/voice/bot.py"])
+def test_capability_tags_fail_if_the_builder_returns_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    _write_bot(tmp_path, path)
+    monkeypatch.setattr(TaxonomyBuilder, "build_from_directory", lambda *args, **kwargs: [])
+    with pytest.raises(AssertionError, match="no accumulated entries"):
+        check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+def test_capability_tags_fail_for_a_repo_root_without_tags(tmp_path: Path) -> None:
+    _write_bot(tmp_path, "src/pkg/bot.py", "x = 1\n")
+    with pytest.raises(AssertionError, match="empty capability_tags"):
+        check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["launcher.py", "pyproject.toml"])
+def test_capability_tags_of_the_root_beside_examples(tmp_path: Path, name: str) -> None:
+    """Ingest indexes its files too, so a program there needs tags, and config does not."""
+    _write_bot(tmp_path, "solo/bot.py")
+    _write_bot(tmp_path, name, "x = 1\n")
+    if name == "launcher.py":
+        with pytest.raises(AssertionError, match=r"empty capability_tags: .'\.'."):
+            check_pipecat_drift._check_capability_tags(tmp_path)
+    else:
+        check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+@pytest.mark.parametrize("lost", [".", "solo"])
+def test_an_entry_that_the_builder_lost_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    _write_bot(tmp_path, "solo/bot.py")
+    _write_bot(tmp_path, "main.py")
+    invariants.assert_every_discovered_dir_has_taxonomy_entry(tmp_path, TaxonomyBuilder())
+
+    build = TaxonomyBuilder.build_from_directory
+    monkeypatch.setattr(
+        TaxonomyBuilder,
+        "build_from_directory",
+        lambda *args, **kwargs: [e for e in build(*args, **kwargs) if e.path != lost],
+    )
+    with pytest.raises(AssertionError, match=f"missing=.'{lost}'."):
+        invariants.assert_every_discovered_dir_has_taxonomy_entry(tmp_path, TaxonomyBuilder())
+
+
+# An example in every layout, beside one that has tags.
+@pytest.mark.parametrize(
+    "folder",
+    ["group/two", "kit", "examples/voice-x/two", "examples/foundational/two"],
+)
+@pytest.mark.parametrize(
+    ("name", "needs_tags"),
+    [("config.yaml", False), ("package.json", False), ("bot.py", True), ("app.ts", True)],
+)
+def test_only_an_example_with_source_code_needs_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, name: str, needs_tags: bool
+) -> None:
+    _write_bot(tmp_path, "examples/solo/bot.py" if "examples" in folder else "solo/bot.py")
+    if folder == "group/two":
+        _write_bot(tmp_path, "group/one/bot.py")
+    _write_bot(tmp_path, f"{folder}/{name}", "{}")
+    # Stubbed out: every topic is a tag, so no example under ``examples/`` would be without one.
+    monkeypatch.setattr(taxonomy, "_infer_tags_from_topic", lambda topic: [])
+
+    if needs_tags:
+        with pytest.raises(AssertionError, match=f"empty capability_tags: .'{folder}'."):
+            check_pipecat_drift._check_capability_tags(tmp_path)
+    else:
+        check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+def test_a_flat_foundational_file_needs_tags(tmp_path: Path) -> None:
+    _write_bot(tmp_path, "examples/foundational/01-x.py", "x = 1\n")
+    with pytest.raises(AssertionError, match="examples/foundational/01-x.py"):
+        check_pipecat_drift._check_capability_tags(tmp_path)
+
+
+def test_entries_are_looked_up_by_posix_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``str`` of a Windows path has backslashes, and no entry does."""
+    root = PureWindowsPath("C:/clone")
+    monkeypatch.setattr(
+        invariants, "_find_example_dirs", lambda _: [root / "twilio-chatbot" / "inbound"]
+    )
+    builder = MagicMock()
+    builder.build_from_directory.return_value = [MagicMock(path="twilio-chatbot/inbound")]
+
+    invariants.assert_every_discovered_dir_has_taxonomy_entry(root, builder)  # type: ignore[arg-type]

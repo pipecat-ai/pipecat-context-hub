@@ -14,8 +14,9 @@ Part of the [Pipecat Context Hub documentation](README.md). For terminal usage, 
 | `get_hub_status` | Index health, reranker runtime state, record counts, framework version, commit SHAs, repo coverage (`indexed_repos`, `configured_no_records`, `catalog_groups_not_indexed`), and for a [versioned build](cli.md#versioned-builds) which version it is and when it was last compared with its sources (`index_version`, `index_version_checked_at`) |
 
 `get_example` returns one file, the one of the hit; `metadata.key_files` names others of the
-example. In `files[0].content` a NUL character of the file is a space, and `files[0].scope` says what
-it holds:
+example, at most 20, as paths from the repo root, like `path` (an index from before this rule can
+hold more until a `refresh --force`). In `files[0].content` a NUL character of the file is a space,
+and `files[0].scope` says what it holds:
 
 - `full_file`: the whole file.
 - `excerpt`: lines `line_start` to `line_end` of `total_lines`. An answer has at most 50,000
@@ -32,7 +33,8 @@ it; the search can have matched in that overlap. `capability_tags` has the same 
 `search_examples`; `metadata.capabilities` is always empty here. Of `capability_tags`,
 `metadata.key_files` and `detected_symbols` only the first 100 are returned, in at most 8,000
 characters each (`detected_symbols` is empty for now, because the index does not hold any),
-or less if a very long path leaves too little room for the file. A `citation.section`,
+or less if a very long path leaves too little room for the file. Only an index from before the limit
+of 20 has more than 100 `key_files`. A `citation.section`,
 `metadata.foundational_class` or `files[0].language` of more than 500 characters is cut and ends
 with `…`. These character limits, and the 50,000 of an answer, count text as it is escaped in JSON: a
 line end or a quote takes two, a character that is not ASCII six, or twelve like most emoji. Such text

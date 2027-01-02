@@ -13,6 +13,15 @@
 > remains the topic-layout walk it delegates to. In the dispatch below, "exists" now means
 > "is a real directory" (a symlink or junction is treated as absent).
 
+> **Note (2027-01-01, PR #188):** the `require_example_markers` parameter of
+> `build_from_examples_repo`, described below, was removed. `_discover_root_level_examples`
+> now names the root-level examples for the builder too, and leaves out hidden folders and
+> `_NON_EXAMPLE_ROOT_DIRS`. `build_from_examples_repo`, `build_from_foundational`,
+> `build_from_topic_dirs` and `_scan_topic_tree` were then removed as well:
+> `build_from_directory` makes one entry for each directory that `_find_example_dirs` returns,
+> the repo root included. Each Python file directly in `examples/foundational/` also gets an
+> entry of its own.
+
 ## Objective
 
 Update the example taxonomy builder to handle the new topic-based layout of `pipecat-ai/pipecat/examples/` (post-`foundational/` reorg), and add offline fixture-based smoke tests plus a scheduled drift-detection job that would catch this class of upstream-drift regression in future.
