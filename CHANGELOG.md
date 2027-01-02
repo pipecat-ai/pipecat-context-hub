@@ -47,6 +47,8 @@ This changelog retains repository and Context Hub package history.
 - **With a data directory below a folder named `build`, `dist`, `venv` or the like, the examples in
   folders were not indexed.** Those names were looked for in the whole path of a file, not only
   inside the repo, and the refresh reported no error.
+- **On macOS and Windows, a folder `Examples/` at the root of a repo was read as `examples/`.** The
+  paths and links of its files had the wrong case. It is now a folder like any other, as on Linux.
 - **Config and nested files beside the scripts of a flat `examples/foundational/` have an
   `execution_mode`, tags and `key_files`.** Only the scripts had them.
 

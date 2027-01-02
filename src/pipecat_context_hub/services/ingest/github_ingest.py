@@ -396,9 +396,10 @@ def _find_example_dirs(repo_root: Path, unlisted: Unlisted | None = None) -> lis
       groups examples is replaced by its subdirectories. The repo root is in the
       list too if code files are directly in it, or if it is the only example.
     """
-    examples_dir = repo_root / "examples"
-    if is_plain_dir(examples_dir):
-        return _discover_under_examples(examples_dir, unlisted)
+    # By the names in the listing: on macOS and Windows, a lookup finds ``Examples`` too.
+    for child in list_dir(repo_root, unlisted):
+        if child.name == "examples" and is_plain_dir(child):
+            return _discover_under_examples(child, unlisted)
 
     # Fall back: root-level directories (pipecat-examples pattern).
     return _discover_root_level_examples(repo_root, unlisted)
@@ -421,7 +422,7 @@ def _discover_under_examples(examples_dir: Path, unlisted: Unlisted | None = Non
     the ingester and the taxonomy builder need not re-check for links.
     Precondition: ``is_plain_dir`` inspects only the last path component, so the
     caller must already have validated ``examples_dir`` and its ancestors
-    (``_find_example_dirs`` checks ``is_plain_dir(examples_dir)`` first). Pinned by
+    (``_find_example_dirs`` checks it with ``is_plain_dir`` first). Pinned by
     ``TestSymlinkedExampleDirs`` in ``tests/unit/test_github_ingest.py``.
     """
     result: list[Path] = []
@@ -522,11 +523,15 @@ def _split_group(
     ]
     names = {name for name, _ in visible}
     has_source = any(suffix in _SOURCE_EXTENSIONS for _, suffix in visible)
+    # By the names in the listing: see ``_find_example_dirs``.
     is_one_project = (
         folder.name in _PROJECT_PART_DIRS
         or not _PROJECT_PART_DIRS.isdisjoint(names)
-        or any(p.name in _APP_PART_DIRS and is_plain_dir(p) for p in list_dir(folder, unlisted))
-        or is_plain_file(folder / "requirements.txt")
+        or any(
+            (p.name in _APP_PART_DIRS and is_plain_dir(p))
+            or (p.name == "requirements.txt" and is_plain_file(p))
+            for p in list_dir(folder, unlisted)
+        )
     )
     if is_one_project or not has_source:
         return [folder]

@@ -6,6 +6,7 @@ import hashlib
 import os
 import stat
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -1808,6 +1809,38 @@ class TestRootLevelLayouts:
             "Kit/inbound",
             "Kit/outbound",
         ]
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [
+            ("kit/requirements.txt", ["kit", "solo"]),
+            ("kit/Requirements.txt", ["kit/one", "kit/two", "solo"]),
+            ("kit/requirements.txt/a.md", ["kit/one", "kit/two", "solo"]),
+            ("kit/client/index.html", ["kit", "solo"]),
+            ("kit/Client/index.html", ["kit/one", "kit/two", "solo"]),
+            ("kit/client", ["kit/one", "kit/two", "solo"]),
+            ("examples/voice/bot.py", ["examples/voice"]),
+            ("Examples/voice/bot.py", ["Examples/voice", "kit/one", "kit/two", "solo"]),
+            ("examples", ["kit/one", "kit/two", "solo"]),
+        ],
+    )
+    def test_the_case_of_a_name_counts_on_every_filesystem(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, expected: list[str]
+    ):
+        """Else one commit gives other examples on macOS and Windows than on Linux."""
+        _lay_out(tmp_path, ["solo/bot.py", "kit/one/bot.py", "kit/two/bot.py", path])
+
+        def ignoring_case(check: Callable[[Path], bool]) -> Callable[[Path], bool]:
+            return lambda p: any(
+                check(entry) for entry in p.parent.iterdir() if entry.name.lower() == p.name.lower()
+            )
+
+        for name in ("is_plain_file", "is_plain_dir"):
+            monkeypatch.setattr(github_ingest, name, ignoring_case(getattr(github_ingest, name)))
+
+        found = [d.relative_to(tmp_path).as_posix() for d in _find_example_dirs(tmp_path)]
+        assert sorted(found) == expected
+        assert_no_example_dir_missed(tmp_path)
 
     @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
     def test_a_symlinked_part_does_not_count(self, tmp_path: Path):
