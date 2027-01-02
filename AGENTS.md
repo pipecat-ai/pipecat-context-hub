@@ -313,7 +313,7 @@ dashboard/
     └── extract_dashboard.py  # Index stats → dashboard_data.json
 ```
 
-Entries an ingest walk discovers inside a cloned repo (files and directories under the clone root) are filtered with `is_plain_file` / `is_plain_dir` (`services/ingest/ingest_filters.py`), never `Path.is_file` / `is_dir` / `exists`: a committed symlink can point outside the clone, and those calls follow links (and on Python 3.11-3.13 raise `PermissionError` on an untraversable target). Management checks on the clone root itself and `.git` are exempt. Discovery uses `is_plain_*`, and lists directories only with `list_dir` / `walk` from the same module, never `rglob`, `glob` or `iterdir`: those leave out a directory that they cannot list, or abort the refresh, and an ingester has to report it, and an entry that it cannot look at, as an error of the repo (`unlisted_errors`). A file that cannot be read goes into the same `Unlisted`, by its path (`read_file`), so that it is one error however many readers it has; `refresh` compares the paths of both ingesters (`IngestResult.unread`). `list_dir` and `walk` leave out `.git` at every depth. The code-file, version-file and `source_ingest.py` read sites additionally keep a `resolve()`-within-root check (plus `is_symlink()` where present) as defense in depth; the taxonomy README and `.py` readers and the README fallback under the clone root rely on `is_plain_file` alone.
+Entries an ingest walk discovers inside a cloned repo (files and directories under the clone root) are filtered with `is_plain_file` / `is_plain_dir` (`services/ingest/ingest_filters.py`), never `Path.is_file` / `is_dir` / `exists`: a committed symlink can point outside the clone, and those calls follow links (and on Python 3.11-3.13 raise `PermissionError` on an untraversable target). Management checks on the clone root itself and `.git` are exempt. Discovery uses `is_plain_*`, and lists directories only with `list_dir` / `walk` from the same module, never `rglob`, `glob` or `iterdir`: those leave out a directory that they cannot list, or abort the refresh, and an ingester has to report it, and an entry that it cannot look at, as an error of the repo (`unlisted_errors`). A file that cannot be read goes into the same `Unlisted`, by its path (`read_file`), so that it is one error however many readers it has; `refresh` compares the paths of both ingesters (`IngestResult.unread`). `list_dir` and `walk` leave out `.git` at every depth. The code-file, version-file and `source_ingest.py` read sites additionally keep a `resolve()`-within-root check (plus `is_symlink()` where present) as defense in depth; the taxonomy README and `.py` readers and the README fallback under the clone root rely on `is_plain_file` alone. Which files the example ingest reads is decided by `_is_code_file` in `github_ingest.py` alone; discovery asks it too, so that a file that is never indexed, such as a lockfile, cannot make its folder an example. Which directories are indexed as examples is decided by `_find_example_dirs` in the same module alone, the repo root included: the ingester calls it once for a repo and gives the list to the taxonomy builder, which makes an entry for each. Neither adds a directory of its own. Which files belong to one example is decided by `_example_files` in the same module alone, in every layout: the chunks, the tags that the taxonomy infers and `key_files` all come from its list, and no caller gives it a depth. Only the repo root and `examples/` can hold other examples. Whom a README describes is decided by `TaxonomyBuilder._read_readme` alone, also for a group: if two or more examples with source code are in its folder (the folder itself counts), it is kept as `readme_content` but gives no tags. An example in a root-level group that has no README gets that of the group: `build_from_directory` alone decides that.
 
 ## Typer Bridge (`pipecat context-hub`)
 
@@ -376,7 +376,11 @@ vendored snapshots of the upstream pipecat and pipecat-examples repos. They
 run on every `pytest` invocation and have no `smoke` marker — no opt-in
 needed. The Seam 1 contract (every dir returned by
 `_find_example_dirs` has a matching `taxonomy_lookup[rel]` entry) is
-what these tests enforce.
+what these tests enforce. `assert_discovery_yields_code_files` fails if no discovered
+example has source code: the others pass then. `assert_no_example_dir_missed` checks the other
+direction: no source file of an example, the repo root included, is outside the
+discovered dirs.
+`assert_capability_tags_non_empty` wants tags only of an example with source code.
 
 - **PR gate (offline, always runs):** `uv run pytest tests/smoke/ -v`
 - **Scaffold unit coverage:** `uv run pytest tests/unit/test_smoke_scaffold.py -v`
@@ -395,8 +399,9 @@ what these tests enforce.
   `uv run python tests/smoke/refresh_fixtures.py` (optionally with
   `--ref <sha|branch|tag>` to pin the snapshot) to regenerate the
   snapshots in `tests/fixtures/smoke/`. The refresher is layout-aware:
-  it copies `examples/` for topic-layout repos and every top-level
-  example dir for root-layout repos (pipecat-examples). See
+  it copies `examples/` for topic-layout repos and, for root-layout repos
+  (pipecat-examples), every top-level dir that is not hidden or in its
+  `_ROOT_LAYOUT_SKIP` (`src/`, `tests/`, `docs/`, …). See
   `tests/smoke/README.md` for the refresh cadence and pin-bump triage.
 
 ## Pre-Merge Quality Gate
