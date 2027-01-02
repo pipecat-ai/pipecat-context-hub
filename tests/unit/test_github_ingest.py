@@ -1900,6 +1900,19 @@ class TestTaxonomyReadsWhatIsIndexed:
                     example
                 )
 
+    @pytest.mark.parametrize("first", ["a.yaml", "a.json", "a.ts"])
+    async def test_an_equal_file_with_another_suffix_is_no_copy(self, tmp_path: Path, first: str):
+        """The Python file was dropped as a copy, and made the example "cloud" all the same."""
+        repo = tmp_path / "repo"
+        paths = [f"kit/client/{first}", "kit/server/bot.py", "kit/server/local.py"]
+        _lay_out(repo, ["solo/bot.py", *paths, "kit/server/deep/bot.py"])
+        for path in (paths[0], paths[1], "kit/server/deep/bot.py"):
+            (repo / path).write_text("import daily")
+
+        records = await self._metadata(repo)
+        assert set(records) == {"solo/bot.py", *paths}
+        assert records["kit/server/local.py"]["execution_mode"] == "cloud"
+
     async def test_a_skipped_file_does_not_make_an_example_cloud(self, tmp_path: Path):
         repo = tmp_path / "repo"
         _lay_out(repo, ["solo/bot.py", "kit/server/bot.py", "kit/venv/stubs.py"])

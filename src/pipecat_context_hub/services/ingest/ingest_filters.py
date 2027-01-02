@@ -218,5 +218,9 @@ def hash_source(text: str) -> str:
     ``content`` typically embeds the file's own path (e.g. a "Module: <path>"
     header), so it differs even between byte-identical files and can't be
     used for this comparison.
+
+    ``github_ingest.py`` compares the suffix too, because it takes the language and the
+    tags of an example from it. ``source_ingest.py`` need not: it keeps the symbols of a
+    file, and equal text declares the same ones.
     """
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

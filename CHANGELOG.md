@@ -25,6 +25,8 @@ This changelog retains repository and Context Hub package history.
 - **A Python file gives tags and an `execution_mode` only to the example it is indexed with.** One
   in `venv` or `node_modules`, or over 500 KB, gives none. Files directly in the root of a repo or
   in `examples/` no longer take those of the examples beside them.
+- **Equal files with different suffixes in one example are both indexed.** The second one was left
+  out as a copy, so a Python file could be missing and still give the example its tags.
 
 ### Fixed
 - **Most of `pipecat-examples` was never indexed.** In a repo without an `examples/` folder, only

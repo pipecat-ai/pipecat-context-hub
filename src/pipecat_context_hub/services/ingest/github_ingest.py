@@ -1013,7 +1013,7 @@ class GitHubRepoIngester:
             code_files = sorted(
                 code_files, key=lambda p: (len(p.relative_to(ex_dir).parts), p.as_posix())
             )
-            seen_source_hashes: set[str] = set()
+            seen_sources: set[tuple[str, str]] = set()
 
             for code_file in code_files:
                 # Skip symlinks to prevent reading files outside the repo
@@ -1029,12 +1029,13 @@ class GitHubRepoIngester:
 
                 # Skip files byte-identical to one already processed for this
                 # ex_dir (e.g. a shadcn-style registry component vendored,
-                # byte-for-byte, into a demo app under the same repo).
-                source_hash = hash_source(content)
-                if source_hash in seen_source_hashes:
+                # byte-for-byte, into a demo app under the same repo). With another
+                # suffix it is no copy: it has another language, and only Python gives tags.
+                source_key = (code_file.suffix, hash_source(content))
+                if source_key in seen_sources:
                     duplicate_files_skipped += 1
                     continue
-                seen_source_hashes.add(source_hash)
+                seen_sources.add(source_key)
 
                 rel_path = code_file.relative_to(repo_path).as_posix()
                 # Try per-file taxonomy lookup first (flat files like a
