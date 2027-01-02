@@ -568,8 +568,7 @@ def _example_files(ex_dir: Path, repo_root: Path, unlisted: Unlisted | None = No
             entered.parent == ex_dir and entered.name in skip_at_top
         )
 
-    found = walk(ex_dir, unlisted, skip=skip)
-    return [p for p in found if _SKIP_DIRS.isdisjoint(p.parts)]
+    return walk(ex_dir, unlisted, skip=skip)
 
 
 def _example_code_files(

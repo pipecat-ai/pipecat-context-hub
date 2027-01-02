@@ -1882,12 +1882,14 @@ class TestTaxonomyReadsWhatIsIndexed:
         assert result.errors == []
         return {r.path: r.metadata for r in writer.upsert.call_args[0][0]}
 
+    @pytest.mark.parametrize("parent", ["clones", "build", "venv", "node_modules", "dist"])
     @pytest.mark.parametrize("layout", LAYOUTS)
-    async def test_tags_and_key_files(self, tmp_path: Path, layout: str):
+    async def test_tags_and_key_files(self, tmp_path: Path, layout: str, parent: str):
+        """Of the folders above the clone, no name matters: the data dir can be anywhere."""
         examples, never = self.LAYOUTS[layout]
         vendor_of = dict(zip([p for e in examples for p in e] + never, self.VENDORS, strict=False))
         assert len(vendor_of) == sum(map(len, examples)) + len(never)
-        repo = tmp_path / "repo"
+        repo = tmp_path / parent / "repo"
         for path, vendor in vendor_of.items():
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             padding = "#" * 512_001 if path.endswith("large.py") else ""

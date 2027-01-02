@@ -40,6 +40,9 @@ This changelog retains repository and Context Hub package history.
   its `client` and `server`, is one too. **Run `pipecat-context-hub refresh --force` once after
   upgrading**: without it, a repo with no new commits is skipped and its missing folders stay
   missing.
+- **With a data directory below a folder named `build`, `dist`, `venv` or the like, the examples in
+  folders were not indexed.** Those names were looked for in the whole path of a file, not only
+  inside the repo, and the refresh reported no error.
 
 ## [0.11.0] - 2026-12-31
 
